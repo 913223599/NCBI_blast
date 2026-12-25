@@ -161,12 +161,14 @@ def parse_assembly_fasta_metrics(
             if len(contigs) == 1 and contigs[0]["depth"] <= 0.0:
                 contigs[0]["depth"] = avg_depth
 
+    circular_count = sum(1 for c in contigs if c["is_circular"])
     stats = {
         "total_length": total_len,
         "contigs": len(contigs),
         "n50": n50_val,
         "gc_percent": avg_gc,
-        "is_circular": any(c["is_circular"] for c in contigs),
+        "circular_contigs": circular_count,
+        "is_circular": circular_count > 0,
         "avg_depth": avg_depth,
         "max_contig_length": contigs[0]["length"] if contigs else 0,
     }
@@ -277,17 +279,9 @@ def _load_assembly_manifest(task_id: str, task_dir: Path) -> Tuple[Optional[Dict
 
 def _parse_manifest_payload(manifest_data: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     tot_bp = manifest_data.get("total_length_bp") or manifest_data.get("total_bp", 0)
-    stats = {
-        "total_length": tot_bp,
-        "contigs": manifest_data.get("total_contigs", 0),
-        "n50": manifest_data.get("n50", 0),
-        "gc_percent": manifest_data.get("gc_percent", 0.0),
-        "is_circular": bool(manifest_data.get("is_circular", False)),
-        "avg_depth": float(manifest_data.get("avg_depth") or 0.0),
-        "max_contig_length": manifest_data.get("max_contig_length", 0),
-    }
+    raw_contigs = manifest_data.get("contigs", [])
     contig_list: List[Dict[str, Any]] = []
-    for c in manifest_data.get("contigs", []):
+    for c in raw_contigs:
         c_len = c.get("length", 0)
         ratio = round((c_len / float(tot_bp) * 100.0), 1) if tot_bp > 0 else 0.0
         raw_d = _extract_contig_depth(c)
@@ -305,6 +299,24 @@ def _parse_manifest_payload(manifest_data: Dict[str, Any]) -> Tuple[Dict[str, An
             "length_ratio": ratio,
             "sequence": c.get("sequence", ""),
         })
+    circ_from_list = sum(1 for c in contig_list if c["is_circular"])
+    raw_circ_count = manifest_data.get("circular_contigs")
+    if isinstance(raw_circ_count, (int, float)):
+        circ_count = int(raw_circ_count)
+    elif contig_list:
+        circ_count = circ_from_list
+    else:
+        circ_count = 1 if bool(manifest_data.get("is_circular", False)) else 0
+    stats = {
+        "total_length": tot_bp,
+        "contigs": manifest_data.get("total_contigs", 0),
+        "n50": manifest_data.get("n50", 0),
+        "gc_percent": manifest_data.get("gc_percent", 0.0),
+        "circular_contigs": circ_count,
+        "is_circular": bool(manifest_data.get("is_circular", False)) or circ_count > 0,
+        "avg_depth": float(manifest_data.get("avg_depth") or 0.0),
+        "max_contig_length": manifest_data.get("max_contig_length", 0),
+    }
     return stats, contig_list
 
 
@@ -338,6 +350,10 @@ def _merge_fasta_metrics_into_result(
             stats[key] = f_stats[key]
     if not stats.get("is_circular"):
         stats["is_circular"] = f_stats["is_circular"]
+    if contig_list:
+        stats["circular_contigs"] = sum(1 for c in contig_list if c.get("is_circular"))
+    elif "circular_contigs" not in stats:
+        stats["circular_contigs"] = f_stats.get("circular_contigs", 0)
     return contig_list
 
 
@@ -412,24 +428,59 @@ async def _backfill_multi_contig_depths(
                     stats["avg_depth"] = weighted_d
 
 
+def _pick_primary_checkv_dict(contigs_map: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """按完整度、病毒基因数、片段长度挑选最能代表目标噬菌体的 CheckV 记录。"""
+    candidates = [v for v in contigs_map.values() if isinstance(v, dict)]
+    if not candidates:
+        return None
+
+    def _score(entry: Dict[str, Any]) -> Tuple[float, int, int]:
+        raw_comp = entry.get("completeness")
+        comp = float(raw_comp) if isinstance(raw_comp, (int, float)) else -1.0
+        try:
+            viral = int(float(entry.get("viral_genes") or 0))
+        except (TypeError, ValueError):
+            viral = 0
+        try:
+            clen = int(float(entry.get("contig_length") or 0))
+        except (TypeError, ValueError):
+            clen = 0
+        return (comp, viral, clen)
+
+    return max(candidates, key=_score)
+
+
 def _load_assembly_checkv(task_dir: Path) -> Optional[Dict[str, Any]]:
-    """从 checkv_summary.json 或 quality_summary.tsv 读取主 Contig 的 CheckV 质量摘要。"""
+    """从 checkv_summary.json 或 quality_summary.tsv 读取 CheckV 主 Contig 摘要及逐条明细。"""
     summary_json = task_dir / "checkv_summary.json"
     if summary_json.is_file() and summary_json.stat().st_size > 0:
         try:
             data = json.loads(summary_json.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                raw_contigs = data.get("contigs")
+                contigs_map: Dict[str, Dict[str, Any]] = (
+                    {str(k): dict(v) for k, v in raw_contigs.items() if isinstance(v, dict)}
+                    if isinstance(raw_contigs, dict)
+                    else {}
+                )
+                primary_raw: Optional[Dict[str, Any]] = None
                 if isinstance(data.get("primary"), dict) and data["primary"]:
-                    return dict(data["primary"])
-                contigs_map = data.get("contigs")
-                if isinstance(contigs_map, dict) and contigs_map:
-                    first_entry = next((v for v in contigs_map.values() if isinstance(v, dict)), None)
-                    if first_entry is not None:
-                        return dict(first_entry)
-                if data.get("available") is not False and any(
+                    primary_raw = dict(data["primary"])
+                elif contigs_map:
+                    picked = _pick_primary_checkv_dict(contigs_map)
+                    if picked is not None:
+                        primary_raw = dict(picked)
+                elif data.get("available") is not False and any(
                     k in data for k in ("checkv_quality", "quality", "completeness")
                 ):
-                    return dict(data)
+                    primary_raw = dict(data)
+                if primary_raw is not None:
+                    if contigs_map:
+                        primary_raw["contigs"] = contigs_map
+                        primary_raw["evaluated_count"] = len(contigs_map)
+                    elif primary_raw.get("contig_id"):
+                        primary_raw["evaluated_count"] = 1
+                    return primary_raw
         except Exception as exc:
             logger.warning("读取 checkv_summary.json 失败 (%s): %s", summary_json, exc)
 
@@ -449,7 +500,10 @@ def _load_assembly_checkv(task_dir: Path) -> Optional[Dict[str, Any]]:
                             item.contig_length,
                         ),
                     )
-                    return primary.to_dict()
+                    payload = primary.to_dict()
+                    payload["contigs"] = {cid: rec.to_dict() for cid, rec in contigs.items()}
+                    payload["evaluated_count"] = len(contigs)
+                    return payload
             except Exception as exc:
                 logger.warning("解析 CheckV quality_summary.tsv 失败 (%s): %s", tsv_path, exc)
     return None

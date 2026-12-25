@@ -155,11 +155,18 @@ class ReportExporter:
 </section>"""
 
     def _render_assembly_section(self, asm: Dict[str, Any]) -> str:
-        topo_tag = (
-            '<span class="tag tag-ok">Circular (环形基因组)</span>'
-            if asm.get("is_circular", False)
-            else '<span class="tag tag-info">Linear (线性基因组)</span>'
-        )
+        num_contigs = int(asm.get("num_contigs") or 0)
+        circ_count = int(asm.get("circular_count") or 0)
+        if circ_count <= 0 and asm.get("is_circular", False):
+            circ_count = 1
+        if circ_count <= 0:
+            topo_tag = '<span class="tag tag-info">Linear (线性基因组)</span>'
+        elif num_contigs <= 1:
+            topo_tag = '<span class="tag tag-ok">Circular (完整环状)</span>'
+        elif circ_count >= num_contigs:
+            topo_tag = f'<span class="tag tag-ok">全部环状 ({circ_count}/{num_contigs})</span>'
+        else:
+            topo_tag = f'<span class="tag tag-warn">部分环状 ({circ_count}/{num_contigs})</span>'
         return f"""<!-- 2. Assembly -->
 <section>
 <h2>2. 基因组组装与拓扑分析</h2>
@@ -180,9 +187,48 @@ class ReportExporter:
 </section>"""
 
     def _render_checkv_section(self, checkv: Dict[str, Any]) -> str:
+        primary_id = self._safe_escape(checkv.get("contig_id") or "--")
+        primary_len = self._fmt_bp(checkv.get("contig_length", 0)) if checkv.get("contig_length") else "--"
+        contigs_map = checkv.get("contigs") if isinstance(checkv.get("contigs"), dict) else {}
+        eval_cnt = int(checkv.get("evaluated_count") or len(contigs_map) or (1 if checkv.get("contig_id") else 0))
+        target_note = f"代表片段：{primary_id}（{primary_len}）"
+        if eval_cnt > 1:
+            target_note += f"，共评估 {eval_cnt} 条 Contig"
+
+        detail_table_html = ""
+        if contigs_map:
+            detail_rows = []
+            for cid, rec in sorted(
+                contigs_map.items(),
+                key=lambda kv: -int((kv[1] or {}).get("contig_length") or 0) if isinstance(kv[1], dict) else 0,
+            ):
+                if not isinstance(rec, dict):
+                    continue
+                comp = rec.get("completeness", "N/A")
+                comp_txt = f"{comp}%" if comp not in (None, "", "N/A", "NA") else "N/A"
+                detail_rows.append(
+                    f"<tr>"
+                    f"<td>{self._safe_escape(cid)}</td>"
+                    f"<td>{self._fmt_bp(rec.get('contig_length', 0))}</td>"
+                    f"<td>{self._safe_escape(rec.get('quality') or rec.get('checkv_quality') or '--')}</td>"
+                    f"<td>{self._safe_escape(comp_txt)}</td>"
+                    f"<td>{self._safe_escape(rec.get('contamination', 0))}%</td>"
+                    f"<td>{rec.get('viral_genes', 0)} / {rec.get('host_genes', 0)}</td>"
+                    f"<td>{self._safe_escape(rec.get('warnings') or '')}</td>"
+                    f"</tr>"
+                )
+            if detail_rows:
+                detail_table_html = (
+                    '<h3>逐条 Contig CheckV 评估明细</h3>'
+                    '<table><thead><tr><th>Contig</th><th>长度</th><th>质量等级</th>'
+                    '<th>完整度</th><th>污染度</th><th>病毒/宿主基因</th><th>提示</th></tr></thead>'
+                    f'<tbody>{"".join(detail_rows)}</tbody></table>'
+                )
+
         return f"""<!-- 3. CheckV -->
 <section>
 <h2>3. 基因组质量评估 (CheckV)</h2>
+<p style="font-size:0.85rem;color:#475569;margin-bottom:10px;">{target_note}</p>
 <div class="grid g4">
   <div class="card"><span class="lbl">质量等级</span><span class="val">{self._safe_escape(checkv.get("quality", "--"))}</span></div>
   <div class="card"><span class="lbl">完整度</span><span class="val">{self._safe_escape(checkv.get("completeness", "--"))}%</span></div>
@@ -192,6 +238,7 @@ class ReportExporter:
 <table>
 <thead><tr><th>评估项</th><th>结果</th></tr></thead>
 <tbody>
+  <tr><td>评估代表片段</td><td>{primary_id} ({primary_len})</td></tr>
   <tr><td>MIUViG 质量标准</td><td>{self._safe_escape(checkv.get("miuvig_quality", "--"))}</td></tr>
   <tr><td>完整度评估方法</td><td>{self._safe_escape(checkv.get("completeness_method", "--"))}</td></tr>
   <tr><td>病毒基因数 / 宿主基因数</td><td>{checkv.get("viral_genes", 0)} / {checkv.get("host_genes", 0)}</td></tr>
@@ -199,6 +246,7 @@ class ReportExporter:
   <tr><td>kmer 频率</td><td>{self._safe_escape(checkv.get("kmer_freq", "--"))}</td></tr>
 </tbody>
 </table>
+{detail_table_html}
 </section>"""
 
     def _render_annotation_section(

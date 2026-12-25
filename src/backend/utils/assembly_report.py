@@ -254,8 +254,9 @@ class AssemblyReportParser:
             gc_at_sum = gc_total + at_total
             gc_pct = round(gc_total / gc_at_sum * 100, 2) if gc_at_sum > 0 else 0
 
-            # 环形判定 (任一 contig 为环形即标记)
-            is_circular = any(c["circular"] for c in contigs)
+            # 环形计数与兼容标记
+            circular_count = sum(1 for c in contigs if c["circular"])
+            is_circular = circular_count > 0
 
             return {
                 "status": "ok",
@@ -267,6 +268,7 @@ class AssemblyReportParser:
                 "shortest": lengths[-1],
                 "gc_content": gc_pct,
                 "is_circular": is_circular,
+                "circular_count": circular_count,
                 "avg_depth": avg_depth,
                 "contigs": contigs[:200],
             }
@@ -365,7 +367,10 @@ class AssemblyReportParser:
                 contigs = parse_checkv_quality_summary(summary_tsv)
                 primary = self._pick_primary_checkv_contig(contigs)
                 if primary is not None:
-                    return self._format_checkv_record(primary)
+                    formatted = self._format_checkv_record(primary)
+                    formatted["contigs"] = {cid: self._format_checkv_record(rec) for cid, rec in contigs.items()}
+                    formatted["evaluated_count"] = len(contigs)
+                    return formatted
             except Exception as e:
                 logger.warning(f"[Report] CheckV TSV parse failed ({summary_tsv}): {e}")
 
@@ -376,13 +381,23 @@ class AssemblyReportParser:
                 if isinstance(data, dict):
                     if data.get("available") is False and not data.get("primary"):
                         return None
+                    raw_contigs = data.get("contigs")
+                    formatted_contigs: Dict[str, Dict[str, Any]] = (
+                        {
+                            str(cid): self._format_checkv_record(val)
+                            for cid, val in raw_contigs.items()
+                            if isinstance(val, dict)
+                        }
+                        if isinstance(raw_contigs, dict)
+                        else {}
+                    )
                     primary_obj = data.get("primary")
+                    formatted_primary: Optional[Dict[str, Any]] = None
                     if isinstance(primary_obj, dict) and primary_obj:
-                        return self._format_checkv_record(primary_obj)
-                    contigs_obj = data.get("contigs")
-                    if isinstance(contigs_obj, dict) and contigs_obj:
+                        formatted_primary = self._format_checkv_record(primary_obj)
+                    elif isinstance(raw_contigs, dict) and raw_contigs:
                         best = max(
-                            (v for v in contigs_obj.values() if isinstance(v, dict)),
+                            (v for v in raw_contigs.values() if isinstance(v, dict)),
                             key=lambda v: (
                                 float(v["completeness"]) if isinstance(v.get("completeness"), (int, float)) else -1.0,
                                 self._safe_int(v.get("viral_genes"), 0),
@@ -391,9 +406,16 @@ class AssemblyReportParser:
                             default=None,
                         )
                         if best is not None:
-                            return self._format_checkv_record(best)
-                    if any(k in data for k in ("checkv_quality", "quality", "completeness")):
-                        return self._format_checkv_record(data)
+                            formatted_primary = self._format_checkv_record(best)
+                    elif any(k in data for k in ("checkv_quality", "quality", "completeness")):
+                        formatted_primary = self._format_checkv_record(data)
+                    if formatted_primary is not None:
+                        if formatted_contigs:
+                            formatted_primary["contigs"] = formatted_contigs
+                            formatted_primary["evaluated_count"] = len(formatted_contigs)
+                        elif formatted_primary.get("contig_id"):
+                            formatted_primary["evaluated_count"] = 1
+                        return formatted_primary
             except Exception as e:
                 logger.warning(f"[Report] CheckV JSON parse failed ({summary_json}): {e}")
 

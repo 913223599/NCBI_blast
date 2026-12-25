@@ -5,6 +5,7 @@
 export interface AssemblyStats {
   total_length: number;
   contigs: number;
+  circular_contigs?: number;
   n50: number;
   gc_percent: number;
   avg_depth: number;
@@ -92,6 +93,8 @@ export interface AssemblyCheckVSummary {
   status?: string;
   available?: boolean;
   reason?: string;
+  evaluated_count?: number;
+  contigs?: Record<string, AssemblyCheckVSummary>;
 }
 
 export interface PhageAssemblyPreprocessReport {

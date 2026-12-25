@@ -49,6 +49,11 @@ const stats = computed(() => {
   const gc_percent = getSafeNum('gc_percent', 0.0);
   const avg_depth = getSafeNum('avg_depth', 0.0);
   const is_circular = Boolean(rStats?.is_circular ?? tResults?.is_circular ?? false);
+  const rawCircularContigs = rStats?.circular_contigs ?? tResults?.circular_contigs;
+  const circular_contigs =
+    typeof rawCircularContigs === 'number' && !Number.isNaN(rawCircularContigs)
+      ? rawCircularContigs
+      : undefined;
 
   let max_contig_length = getSafeNum('max_contig_length', 0);
   if (max_contig_length <= 0) {
@@ -68,7 +73,8 @@ const stats = computed(() => {
     n50,
     gc_percent,
     avg_depth,
-    is_circular
+    is_circular,
+    circular_contigs,
   };
 });
 
@@ -144,20 +150,135 @@ async function downloadContig(c: ContigDetailItem) {
   await downloadFileFromText(fastaText, filename);
 }
 
+const circularContigNames = computed<string[]>(() =>
+  contigList.value.filter(c => Boolean(c.is_circular)).map(c => c.name)
+);
+
+const circularCount = computed<number>(() => {
+  if (contigList.value.length > 0) {
+    return circularContigNames.value.length;
+  }
+  if (stats.value.circular_contigs !== undefined) {
+    return Math.max(0, Math.min(stats.value.contigs || 0, stats.value.circular_contigs));
+  }
+  return stats.value.is_circular && (stats.value.contigs || 0) <= 1 ? 1 : 0;
+});
+
+const topologyPill = computed<{
+  label: string;
+  title: string;
+  variant: 'full' | 'partial';
+} | null>(() => {
+  const total = stats.value.contigs || contigList.value.length || 0;
+  const circ = circularCount.value;
+  if (circ <= 0) {
+    if (stats.value.is_circular && total > 1) {
+      return {
+        label: t('assembly.results.has_circular'),
+        title: `共 ${total} 条片段，包含环状片段，请查看下方 Contig 明细表的拓扑结构列`,
+        variant: 'partial',
+      };
+    }
+    return null;
+  }
+  if (total <= 1) {
+    return {
+      label: t('assembly.results.circular'),
+      title: '单条序列已闭环为完整环状基因组',
+      variant: 'full',
+    };
+  }
+  const namesPreview =
+    circularContigNames.value.length > 0
+      ? `（${circularContigNames.value.slice(0, 5).join(', ')}${circularContigNames.value.length > 5 ? ' 等' : ''}）`
+      : '';
+  if (circ >= total) {
+    return {
+      label: t('assembly.results.all_circular', { circular: circ, total }),
+      title: `全部 ${total} 条片段均为环状${namesPreview}`,
+      variant: 'full',
+    };
+  }
+  const linearCount = Math.max(0, total - circ);
+  return {
+    label: t('assembly.results.partial_circular', { circular: circ, total }),
+    title: `共 ${total} 条片段：${circ} 条环状${namesPreview}，${linearCount} 条线性`,
+    variant: 'partial',
+  };
+});
+
+const contigsHint = computed<string>(() => {
+  const total = stats.value.contigs || contigList.value.length || 0;
+  const circ = circularCount.value;
+  if (total <= 1) {
+    return circ > 0 ? '单条全长闭环' : '单条线性序列';
+  }
+  if (circ > 0) {
+    return `${circ} 条环状 / ${Math.max(0, total - circ)} 条线性`;
+  }
+  return '多片段集合';
+});
+
 const checkvInfo = computed(() => {
   const cv = props.result?.checkv;
   if (!cv) return null;
   const quality = cv.quality || cv.checkv_quality;
   if (!quality && cv.completeness == null) return null;
+  const mapCount = cv.contigs ? Object.keys(cv.contigs).length : 0;
+  const evaluatedCount =
+    typeof cv.evaluated_count === 'number' && cv.evaluated_count > 0
+      ? cv.evaluated_count
+      : mapCount;
   return {
+    contig_id: cv.contig_id || '',
+    contig_length: cv.contig_length ?? 0,
     quality: quality || 'Not-determined',
     completeness: cv.completeness,
     contamination: cv.contamination ?? 0,
     viral_genes: cv.viral_genes ?? 0,
     host_genes: cv.host_genes ?? 0,
     miuvig_quality: cv.miuvig_quality || '--',
+    evaluated_count: evaluatedCount,
   };
 });
+
+const checkvContigsMap = computed<Record<string, NonNullable<AssemblyResultData['checkv']>>>(() => {
+  const cvMap = props.result?.checkv?.contigs;
+  if (!cvMap || typeof cvMap !== 'object') return {};
+  return cvMap;
+});
+
+const hasCheckvPerContig = computed<boolean>(
+  () => Object.keys(checkvContigsMap.value).length > 0
+);
+
+function getContigCheckv(name: string) {
+  return checkvContigsMap.value[name] || null;
+}
+
+function getCheckvQualityClass(quality?: string): string {
+  const q = (quality || '').toLowerCase();
+  if (q === 'complete' || q === 'high-quality') return 'cv-high';
+  if (q === 'medium-quality') return 'cv-mid';
+  if (q === 'low-quality') return 'cv-low';
+  return 'cv-na';
+}
+
+function formatContigCheckvTitle(name: string): string {
+  const rec = getContigCheckv(name);
+  if (!rec) return '';
+  const parts = [
+    `片段: ${name}`,
+    `等级: ${rec.checkv_quality || rec.quality || 'Not-determined'}`,
+    rec.completeness != null ? `完整度: ${rec.completeness}%` : '完整度: N/A',
+    `污染度: ${rec.contamination ?? 0}%`,
+    `病毒/宿主基因: ${rec.viral_genes ?? 0} / ${rec.host_genes ?? 0}`,
+  ];
+  if (rec.completeness_method) parts.push(`方法: ${rec.completeness_method}`);
+  if (rec.provirus === 'Yes') parts.push('含前噬菌体区域 (Provirus)');
+  if (rec.warnings) parts.push(`提示: ${rec.warnings}`);
+  return parts.join(' | ');
+}
 
 const phageRefinement = computed(() => props.result?.phage_refinement || null);
 
@@ -239,11 +360,17 @@ const canSendAssemblyFasta = computed(() =>
           <div class="title-line">
             <h2 class="task-title">{{ task.name }}</h2>
             <span class="pill-success">{{ t('assembly.results.completed') }}</span>
-            <span v-if="stats.is_circular" class="pill-circular">
+            <span
+              v-if="topologyPill"
+              data-testid="assembly-topology-pill"
+              class="pill-circular"
+              :class="{ 'is-partial': topologyPill.variant === 'partial' }"
+              :title="topologyPill.title"
+            >
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                 <circle cx="12" cy="12" r="10" />
               </svg>
-              {{ t('assembly.results.circular') }}
+              {{ topologyPill.label }}
             </span>
             <TaskSampleLinkBadge
               v-if="hasActivePinia && (task.id || result?.task_id)"
@@ -310,7 +437,7 @@ const canSendAssemblyFasta = computed(() =>
           <span class="c-val">{{ stats.contigs || 1 }}</span>
           <span class="c-unit">片段</span>
         </div>
-        <span class="c-hint">{{ stats.contigs === 1 ? '单条全长闭环' : '多片段集合' }}</span>
+        <span class="c-hint">{{ contigsHint }}</span>
       </div>
 
       <!-- 2. 基因组总长度 -->
@@ -356,11 +483,15 @@ const canSendAssemblyFasta = computed(() =>
 
     <div v-if="checkvInfo" class="checkv-summary-banner" data-testid="assembly-checkv-banner">
       <span class="checkv-banner-title">CheckV 噬菌体基因组质控:</span>
+      <span v-if="checkvInfo.contig_id" class="checkv-target">
+        代表片段 {{ checkvInfo.contig_id }}<template v-if="checkvInfo.contig_length > 0"> ({{ formatKb(checkvInfo.contig_length) }})</template>
+      </span>
       <span class="checkv-pill">{{ checkvInfo.quality }}</span>
       <span v-if="checkvInfo.completeness != null" class="checkv-meta">完整度 {{ checkvInfo.completeness }}%</span>
       <span class="checkv-meta">污染度 {{ checkvInfo.contamination }}%</span>
       <span class="checkv-meta">病毒/宿主基因 {{ checkvInfo.viral_genes }} / {{ checkvInfo.host_genes }}</span>
       <span class="checkv-meta">MIUViG {{ checkvInfo.miuvig_quality }}</span>
+      <span v-if="checkvInfo.evaluated_count > 1" class="checkv-eval-count">已逐条评估 {{ checkvInfo.evaluated_count }} 条（详见下表）</span>
     </div>
 
     <div
@@ -429,11 +560,12 @@ const canSendAssemblyFasta = computed(() =>
         <table class="contigs-table">
           <thead>
             <tr>
-              <th style="width: 22%;">{{ t('assembly.results.col.name') }}</th>
-              <th style="width: 28%;">{{ t('assembly.results.col.length') }}</th>
-              <th style="width: 14%;">{{ t('assembly.results.col.gc') }}</th>
-              <th style="width: 14%;">{{ t('assembly.results.col.depth') }}</th>
-              <th style="width: 12%;">{{ t('assembly.results.col.topo') }}</th>
+              <th :style="{ width: hasCheckvPerContig ? '19%' : '22%' }">{{ t('assembly.results.col.name') }}</th>
+              <th :style="{ width: hasCheckvPerContig ? '23%' : '28%' }">{{ t('assembly.results.col.length') }}</th>
+              <th :style="{ width: hasCheckvPerContig ? '9%' : '14%' }">{{ t('assembly.results.col.gc') }}</th>
+              <th :style="{ width: hasCheckvPerContig ? '11%' : '14%' }">{{ t('assembly.results.col.depth') }}</th>
+              <th :style="{ width: hasCheckvPerContig ? '11%' : '12%' }">{{ t('assembly.results.col.topo') }}</th>
+              <th v-if="hasCheckvPerContig" style="width: 17%;">CheckV 质控</th>
               <th style="width: 10%; text-align: right;">{{ t('assembly.results.col.actions') }}</th>
             </tr>
           </thead>
@@ -478,6 +610,23 @@ const canSendAssemblyFasta = computed(() =>
               <td class="col-topo">
                 <span v-if="c.is_circular" class="topo-circ">环状 Circular</span>
                 <span v-else class="topo-linear">线性 Linear</span>
+              </td>
+              <td v-if="hasCheckvPerContig" class="col-checkv">
+                <template v-if="getContigCheckv(c.name)">
+                  <span
+                    class="cv-badge"
+                    :class="getCheckvQualityClass(getContigCheckv(c.name)?.checkv_quality || getContigCheckv(c.name)?.quality)"
+                    :title="formatContigCheckvTitle(c.name)"
+                  >
+                    {{ getContigCheckv(c.name)?.checkv_quality || getContigCheckv(c.name)?.quality || 'Not-determined' }}
+                  </span>
+                  <span
+                    v-if="checkvInfo?.contig_id === c.name"
+                    class="cv-primary-tag"
+                    title="顶部 CheckV 汇总条对应的代表片段"
+                  >代表</span>
+                </template>
+                <span v-else class="cv-badge cv-na">-</span>
               </td>
               <td class="col-actions">
                 <div class="action-btn-group">
@@ -602,6 +751,11 @@ const canSendAssemblyFasta = computed(() =>
   display: inline-flex;
   align-items: center;
   gap: 3px;
+}
+
+.pill-circular.is-partial {
+  background: #fef3c7;
+  color: #92400e;
 }
 
 .meta-line {
@@ -1023,6 +1177,66 @@ const canSendAssemblyFasta = computed(() =>
   padding: 1px 8px;
   font-weight: 700;
   font-size: 0.7rem;
+}
+
+.checkv-target {
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 700;
+  background: #ffffff;
+  border: 1px solid #a5f3fc;
+  color: #0e7490;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 0.69rem;
+}
+
+.checkv-eval-count {
+  color: #155e75;
+  font-size: 0.69rem;
+}
+
+.col-checkv {
+  white-space: nowrap;
+}
+
+.cv-badge {
+  display: inline-block;
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.cv-high {
+  color: #0f766e;
+  background: #ccfbf1;
+}
+
+.cv-mid {
+  color: #92400e;
+  background: #fef3c7;
+}
+
+.cv-low {
+  color: #b91c1c;
+  background: #fee2e2;
+}
+
+.cv-na {
+  color: #64748b;
+  background: #f1f5f9;
+}
+
+.cv-primary-tag {
+  margin-left: 4px;
+  display: inline-block;
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: #0e7490;
+  background: #cffafe;
+  border: 1px solid #67e8f9;
+  padding: 0 4px;
+  border-radius: 3px;
 }
 
 .checkv-meta {

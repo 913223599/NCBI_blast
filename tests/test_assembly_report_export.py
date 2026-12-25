@@ -153,7 +153,7 @@ def test_export_html_full_report_and_xss_escaping(tmp_path: Path) -> None:
     assert "E. coli &lt;K12&gt;" in content
 
     # 关键区块内容检查
-    assert "Circular (环形基因组)" in content
+    assert "Circular (完整环状)" in content
     assert "2.50M" in content
     assert "375.00 Mbp" in content
     assert "1 个检出 (dbAPIS)" in content

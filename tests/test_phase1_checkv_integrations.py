@@ -145,6 +145,106 @@ def test_build_assembly_result_payload_includes_checkv(tmp_path: Path) -> None:
     assert payload["checkv"]["completeness"] == 97.4
 
 
+def test_assembly_checkv_multi_contig_and_partial_circular_stats(tmp_path: Path) -> None:
+    """多片段组装中仅部分环状时应精确返回 circular_contigs，且 CheckV 保留逐条明细并按最佳标准挑选 primary。"""
+    from src.backend.services.assembly_metrics_service import build_assembly_result_payload
+    from src.backend.utils.assembly_report import AssemblyReportParser
+    from src.backend.utils.assembly_report_export import ReportExporter
+
+    task_dir = tmp_path / "ASM_MULTI_01"
+    asm_dir = task_dir / "assemblerstep" / "assembly_run"
+    asm_dir.mkdir(parents=True)
+    fasta_path = asm_dir / "assembly.fasta"
+    fasta_path.write_text(
+        f">scaf_1 length=5000 circular=false depth=500.0x\n{_synth_dna(5000)}\n"
+        f">scaf_2 length=2000 circular=true depth=3000.0x\n{_synth_dna(2000)}\n"
+        f">scaf_3 length=1000 circular=false depth=100.0x\n{_synth_dna(1000)}\n",
+        encoding="utf-8",
+    )
+    # 故意省略 primary，验证会按 (completeness, viral_genes, contig_length) 选中 scaf_2 而非首条 scaf_1
+    (task_dir / "checkv_summary.json").write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "available": True,
+                "contigs": {
+                    "scaf_1": {
+                        "contig_id": "scaf_1",
+                        "contig_length": 5000,
+                        "provirus": "No",
+                        "gene_count": 50,
+                        "viral_genes": 2,
+                        "host_genes": 40,
+                        "checkv_quality": "Complete",
+                        "miuvig_quality": "High-quality",
+                        "completeness": 100.0,
+                        "completeness_method": "DTR (high-confidence)",
+                        "contamination": 0.0,
+                    },
+                    "scaf_2": {
+                        "contig_id": "scaf_2",
+                        "contig_length": 2000,
+                        "provirus": "No",
+                        "gene_count": 64,
+                        "viral_genes": 57,
+                        "host_genes": 0,
+                        "checkv_quality": "High-quality",
+                        "miuvig_quality": "High-quality",
+                        "completeness": 100.0,
+                        "completeness_method": "AAI-based (high-confidence)",
+                        "contamination": 0.0,
+                    },
+                    "scaf_3": {
+                        "contig_id": "scaf_3",
+                        "contig_length": 1000,
+                        "provirus": "No",
+                        "gene_count": 1,
+                        "viral_genes": 0,
+                        "host_genes": 1,
+                        "checkv_quality": "Not-determined",
+                        "miuvig_quality": "Genome-fragment",
+                        "completeness": None,
+                        "completeness_method": "NA",
+                        "contamination": 0.0,
+                        "warnings": "no viral genes detected",
+                    },
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    mock_db = MagicMock()
+    payload = asyncio.run(
+        build_assembly_result_payload(
+            "ASM_MULTI_01",
+            {"name": "MultiPhage", "status": "completed"},
+            task_dir,
+            assembly_db_obj=mock_db,
+            depth_locks={},
+        )
+    )
+    assert payload["stats"]["contigs"] == 3
+    assert payload["stats"]["circular_contigs"] == 1
+    assert payload["stats"]["is_circular"] is True
+    assert payload["checkv"]["contig_id"] == "scaf_2"
+    assert payload["checkv"]["evaluated_count"] == 3
+    assert set(payload["checkv"]["contigs"].keys()) == {"scaf_1", "scaf_2", "scaf_3"}
+
+    report = AssemblyReportParser(task_dir).generate_report()
+    assert report["assembly"]["circular_count"] == 1
+    assert report["checkv"]["contig_id"] == "scaf_2"
+    assert report["checkv"]["evaluated_count"] == 3
+    assert "scaf_1" in report["checkv"]["contigs"]
+
+    html_path = ReportExporter(task_dir).export_html(report)
+    html = html_path.read_text(encoding="utf-8")
+    assert "部分环状 (1/3)" in html
+    assert "scaf_2" in html
+    assert "scaf_1" in html
+
+
 def test_assembly_report_routes_and_path_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.backend.api_server import app
     from src.backend.routes import assembly as assembly_route
