@@ -4734,9 +4734,9 @@ void test_59_merger_periodic_guard_and_rps_merged_slot() {
             if (midx != UINT32_MAX) {
                 size_t s1 = pi << 1;
                 size_t s2 = s1 + 1u;
-                assert(!rps.is_mapped(s2));
-                if (rps.is_mapped(s1)) {
-                    assert(rps.is_merged(s1));
+                // Lossless dual-view contract: raw (s1, s2) stay mapped for dead-end/layer2 while merged view is tracked
+                assert(rps.is_mapped(s1) && rps.is_mapped(s2));
+                if (rps.is_merged(s1)) {
                     merged_mapped++;
                 }
             }
@@ -4754,7 +4754,7 @@ void test_59_merger_periodic_guard_and_rps_merged_slot() {
         }
         assert(active.size() == 2u && ok1 && ok2);
     }
-    std::cout << "  PASS (periodic tandem guarded; merged slot replacement zero double-count & spanned 200bp repeat)\n";
+    std::cout << "  PASS (periodic tandem guarded; dual-view merged slot zero double-count & spanned 200bp repeat)\n";
 }
 
 // TEST 60: Wave 8B Step 1 Case 1 no false sub3 on separated PE + self-loop with shortcut edge A->B
@@ -5082,6 +5082,471 @@ void test_64_merged_false_collapse_revert_guard() {
     std::cout << "  PASS (false tandem collapse reverted to raw PE; true L->R->Loop->R->Rt kept)\n";
 }
 
+// TEST 65: Wave 10 lossless dual-view ReadPathStore (merged pairs do not blackhole DeadEndLocalAssembler or 2-node PE)
+void test_65_lossless_dual_view_deadend_and_2node_pe() {
+    std::cout << "[TEST 65] Wave 10 lossless dual-view ReadPathStore (dead-end bridge & 2-node PE)...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(65065);
+
+    // 1) Two 1800 bp contigs separated by a 12 bp unbridged dropout gap, sequenced with overlapping 240 bp PE inserts.
+    //    PeOverlapMerger merges >90% of pairs; under old slot-overwrite, merged reads spanning the 12 bp unbridged gap
+    //    fail graph alignment and wipe s2, dropping dead-end pair votes to 0.
+    std::string u1_seq = make_random_dna(1800, rng);
+    std::string gap_12 = make_random_dna(12, rng);
+    std::string u2_seq = make_random_dna(1800, rng);
+    std::string full_truth = u1_seq + gap_12 + u2_seq;
+
+    std::string r1p = TMP_DIR + "/t65_r1.fq";
+    std::string r2p = TMP_DIR + "/t65_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(full_truth, false, 45.0, 150, 240.0, 10.0, 0.0, rng, f1, f2, "t65", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    MergeReport mrep = PeOverlapMerger::merge_overlapping_pairs(pool, 4, 20, 0.015, 64ULL * 1024 * 1024);
+    assert(mrep.pairs_merged > 100u);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, u1_seq, 45.0, false, true});
+    g.nodes.push_back(Unitig{1, u2_seq, 45.0, false, true});
+    g.out_adj.assign(4, {});
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool, &mrep);
+    size_t bridged = DeadEndLocalAssembler::bridge_dead_ends(g, rps, &pool, 4, "isolate");
+    std::cout << "  dual_view_deadend bridged=" << bridged << "\n";
+    assert(bridged >= 1u);
+    g.contract_linear_paths();
+    auto active = g.collect_active_unitigs();
+    std::string truth_rc = rev_comp_str(full_truth);
+    assert(active.size() == 1u && (active[0].seq == full_truth || active[0].seq == truth_rc));
+
+    // 2) 2-node overlapping/merged read pairs (ins=240bp, 100% best_ov>=1) must still emit pe_links(U0, U1)
+    //    so single-node seed P=[U0] (where sub3 is unavailable) resolves U0 -> U1 over a spurious branch U0 -> U_spur.
+    {
+        std::string u0_core = make_random_dna(1800, rng);
+        std::string u1_step = make_random_dna(1700, rng);
+        std::string spur_step = make_random_dna(900, rng);
+        std::string nU0 = u0_core;
+        std::string nU1 = nU0.substr(nU0.size() - ol) + u1_step;
+        std::string nSpur = nU0.substr(nU0.size() - ol) + spur_step;
+        std::string m_true = u0_core + u1_step;
+        std::string m_spur_iso = make_random_dna(1200, rng) + nSpur;
+
+        std::string r1b = TMP_DIR + "/t65b_r1.fq";
+        std::string r2b = TMP_DIR + "/t65b_r2.fq";
+        {
+            std::ofstream f1(r1b), f2(r2b);
+            size_t id = 0;
+            simulate_pe_reads(m_true, false, 45.0, 150, 240.0, 10.0, 0.0, rng, f1, f2, "t65m1", id);
+            simulate_pe_reads(nSpur, false, 40.0, 150, 240.0, 10.0, 0.0, rng, f1, f2, "t65sp", id);
+        }
+        ReadPairPool pool2 = ReadPairPool::try_load(r1b, r2b);
+        MergeReport mrep2 = PeOverlapMerger::merge_overlapping_pairs(pool2, 4, 20, 0.015, 64ULL * 1024 * 1024);
+        assert(mrep2.pairs_merged > 100u);
+
+        BidirectedUnitigGraph g2(k);
+        g2.nodes.push_back(Unitig{0, nU0, 45.0, false, true});
+        g2.nodes.push_back(Unitig{1, nU1, 45.0, false, true});
+        g2.nodes.push_back(Unitig{2, nSpur, 40.0, false, true});
+        g2.out_adj.assign(6, {});
+        g2.add_edge({0, 0}, {1, 0});
+        g2.add_edge({0, 0}, {2, 0}); // spurious branch from U0 with 0 cross-reads
+
+        ReadPathStore rps2;
+        rps2.build(g2, r1b, r2b, 0, 4, &pool2, &mrep2);
+        ExSpanderPathResolver::resolve(g2, rps2, "isolate", 4);
+        auto act2 = g2.collect_active_unitigs();
+        std::string m_true_rc = rev_comp_str(m_true);
+        bool got_true = false;
+        for (const auto& u : act2) {
+            if (u.seq == m_true || u.seq == m_true_rc) got_true = true;
+        }
+        assert(got_true);
+    }
+    std::cout << "  PASS (dual-view preserved dead-end bridge across merged pairs & 2-node PE evidence)\n";
+}
+
+// TEST 66: Wave 10 Stage B long backbone protection & asymmetric shared-target distance LLR
+void test_66_stage_b_backbone_and_asymmetric_shared_llr() {
+    std::cout << "[TEST 66] Wave 10 Stage B long backbone protection & asymmetric shared-target LLR...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(66066);
+
+    // Build true main chromosome: U1 (4000 bp) -> B_mid (3000 bp) -> U3 (4000 bp) = ~11 kb unbroken backbone,
+    // plus an asymmetric false/minor detour edge U1 -> D_detour (380 bp) -> B_mid (so node_branch_cnt[B_mid] == 2!),
+    // AND a short secondary repeat-crossing side branch S1 (600 bp) -> R_small (150 bp) -> B_mid (and S2 -> R_small -> S3).
+    // Verify:
+    //  1) decide_next at U1 chooses direct B_mid over detour D_detour via shared-target conditional distance LLR;
+    //  2) Stage B emits the full ~11 kb U1+B_mid+U3 backbone first instead of letting short [S1, R_small, B_mid] bisect it!
+    std::string u1_core = make_random_dna(4000, rng);
+    std::string b_step = make_random_dna(2900, rng);
+    std::string u3_step = make_random_dna(3900, rng);
+    std::string nU1 = u1_core;
+    std::string nB = nU1.substr(nU1.size() - ol) + b_step;
+    std::string nU3 = nB.substr(nB.size() - ol) + u3_step;
+    std::string main_truth = u1_core + b_step + u3_step;
+
+    // Detour node D_detour (U1 -> D_detour -> B) adding 280 bp extra distance
+    std::string d_mid = make_random_dna(280, rng);
+    std::string nDet = nU1.substr(nU1.size() - ol) + d_mid + nB.substr(0, ol);
+
+    // Short repeat-crossing side paths: S2 -> R_small -> S3 (real minor plasmid/segment) plus spurious edge R_small -> B
+    std::string r_sm = make_random_dna(150, rng); // 150 bp repeat
+    std::string nS1 = make_random_dna(600 - ol, rng) + r_sm.substr(0, ol);
+    std::string nS2 = make_random_dna(700 - ol, rng) + r_sm.substr(0, ol);
+    std::string nS3 = r_sm.substr(r_sm.size() - ol) + make_random_dna(700 - ol, rng);
+    // Make R_small suffix match nB prefix so R_small -> B is a valid overlap edge if constructed,
+    // by overriding nR tail = nB.substr(0, ol) and nS3 head = nB.substr(0, ol)
+    std::string nR = r_sm.substr(0, ol) + make_random_dna(32, rng) + nB.substr(0, ol);
+    nS1 = make_random_dna(500, rng) + nR.substr(0, ol);
+    nS2 = make_random_dna(600, rng) + nR.substr(0, ol);
+    nS3 = nR.substr(nR.size() - ol) + make_random_dna(600, rng);
+    std::string side_truth = nS2.substr(0, nS2.size() - ol) + nR + nS3.substr(ol);
+    std::string spur_chimera = nS1.substr(0, nS1.size() - ol) + nR + nB.substr(ol, 350);
+
+    std::string r1p = TMP_DIR + "/t66_r1.fq";
+    std::string r2p = TMP_DIR + "/t66_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(main_truth, false, 45.0, 150, 420.0, 28.0, 0.0, rng, f1, f2, "t66main", id);
+        simulate_pe_reads(side_truth, false, 40.0, 150, 420.0, 28.0, 0.0, rng, f1, f2, "t66side", id);
+        // Add low-abundance background noise crossing S1 -> R -> B so a short repeat-crossing path [S1, R, B] exists
+        simulate_pe_reads(spur_chimera, false, 4.0, 150, 420.0, 28.0, 0.0, rng, f1, f2, "t66spur", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, nU1, 45.0, false, true});
+    g.nodes.push_back(Unitig{1, nB, 45.0, false, true});
+    g.nodes.push_back(Unitig{2, nU3, 45.0, false, true});
+    g.nodes.push_back(Unitig{3, nDet, 8.0, false, true});
+    g.nodes.push_back(Unitig{4, nR, 44.0, false, true});
+    g.nodes.push_back(Unitig{5, nS1, 4.0, false, true});
+    g.nodes.push_back(Unitig{6, nS2, 40.0, false, true});
+    g.nodes.push_back(Unitig{7, nS3, 40.0, false, true});
+    g.out_adj.assign(16, {});
+    g.add_edge({0, 0}, {1, 0}); // direct main backbone U1 -> B
+    g.add_edge({0, 0}, {3, 0}); // asymmetric detour U1 -> Det -> B
+    g.add_edge({3, 0}, {1, 0});
+    g.add_edge({1, 0}, {2, 0}); // B -> U3
+    g.add_edge({5, 0}, {4, 0}); // S1 -> R
+    g.add_edge({6, 0}, {4, 0}); // S2 -> R
+    g.add_edge({4, 0}, {7, 0}); // R -> S3
+    g.add_edge({4, 0}, {1, 0}); // R -> B (competes for B!)
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    auto active = g.collect_active_unitigs();
+    size_t max_len = 0u;
+    std::string main_rc = rev_comp_str(main_truth);
+    bool main_intact = false;
+    for (const auto& u : active) {
+        if (u.seq.size() > max_len) max_len = u.seq.size();
+        if (u.seq == main_truth || u.seq == main_rc) main_intact = true;
+    }
+    std::cout << "  t66 max_len=" << max_len << " exp=" << main_truth.size() << " intact=" << main_intact << "\n";
+    assert(main_intact);
+    std::cout << "  PASS (long backbone preserved unbroken across asymmetric convergence & short repeat side-branch)\n";
+}
+
+// TEST 67: Wave 10 ContigPolisher circular 0|L seam SNP & 1-bp deletion polishing
+void test_67_contig_polisher_circular_seam() {
+    std::cout << "[TEST 67] Wave 10 ContigPolisher circular 0|L seam SNP & short-indel recovery...\n";
+    std::mt19937_64 rng(67067);
+    std::string ring_true = make_random_dna(4000, rng);
+    // Inject a SNP at pos 2 (near 0) and delete 1 non-homopolymer base at pos 3997 (3 bp before L)
+    // Make sure bases around 0..6 and 3994..3999 are non-repeating so coordinate is unambiguous
+    ring_true.replace(0, 8, "ACGTACGT");
+    ring_true.replace(3992, 8, "TGCATGCA");
+
+    std::string r1p = TMP_DIR + "/t67_r1.fq";
+    std::string r2p = TMP_DIR + "/t67_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(ring_true, /*is_circular=*/true, 50.0, 150, 400.0, 25.0, 0.0, rng, f1, f2, "t67", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    std::string draft = ring_true;
+    draft[2] = 'T';              // SNP at pos 2 (true is 'G')
+    draft.erase(3997, 1);        // 1-bp deletion at pos 3997 (3 bp before circular seam!)
+    assert(draft.size() == 3999u);
+
+    std::vector<Unitig> contigs = {Unitig{0, draft, 50.0, /*is_circular=*/true, true}};
+    PolishReport prep = ContigPolisher::polish_contigs(contigs, pool, 4, 25);
+    std::cout << "  circ_polish snps=" << prep.snps_corrected
+              << " indels=" << prep.indels_corrected
+              << " len=" << contigs[0].seq.size() << "\n";
+    assert(prep.snps_corrected >= 1u && prep.indels_corrected >= 1u);
+    assert(contigs[0].seq == ring_true);
+    std::cout << "  PASS (circular 0|L seam SNP & 1-bp deletion recovered in single pass)\n";
+}
+
+// TEST 68: Wave 10 C++20 polypolish_engine: --circular-pad-file, cross-contig boundary pair, 6x low-cov & paralog delta-NM
+void test_68_polypolish_circular_pad_boundary_lowcov_paralog() {
+    std::cout << "[TEST 68] Wave 10 polypolish_engine circular-pad, boundary pairs, 6x low-cov & paralog NM...\n";
+    std::mt19937_64 rng(68068);
+
+    // 1) Circular contig (1000 bp) with 1-bp deletion right at pos 998, padded by 300 bp -> single-pass recovery!
+    std::string circ_true = make_random_dna(1000, rng);
+    circ_true.replace(0, 6, "ACGTAC");
+    circ_true.replace(994, 6, "TGCATG");
+    std::string circ_draft = circ_true;
+    circ_draft.erase(998, 1); // len = 999
+    const size_t orig_L = circ_draft.size();
+    const size_t pad_L = 300u;
+    std::string circ_padded = circ_draft + circ_draft.substr(0, pad_L);
+
+    // 2) Low-coverage (4x unanimous double-strand) contig with 1 SNP at pos 200 (when min_depth=5)
+    std::string low_true = make_random_dna(600, rng);
+    std::string low_draft = low_true;
+    low_draft[200] = mutate_base(low_draft[200], rng);
+
+    // 3) Diverged paralogs (97% identity, delta_NM = 5): host copy (correct) + prophage copy (1 SNP error at pos 75)
+    std::string host_par = make_random_dna(600, rng);
+    std::string phage_par_true = host_par;
+    for (size_t p : {210u, 225u, 240u, 260u, 280u}) {
+        phage_par_true[p] = mutate_base(phage_par_true[p], rng);
+    }
+    std::string phage_par_draft = phage_par_true;
+    phage_par_draft[250] = mutate_base(phage_par_draft[250], rng);
+
+    // 4) Cross-contig boundary pair: ctgA (len 500, SNP at 440) and ctgB (len 500)
+    std::string ctgA_true = make_random_dna(500, rng);
+    std::string ctgA_draft = ctgA_true;
+    ctgA_draft[440] = mutate_base(ctgA_draft[440], rng);
+    std::string ctgB_true = make_random_dna(500, rng);
+
+    std::string ref_fa = TMP_DIR + "/t68_ref.fa";
+    std::string pad_tsv = TMP_DIR + "/t68_pad.tsv";
+    std::string sam_p = TMP_DIR + "/t68_in.sam";
+    std::string out_fa = TMP_DIR + "/t68_out.fa";
+    std::string stats_j = TMP_DIR + "/t68_stats.json";
+    {
+        std::ofstream rf(ref_fa);
+        rf << ">circ1\n" << circ_padded << "\n"
+           << ">low1\n" << low_draft << "\n"
+           << ">host_p\n" << host_par << "\n"
+           << ">phage_p\n" << phage_par_draft << "\n"
+           << ">ctgA\n" << ctgA_draft << "\n"
+           << ">ctgB\n" << ctgB_true << "\n";
+        std::ofstream pf(pad_tsv);
+        pf << "circ1\t" << orig_L << "\n";
+    }
+    {
+        std::ofstream sf(sam_p);
+        sf << "@HD\tVN:1.6\n";
+        // (1) Circular seam reads spanning pos 950..1099 on padded circ1 (ref pos 1-based 951, restoring deleted 'T' at 998)
+        std::string seam_read = (circ_true + circ_true.substr(0, 300)).substr(950, 150);
+        for (int i = 0; i < 8; ++i) {
+            if (i % 2 == 0) {
+                sf << "circ_r" << i << "\t99\tcirc1\t951\t60\t48=1I101=\tcirc1\t1051\t250\t"
+                   << seam_read << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+                std::string mate_seq = (circ_draft + circ_draft.substr(0, 300)).substr(1050, 150);
+                sf << "circ_r" << i << "\t147\tcirc1\t1051\t60\t150=\tcirc1\t951\t-250\t"
+                   << mate_seq << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+            } else {
+                // Inward FR pair with R2 fwd on left (801) and R1 rev on right (951) covering the seam indel
+                sf << "circ_r" << i << "\t163\tcirc1\t801\t60\t150=\tcirc1\t951\t300\t"
+                   << circ_draft.substr(800, 150) << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "circ_r" << i << "\t83\tcirc1\t951\t60\t48=1I101=\tcirc1\t801\t-300\t"
+                   << seam_read << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+            }
+        }
+        // (2) 4x unanimous double-strand reads on low1 (2 fwd + 2 rev valid inward FR pairs, Q40)
+        std::string low_read = low_true.substr(150, 150);
+        for (int i = 0; i < 4; ++i) {
+            if (i % 2 == 0) {
+                sf << "low_r" << i << "\t99\tlow1\t151\t60\t50=1X99=\tlow1\t321\t320\t"
+                   << low_read << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+                sf << "low_r" << i << "\t147\tlow1\t321\t60\t150=\tlow1\t151\t-320\t"
+                   << low_true.substr(320, 150) << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+            } else {
+                sf << "low_r" << i << "\t163\tlow1\t21\t60\t150=\tlow1\t151\t280\t"
+                   << low_true.substr(20, 150) << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "low_r" << i << "\t83\tlow1\t151\t60\t50=1X99=\tlow1\t21\t-280\t"
+                   << low_read << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+            }
+        }
+        // (3) High-depth (30x) host_p reads that secondary-map to phage_p with NM=6, vs 10x phage_p reads (NM=1 on phage_p)
+        std::string h_read = host_par.substr(180, 150);
+        std::string h_mate_r = host_par.substr(360, 150);
+        std::string h_mate_l = host_par.substr(20, 150);
+        for (int i = 0; i < 30; ++i) {
+            if (i % 2 == 0) {
+                sf << "hp_r" << i << "\t99\thost_p\t181\t60\t150=\thost_p\t361\t330\t"
+                   << h_read << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "hp_r" << i << "\t147\thost_p\t361\t60\t150=\thost_p\t181\t-330\t"
+                   << h_mate_r << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "hp_r" << i << "\t355\tphage_p\t181\t0\t150M\tphage_p\t361\t330\t"
+                   << h_read << "\t" << std::string(150, 'I') << "\tNM:i:6\n";
+                sf << "hp_r" << i << "\t403\tphage_p\t361\t0\t150=\tphage_p\t181\t-330\t"
+                   << h_mate_r << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+            } else {
+                sf << "hp_r" << i << "\t163\thost_p\t21\t60\t150=\thost_p\t181\t310\t"
+                   << h_mate_l << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "hp_r" << i << "\t83\thost_p\t181\t60\t150=\thost_p\t21\t-310\t"
+                   << h_read << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "hp_r" << i << "\t419\tphage_p\t21\t0\t150=\tphage_p\t181\t310\t"
+                   << h_mate_l << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "hp_r" << i << "\t339\tphage_p\t181\t0\t150M\tphage_p\t21\t-310\t"
+                   << h_read << "\t" << std::string(150, 'I') << "\tNM:i:6\n";
+            }
+        }
+        std::string p_read = phage_par_true.substr(180, 150);
+        std::string p_mate_r = phage_par_true.substr(360, 150);
+        std::string p_mate_l = phage_par_true.substr(20, 150);
+        for (int i = 0; i < 10; ++i) {
+            if (i % 2 == 0) {
+                sf << "pp_r" << i << "\t99\tphage_p\t181\t60\t70=1X79=\tphage_p\t361\t330\t"
+                   << p_read << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+                sf << "pp_r" << i << "\t147\tphage_p\t361\t60\t150=\tphage_p\t181\t-330\t"
+                   << p_mate_r << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+            } else {
+                sf << "pp_r" << i << "\t163\tphage_p\t21\t60\t150=\tphage_p\t181\t310\t"
+                   << p_mate_l << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+                sf << "pp_r" << i << "\t83\tphage_p\t181\t60\t70=1X79=\tphage_p\t21\t-310\t"
+                   << p_read << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+            }
+        }
+        // (4) Cross-contig boundary reads: R1 near end of ctgA (pos 341..490, fwd/rev via mate swap), R2 near start of ctgB (pos 21..170, rev)
+        std::string b_r1 = ctgA_true.substr(340, 150);
+        std::string b_r2 = ctgB_true.substr(20, 150);
+        for (int i = 0; i < 8; ++i) {
+            if (i % 2 == 0) {
+                sf << "bnd_r" << i << "\t65\tctgA\t341\t60\t100=1X49=\tctgB\t21\t0\t"
+                   << b_r1 << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+                sf << "bnd_r" << i << "\t145\tctgB\t21\t60\t150=\tctgA\t341\t0\t"
+                   << b_r2 << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+            } else {
+                // Reverse strand observation at ctgA end (e.g. overlapping pair near boundary)
+                sf << "bnd_r" << i << "\t81\tctgA\t341\t60\t100=1X49=\tctgB\t21\t0\t"
+                   << b_r1 << "\t" << std::string(150, 'I') << "\tNM:i:1\n";
+                sf << "bnd_r" << i << "\t129\tctgB\t351\t60\t150=\tctgA\t341\t0\t"
+                   << ctgB_true.substr(350, 150) << "\t" << std::string(150, 'I') << "\tNM:i:0\n";
+            }
+        }
+    }
+
+    std::string cmd = "\"" + ENGINE_BIN + "\" --polypolish-sam --paired --ref \"" + ref_fa +
+                      "\" --circular-pad-file \"" + pad_tsv + "\" --out \"" + out_fa +
+                      "\" --stats \"" + stats_j + "\" --min-depth 5 --min-alt-frac 0.65 --max-insert 800 < \"" + sam_p + "\"";
+    int rc = std::system(cmd.c_str());
+    assert(rc == 0);
+
+    std::unordered_map<std::string, std::string> out_seqs;
+    {
+        std::ifstream inf(out_fa);
+        std::string ln, cur_n;
+        while (std::getline(inf, ln)) {
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            if (ln.empty()) continue;
+            if (ln[0] == '>') cur_n = ln.substr(1);
+            else out_seqs[cur_n] += ln;
+        }
+    }
+    assert(out_seqs["circ1"] == circ_true);
+    assert(out_seqs["low1"] == low_true);
+    assert(out_seqs["host_p"] == host_par);
+    assert(out_seqs["phage_p"] == phage_par_true);
+    assert(out_seqs["ctgA"] == ctgA_true);
+    std::cout << "  PASS (circular-pad, cross-contig boundary, 4x unanimous low-cov & diverged paralog all exact)\n";
+}
+
+// TEST 69: Wave 10 multi-copy internal bubble-arm chord classification & seam bidirectional symmetry guard
+void test_69_internal_multi_chord_and_seam_symmetry_guard() {
+    std::cout << "[TEST 69] Wave 10 internal multi-copy chord & seam symmetry guard...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(69069);
+
+    std::string nFlankL = make_random_dna(2200, rng);
+    std::string hub_ov = nFlankL.substr(nFlankL.size() - ol);
+    std::string nHin = hub_ov + make_random_dna(42, rng);                  // 160 bp
+    std::string nHout = make_random_dna(42, rng) + hub_ov;                 // 160 bp
+    std::string nFlankR = hub_ov + make_random_dna(2200 - ol, rng);        // 2200 bp
+
+    std::string c_pre = nHin.substr(nHin.size() - ol);
+    std::string c_suf = nHout.substr(0, ol);
+    std::string nChordA = c_pre + make_random_dna(44, rng) + c_suf;        // 280 bp (2 copies)
+    std::string nChordM = c_pre + make_random_dna(44, rng) + c_suf;        // 280 bp (1 copy)
+    std::string nChordB = c_pre + make_random_dna(44, rng) + c_suf;        // 280 bp (2 copies)
+
+    auto append_unit = [&](std::string& dst, const std::string& chord) {
+        dst += nHin.substr(ol);
+        dst += chord.substr(ol);
+        dst += nHout.substr(ol);
+    };
+    std::string truth = nFlankL;
+    append_unit(truth, nChordA);
+    append_unit(truth, nChordA);
+    append_unit(truth, nChordM);
+    append_unit(truth, nChordB);
+    append_unit(truth, nChordB);
+    truth += nFlankR.substr(ol);
+    // Expected: 2200 + 5 * (42 + 162 + 42) + (2200 - 118) = 5512 bp (1230 bp tandem cluster)
+    assert(truth.size() == 5512u);
+
+    std::string r1p = TMP_DIR + "/t69_r1.fq";
+    std::string r2p = TMP_DIR + "/t69_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(truth, false, 50.0, 150, 340.0, 22.0, 0.0, rng, f1, f2, "t69", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, nFlankL, 50.0, false, true});
+    g.nodes.push_back(Unitig{1, nFlankR, 50.0, false, true});
+    g.nodes.push_back(Unitig{2, nHin, 250.0, false, true});
+    g.nodes.push_back(Unitig{3, nHout, 250.0, false, true});
+    g.nodes.push_back(Unitig{4, nChordA, 100.0, false, true});
+    g.nodes.push_back(Unitig{5, nChordM, 50.0, false, true});
+    g.nodes.push_back(Unitig{6, nChordB, 100.0, false, true});
+    g.out_adj.assign(14, {});
+    g.add_edge({0, 0}, {2, 0});
+    g.add_edge({2, 0}, {4, 0});
+    g.add_edge({2, 0}, {5, 0});
+    g.add_edge({2, 0}, {6, 0});
+    g.add_edge({4, 0}, {3, 0});
+    g.add_edge({5, 0}, {3, 0});
+    g.add_edge({6, 0}, {3, 0});
+    g.add_edge({3, 0}, {2, 0});
+    g.add_edge({3, 0}, {1, 0});
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    auto active = g.collect_active_unitigs();
+
+    std::string mark_l = nFlankL.substr(0, 400);
+    std::string mark_r = nFlankR.substr(nFlankR.size() - 400);
+    std::string mark_l_rc = rev_comp_str(mark_l);
+    std::string mark_r_rc = rev_comp_str(mark_r);
+    bool collapsed_join = false;
+    size_t bad_len = 0u;
+    for (const auto& u : active) {
+        const bool has_fwd = (u.seq.find(mark_l) != std::string::npos && u.seq.find(mark_r) != std::string::npos);
+        const bool has_rev = (u.seq.find(mark_l_rc) != std::string::npos && u.seq.find(mark_r_rc) != std::string::npos);
+        if ((has_fwd || has_rev) && u.seq.size() + 100u < truth.size()) {
+            collapsed_join = true;
+            bad_len = u.seq.size();
+        }
+    }
+    std::cout << "  t69 active=" << active.size() << " truth=" << truth.size()
+              << " collapsed_join=" << collapsed_join << " bad_len=" << bad_len << "\n";
+    assert(!collapsed_join);
+    std::cout << "  PASS (no collapsed chimeric weld across 5-copy 1230 bp tandem repeat cluster)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -5152,6 +5617,11 @@ int main(int argc, char* argv[]) {
     test_62_circularizer_multi_plasmid_and_overhang_trim();
     test_63_cpp_polypolish_engine();
     test_64_merged_false_collapse_revert_guard();
-    std::cout << "\n[ALL 65 TEST SUITES PASSED]\n";
+    test_65_lossless_dual_view_deadend_and_2node_pe();
+    test_66_stage_b_backbone_and_asymmetric_shared_llr();
+    test_67_contig_polisher_circular_seam();
+    test_68_polypolish_circular_pad_boundary_lowcov_paralog();
+    test_69_internal_multi_chord_and_seam_symmetry_guard();
+    std::cout << "\n[ALL 70 TEST SUITES PASSED]\n";
     return 0;
 }

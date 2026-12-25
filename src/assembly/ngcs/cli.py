@@ -295,6 +295,7 @@ def main():
                 ont_est_cov=ont_est_cov,
                 sr_mode=sr_mode,
                 strategy=hybrid_strategy_req,
+                unitigs_fa=unitigs_fa,
             )
             if verbose:
                 print(

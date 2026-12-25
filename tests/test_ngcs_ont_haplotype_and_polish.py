@@ -340,3 +340,121 @@ def test_filter_local_homopolymer_does_not_drop_long_read():
     long_read = _rand_seq(5000, seed=77) + ("A" * 35) + _rand_seq(5000, seed=88)
     cleaned, reason = clean_read_sequence_with_reason(long_read)
     assert cleaned is not None and len(cleaned) >= 9900, f"unexpected drop: {reason}"
+
+
+def test_isolate_bubble_pop_guards_non_homologous_arm_and_cycle_head_trim():
+    """Wave 10: isolate 模式气泡消解须校验序列同源性保护结构变异臂，且纯环末边跨起点时须同步裁切首块。"""
+    sg_iso = DirectedStringGraphAssembler(max_dv=0.10, is_metagenome=False, verbose=False)
+    seq_a = _rand_seq(2400, seed=1001)
+    seq_b = _rand_seq(2350, seed=1002)  # 完全不相关的非同源插入/结构重排臂，但长度相近
+    seq_cache = {
+        "u": _rand_seq(2000, seed=1000),
+        "a": seq_a,
+        "b": seq_b,
+        "w": _rand_seq(2000, seed=1003),
+    }
+    out_e = {
+        ("u", 0): {
+            ("a", 0): {"edge_len": 1200, "score": 1600.0, "dv": 0.01, "ovlp_len": 800, "u_en": 2000, "v_en": 800, "support": 5},
+            ("b", 0): {"edge_len": 1150, "score": 1400.0, "dv": 0.01, "ovlp_len": 800, "u_en": 2000, "v_en": 800, "support": 4},
+        },
+        ("a", 0): {("w", 0): {"edge_len": 1200, "score": 1600.0, "dv": 0.01, "ovlp_len": 800, "u_en": 2400, "v_en": 800, "support": 5}},
+        ("b", 0): {("w", 0): {"edge_len": 1150, "score": 1400.0, "dv": 0.01, "ovlp_len": 800, "u_en": 2350, "v_en": 800, "support": 4}},
+        ("w", 0): {},
+    }
+    in_e = {
+        ("u", 0): {},
+        ("a", 0): {("u", 0): out_e[("u", 0)][("a", 0)]},
+        ("b", 0): {("u", 0): out_e[("u", 0)][("b", 0)]},
+        ("w", 0): {("a", 0): out_e[("a", 0)][("w", 0)], ("b", 0): out_e[("b", 0)][("w", 0)]},
+    }
+    assert sg_iso._pop_bubbles(out_e, in_e, is_metagenome=False, seq_cache=seq_cache) == 0
+    assert ("b", 0) in out_e[("u", 0)]
+
+    # 纯环闭合末边 (idx == len - 1, next_idx == 0) 跨过短读段产生 shift > 0 时，必须同步修剪 chunks[0] 头部防止多出 shift bp 伪串联
+    ring = _rand_seq(3000, seed=2002)
+    cyc_cache = {
+        "r0": ring[2500:] + ring[:1500],  # 2000 bp: ring[2500..3000) + ring[0..1500)
+        "r1": ring[800:2900],             # 2100 bp: ring[800..2900)
+        "r2": ring[2000:] + ring[:400],   # 1400 bp: ring[2000..3000) + ring[0..400)
+    }
+    nodes_p = [("r0", 0), ("r1", 0), ("r2", 0)]
+    edges_p = [
+        {"u_en": 2000, "v_en": 700},   # r0[1300:2000] == r1[0:700] (ends at ring[1500])
+        {"u_en": 2100, "v_en": 900},   # r1[1200:2100] == r2[0:900] (ends at ring[2900])
+        {"u_en": 700, "v_en": 200},    # close_edge r2[500:700] == r0[0:200] (ends at ring[2700] -> shift=200 on last hop!)
+    ]
+    spelled = sg_iso._spell_unitig_sequence(nodes_p, edges_p, True, cyc_cache)
+    assert len(spelled) == len(ring)
+    assert ring in (spelled + spelled)
+
+
+def test_post_processor_linear_80kb_not_wrapped_and_rrna_not_foldback():
+    """Wave 10: >=80 kb 线性 contig 不得伪造 T+T 环面去重，且含反向 rRNA 操纵子的正常染色体不得被发卡腰斩。"""
+    from src.assembly.ngcs.spectral.backbone import reverse_complement
+
+    pp = AssemblyPostProcessor(min_containment_identity=0.98, min_length=1000, platform="ont", verbose=False)
+    lin_90k = _rand_seq(90000, seed=3001)
+    # 构造跨越线性首尾两端的 6 kb 真实桥接片段（仅当线性被错误当成环 T+T 时才会被吞掉）
+    bridge_6k = lin_90k[-3000:] + lin_90k[:3000]
+    kept = pp.purge_contained_subsets([("lin90k", lin_90k, False), ("bridge6k", bridge_6k, False)])
+    kept_names = {r[0] for r in kept}
+    assert "bridge6k" in kept_names
+
+    # 构造 70 kb 正常单倍体染色体，包含一对相距 25 kb 的 5.2 kb 反向互补 rRNA 拷贝（4+ 个探针落在同一对称轴）
+    rrna = _rand_seq(5200, seed=3002)
+    normal_chr = (
+        _rand_seq(12000, seed=3003)
+        + rrna
+        + _rand_seq(25000, seed=3004)
+        + reverse_complement(rrna)
+        + _rand_seq(22600, seed=3005)
+    )
+    disjointed = pp.disjoint_hairpins([("chr1", normal_chr, False)])
+    assert len(disjointed) == 1 and disjointed[0][0] == "chr1" and len(disjointed[0][1]) == len(normal_chr)
+
+
+def test_circular_seam_homopolymer_calibration():
+    """Wave 10: 环状 contig 的 Pileup-Cal 须提供环面悬垂缓冲并还原跨 0|L 接缝的同聚物与 SNP 校准。"""
+    from types import SimpleNamespace
+
+    ring_base = list(_rand_seq(3600, seed=4004))
+    # 在环起点 pos 0..4 放置 5-bp AAAAA 草图错误，真实应为 4-bp AAAA（1-bp 删除正好贴在 pos 0）
+    ring_base[:7] = list("AAAAACG")
+    ring_base[-4:] = list("TGCA")
+    draft_ring = "".join(ring_base)
+
+    pol = HierarchicalPolisher(passes=1)
+    captured_refs: List[str] = []
+
+    def _fake_write_text(content: str, target_path: str, is_wsl: bool) -> None:
+        del target_path, is_wsl
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip() and not ln.startswith(">")]
+        captured_refs.append("".join(lines))
+
+    def _fake_popen(cmd, **kwargs):
+        del cmd, kwargs
+        ext_ref = captured_refs[-1]
+        # 环状扩展旋转后，原 pos 0 接缝现在位于内部偏移 rot_off 处，模拟 6f+6r 读段在此处删掉 1 个 A
+        seam_idx = ext_ref.find("TGCA" + "AAAAACG")
+        assert seam_idx >= 500, "circular Pileup-Cal did not rotate/pad 0|L seam into safe interior!"
+        a_pos = seam_idx + 4  # 'A' run start
+        win_s = a_pos - 60
+        read_seq = ext_ref[win_s:a_pos] + "AAAACG" + ext_ref[a_pos + 7 : a_pos + 140]
+        cigar = f"60=1D{len(read_seq) - 60}="
+        qual = "I" * len(read_seq)
+        rows = []
+        for i in range(6):
+            rows.append(f"cf{i}\t0\tctg\t{win_s + 1}\t60\t{cigar}\t*\t0\t0\t{read_seq}\t{qual}\n")
+            rows.append(f"cr{i}\t16\tctg\t{win_s + 1}\t60\t{cigar}\t*\t0\t0\t{read_seq}\t{qual}\n")
+        return SimpleNamespace(stdout=io.StringIO("".join(rows)), wait=lambda: 0)
+
+    with patch("src.assembly.ngcs.consensus.hierarchical_polisher._write_text_to_target", side_effect=_fake_write_text), \
+         patch("src.assembly.ngcs.consensus.hierarchical_polisher.popen_process", side_effect=_fake_popen):
+        cal_seq, n_fix = pol._calibrate_homopolymers_with_reads(
+            draft_ring, "reads.fq", "/tmp/slot", ["minimap2"], False, 2, "ctg", is_circular=True
+        )
+    assert n_fix >= 1
+    assert len(cal_seq) == len(draft_ring) - 1
+
+

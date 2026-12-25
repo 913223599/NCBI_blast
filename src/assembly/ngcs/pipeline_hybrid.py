@@ -651,6 +651,7 @@ def _score_candidates_variant_llr(
     total_hits = [0.0] * m
     total_possible = [float(max(1, len(ds))) for ds in disc_sets]
     llr_scores = [0.0] * m
+    informative_reads = 0
 
     for rk in read_kmer_sets:
         per_read_frac = []
@@ -663,11 +664,12 @@ def _score_candidates_variant_llr(
             per_read_frac.append(h_cnt / float(len(ds)))
         max_f = max(per_read_frac)
         if max_f > 0.0:
+            informative_reads += 1
             for idx, f_val in enumerate(per_read_frac):
                 llr_scores[idx] += (f_val - 0.5) * log_odds_match
 
-    # 若没有任何读段命中差异 k-mer，回退普通 k-mer 得分
-    if max(total_hits) <= 0.0:
+    # 若有效命中差异位点的独立读段不足（多读段场景仅 1 条噪声命中），回退保守全局得分防亚株串扰
+    if max(total_hits) <= 0.0 or (len(read_kmer_sets) >= 2 and informative_reads < 2):
         return [0.0] * m, raw_scores, False
 
     # 将差异命中率与 LLR 合成单调判别分
@@ -971,7 +973,8 @@ def _racon_consensus_gap(
         rds_arg = to_exec_path(rds_fa, use_wsl=use_wsl)
         t_use = max(1, min(threads, 4))
         cur_seq = template
-        consensus = template
+        consensus: Optional[str] = None
+        min_accept_len = max(60, int(med_len * 0.50))
         for r_idx in range(2):
             if r_idx > 0:
                 tpl_fa_next = os.path.join(work_win, f"tpl_{r_idx}.fa")
@@ -995,7 +998,7 @@ def _racon_consensus_gap(
 
             lines = [ln.strip() for ln in res_rc.stdout.splitlines() if ln.strip() and not ln.startswith(">")]
             cand_cons = "".join(lines).upper()
-            if lo <= len(cand_cons) <= hi:
+            if min_accept_len <= len(cand_cons) <= hi:
                 consensus = cand_cons
                 cur_seq = cand_cons
             else:
@@ -1061,49 +1064,58 @@ def _extract_gap_seqs_from_cache(
 
 
 def _locate_anchor_cut_left(left_buf: str, cons: str, max_flank: int = 600) -> int:
-    """在 cons 首部寻找与 left_buf 尾部精确匹配的锚点切口位置（返回 cons 中应跳过的前缀长度）。"""
+    """在 cons 首部定位 left_buf 尾部精确结束切口（返回 cons 中应跳过的左侧翼前缀长度）。"""
     lw = min(len(left_buf), max_flank)
     cw = min(len(cons), max_flank)
+    if lw >= 25 and cw >= 25:
+        exact_l, _ = find_overlap_edlib(left_buf[-lw:], cons[:cw], min_overlap=25, max_divergence=0.0)
+        if exact_l > 0:
+            return exact_l
+    # 半全局定位 left_buf 尾端锚点在 cons 首部的精确结束坐标（容忍 ONT 侧翼 SNP 与 Indel 长度伸缩）
+    for probe_len in (min(len(left_buf), 120), min(len(left_buf), 60)):
+        search_len = min(len(cons), max_flank)
+        if probe_len >= 25 and search_len >= probe_len:
+            probe = left_buf[-probe_len:]
+            max_ed = max(2, int(probe_len * 0.14))
+            aln = edlib.align(probe, cons[:search_len], mode="HW", task="locations", k=max_ed)
+            raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
+            locs = aln.get("locations") if isinstance(aln, dict) else None
+            if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
+                # 取最后一个最接近间隙侧的合法结束点 + 1
+                return min(len(cons), int(locs[-1][1]) + 1)
     if lw >= 25 and cw >= 25:
         cand_l, _ = find_overlap_edlib(left_buf[-lw:], cons[:cw], min_overlap=25, max_divergence=0.08)
         if cand_l > 0:
             return cand_l
-    # 回退：用 left_buf 尾端小锚点在 cons 首部做半全局定位（允许轻度 ONT 共识误差）
-    probe_len = min(len(left_buf), 120)
-    search_len = min(len(cons), max_flank)
-    if probe_len >= 30 and search_len >= probe_len:
-        probe = left_buf[-probe_len:]
-        max_ed = max(2, int(probe_len * 0.12))
-        aln = edlib.align(probe, cons[:search_len], mode="HW", task="locations", k=max_ed)
-        raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
-        locs = aln.get("locations") if isinstance(aln, dict) else None
-        if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
-            return min(len(cons), int(locs[0][1]) + 1)
     return 0
 
 
 def _locate_anchor_cut_right(cons: str, right_seq: str, max_flank: int = 600) -> Tuple[int, int]:
     """
-    在 cons 尾部与 right_seq 首部寻找锚点切口。
-    返回: (cons_keep_end, right_skip_start)
+    在 cons 尾部定位 right_seq 首部的起始切口，始终裁除 cons 右端含错 ONT 侧翼并 100% 保留 0-Indel right_seq。
+    返回: (cons_keep_end, right_skip_start=0)
     """
     cw = min(len(cons), max_flank)
     rw = min(len(right_seq), max_flank)
     if cw >= 25 and rw >= 25:
+        exact_r, _ = find_overlap_edlib(cons[-cw:], right_seq[:rw], min_overlap=25, max_divergence=0.0)
+        if exact_r > 0:
+            return max(0, len(cons) - exact_r), 0
+    for probe_len in (min(len(right_seq), 120), min(len(right_seq), 60)):
+        search_len = min(len(cons), max_flank)
+        if probe_len >= 25 and search_len >= probe_len:
+            probe = right_seq[:probe_len]
+            tail_off = len(cons) - search_len
+            max_ed = max(2, int(probe_len * 0.14))
+            aln = edlib.align(probe, cons[tail_off:], mode="HW", task="locations", k=max_ed)
+            raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
+            locs = aln.get("locations") if isinstance(aln, dict) else None
+            if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
+                return tail_off + int(locs[0][0]), 0
+    if cw >= 25 and rw >= 25:
         cand_r, _ = find_overlap_edlib(cons[-cw:], right_seq[:rw], min_overlap=25, max_divergence=0.08)
         if cand_r > 0:
-            return len(cons), cand_r
-    probe_len = min(len(right_seq), 120)
-    search_len = min(len(cons), max_flank)
-    if probe_len >= 30 and search_len >= probe_len:
-        probe = right_seq[:probe_len]
-        tail_off = len(cons) - search_len
-        max_ed = max(2, int(probe_len * 0.12))
-        aln = edlib.align(probe, cons[tail_off:], mode="HW", task="locations", k=max_ed)
-        raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
-        locs = aln.get("locations") if isinstance(aln, dict) else None
-        if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
-            return tail_off + int(locs[0][0]), 0
+            return max(0, len(cons) - cand_r), 0
     return len(cons), 0
 
 
@@ -1113,8 +1125,13 @@ def _stitch_cons_into_pair(
     right_seq: str,
     is_last: bool,
     skip_last_anchor: bool,
+    already_trimmed: bool = False,
 ) -> Tuple[str, int]:
-    """将侧翼锚定共识补洞序列与左右短读锚点精确对齐修剪边界后无缝缝合，消除硬接缝 Indel。"""
+    """将侧翼锚定共识补洞序列与左右短读锚点精确对齐修剪边界后无缝缝合，消除硬接缝 Indel 与侧翼污染。"""
+    if already_trimmed:
+        if is_last and skip_last_anchor:
+            return left_buf + cons, 0
+        return left_buf + cons + right_seq, 0
     ov_l = 0
     cons_end = len(cons)
     ov_r = 0
@@ -1122,7 +1139,11 @@ def _stitch_cons_into_pair(
         ov_l = _locate_anchor_cut_left(left_buf, cons, max_flank=600)
         cons_end, ov_r = _locate_anchor_cut_right(cons, right_seq, max_flank=600)
     if cons_end < ov_l:
-        # 极端情况下锚点左右重叠（微重叠/零间隙）：回退直接裁剪左侧并尝试微重叠闭合
+        # 锚点在 cons 内交叠表明左右短读 unitig 实际存在微重叠，优先在双侧 0-Indel 短读间直接微重叠闭合
+        est_ov = ov_l - cons_end
+        micro_st, micro_ov, _ = _stitch_pair_micro_overlap(left_buf, right_seq, est_overlap=est_ov)
+        if micro_st:
+            return (left_buf, micro_ov) if (is_last and skip_last_anchor) else (micro_st, 0)
         body = ""
     else:
         body = cons[ov_l:cons_end]
@@ -1155,7 +1176,11 @@ def _expand_edge_chain(
             if len(node_chain) == 2:
                 est_gap = med_gap
             else:
-                sum_mid = sum(len(unitig_dict[n[0]]) for n in best_mid)
+                sum_mid = 0
+                for m_idx, mn in enumerate(best_mid):
+                    mlen = len(unitig_dict[mn[0]])
+                    ov_prev = out_edges.get(node_chain[m_idx], {}).get(mn, 55)
+                    sum_mid += max(1, mlen - ov_prev)
                 est_gap = max(0, med_gap - sum_mid)
             dbg_mid, _dbg_kind = _resolve_gap_with_dbg(
                 u_a,
@@ -1181,29 +1206,44 @@ def _fill_subgap_with_reads(
     threads: int,
     stats: Dict[str, Any],
     enable_racon: bool,
-) -> Optional[str]:
-    """基于携带左右锚点侧翼的长读切片执行 racon 或短间隙多数投票共识。"""
+    left_anchor: str = "",
+    right_anchor: str = "",
+) -> Tuple[Optional[str], bool]:
+    """基于携带左右锚点侧翼的长读切片执行短间隙剥离投票或 racon 共识，返回 (序列, 是否已剥离侧翼)。"""
     if len(use_seqs) < 3:
-        return None
+        return None, False
     sub_med = round(median(len(s) for s in use_seqs))
     if sub_med == 0 and abs(est_bp) <= 2:
-        return ""
+        return "", True
+    # 针对 <60 bp 短物理间隙：先在单读段上剥离左右锚点侧翼，直接走零外部进程多数投票
+    if -15 <= est_bp < 60 and left_anchor and right_anchor:
+        trimmed_gaps: List[str] = []
+        for s in use_seqs:
+            cl = _locate_anchor_cut_left(left_anchor, s, max_flank=450)
+            cr, _ = _locate_anchor_cut_right(s, right_anchor, max_flank=450)
+            if cl > 0 and cr < len(s) and 0 <= (cr - cl) < 60:
+                trimmed_gaps.append(s[cl:cr])
+        if len(trimmed_gaps) >= 3:
+            short_t = _consensus_short_gap(trimmed_gaps)
+            if short_t is not None and "N" not in short_t:
+                stats["short_consensus_gaps_filled"] = stats.get("short_consensus_gaps_filled", 0) + 1
+                return short_t, True
     if enable_racon and sub_med >= 60:
         cons = _racon_consensus_gap(use_seqs, threads=threads)
         if cons:
             stats["racon_consensus_gaps_filled"] += 1
-            return cons
+            return cons, False
     if 0 < sub_med < 60:
         short_c = _consensus_short_gap(use_seqs)
         if short_c is not None and "N" not in short_c:
             stats["short_consensus_gaps_filled"] = stats.get("short_consensus_gaps_filled", 0) + 1
-            return short_c
+            return short_c, False
     if enable_racon and sub_med >= 40:
         cons = _racon_consensus_gap(use_seqs, threads=threads)
         if cons:
             stats["racon_consensus_gaps_filled"] += 1
-            return cons
-    return None
+            return cons, False
+    return None, False
 
 
 def _append_gap_hop(
@@ -1223,6 +1263,7 @@ def _append_gap_hop(
     enable_racon: bool,
 ) -> Tuple[str, int, bool]:
     """拼接单跳相邻节点：依次尝试精确重叠、微重叠闭合、侧翼锚定共识，最后诚实填 N。"""
+    del u_a, u_b
     stitched, ov_used, _kind = _stitch_pair_exact(cur_buf, seq_b, dbg_ovlp=dbg_ov)
     if stitched:
         return (cur_buf, ov_used, False) if (is_last and skip_last_anchor) else (stitched, 0, False)
@@ -1233,9 +1274,13 @@ def _append_gap_hop(
             stats["micro_overlap_closed"] = stats.get("micro_overlap_closed", 0) + 1
             return (cur_buf, micro_ov, False) if (is_last and skip_last_anchor) else (micro_st, 0, False)
 
-    cons = _fill_subgap_with_reads(sub_seqs, cur_est_gap, threads, stats, enable_racon)
+    cons, is_trimmed = _fill_subgap_with_reads(
+        sub_seqs, cur_est_gap, threads, stats, enable_racon, left_anchor=cur_buf, right_anchor=seq_b
+    )
     if cons is not None:
-        joined, dst_trim_c = _stitch_cons_into_pair(cur_buf, cons, seq_b, is_last, skip_last_anchor)
+        joined, dst_trim_c = _stitch_cons_into_pair(
+            cur_buf, cons, seq_b, is_last, skip_last_anchor, already_trimmed=is_trimmed
+        )
         return joined, (dst_trim_c if (is_last and skip_last_anchor) else 0), False
 
     micro_fb, micro_fb_ov, _ = _stitch_pair_micro_overlap(cur_buf, seq_b, est_overlap=0)
@@ -2009,18 +2054,15 @@ def _dedup_contained_short_scaffolds(final_scaffolds: List[Dict[str, Any]]) -> L
 def _collect_wanted_gap_ids(selected_bridges, transition_midpaths, transition_gap_slices, pair_gap_slices, unitig_dict, out_edges) -> Set[str]:
     wanted: Set[str] = set()
     for src, dst in selected_bridges.items():
+        for sl in transition_gap_slices.get((src, dst), [])[:35]:
+            wanted.add(sl[0])
         mid_c = transition_midpaths.get((src, dst), Counter())
-        best_m = sorted(mid_c.items(), key=lambda kv: (kv[1] >= 2 and len(kv[0]) > 0, kv[1], len(kv[0])), reverse=True)[0][0] if mid_c else ()
-        chain_tmp = [src] + list(best_m) + [dst]
-        needs_reads = False
-        for ua, ub in zip(chain_tmp, chain_tmp[1:]):
-            if not _stitch_pair_exact(_oriented_seq(unitig_dict, ua), _oriented_seq(unitig_dict, ub), out_edges.get(ua, {}).get(ub, 0))[0]:
-                needs_reads = True
-                for sl in pair_gap_slices.get((ua, ub), [])[:30]:
-                    wanted.add(sl[0])
-        if needs_reads:
-            for sl in transition_gap_slices.get((src, dst), [])[:30]:
-                wanted.add(sl[0])
+        for cand_m, _cnt in mid_c.most_common(3):
+            chain_tmp = [src] + list(cand_m) + [dst]
+            for ua, ub in zip(chain_tmp, chain_tmp[1:]):
+                if not _stitch_pair_exact(_oriented_seq(unitig_dict, ua), _oriented_seq(unitig_dict, ub), out_edges.get(ua, {}).get(ub, 0))[0]:
+                    for sl in pair_gap_slices.get((ua, ub), [])[:35]:
+                        wanted.add(sl[0])
     return wanted
 
 
@@ -2475,27 +2517,93 @@ def assemble_hybrid_from_unitigs(
     return manifest_data
 
 
+def _parse_unitig_header_lens_depths(unitigs_fa: str) -> List[Tuple[int, float]]:
+    """快速扫描短读 unitigs FASTA header 提取 (length, depth) 供多丰度复制子同质性检验（不加载大序列）。"""
+    if not unitigs_fa or not os.path.exists(unitigs_fa):
+        return []
+    items: List[Tuple[int, float]] = []
+    cur_hdr = ""
+    cur_seq_len = 0
+    try:
+        with open(unitigs_fa, "r", encoding="utf-8", errors="ignore") as fh:
+            for raw in fh:
+                s = raw.strip()
+                if not s:
+                    continue
+                if s.startswith(">"):
+                    if cur_hdr:
+                        m_len = re.search(r"(?:length|len)=([0-9]+)", cur_hdr)
+                        m_dep = re.search(r"(?:depth|dp)=([0-9.]+)", cur_hdr)
+                        u_len = int(m_len.group(1)) if m_len else cur_seq_len
+                        u_dep = float(m_dep.group(1)) if m_dep else 0.0
+                        if u_len > 0 and u_dep > 0.0:
+                            items.append((u_len, u_dep))
+                    cur_hdr = s[1:]
+                    cur_seq_len = 0
+                else:
+                    cur_seq_len += len(s)
+            if cur_hdr:
+                m_len = re.search(r"(?:length|len)=([0-9]+)", cur_hdr)
+                m_dep = re.search(r"(?:depth|dp)=([0-9.]+)", cur_hdr)
+                u_len = int(m_len.group(1)) if m_len else cur_seq_len
+                u_dep = float(m_dep.group(1)) if m_dep else 0.0
+                if u_len > 0 and u_dep > 0.0:
+                    items.append((u_len, u_dep))
+    except OSError:
+        return []
+    return items
+
+
 def select_hybrid_strategy(
     *,
     ont_n50: float,
     ont_est_cov: float,
     sr_mode: str,
     strategy: str = "auto",
+    unitigs_fa: Optional[str] = None,
 ) -> str:
     """
     自适应混合组装策略路由器：
     - strategy 显式指定为 "ont_first" 或 "sr_first" 时直接返回；
     - "auto" 时：若非 metagenome 家族单菌模式且 ont_est_cov >= 25 且 ont_n50 >= 5000，
-      返回 "ont_first"（长读高连续性主干 + 短读小质粒补救 + Polypolish 抛光）；
-      否则返回 "sr_first"（短读 0-Indel unitig 骨架 + 长读桥接）。
+      进一步核验短读大型复制子（>=20 kb，排除 <20 kb 高拷贝小质粒与短重复元件）的丰度同质性：
+      若存在多丰度大复制子共组装（如宿主+噬菌体+前噬菌体，深度偏离长度加权中位 >=2.5x 或 <=0.65x，
+      或按丰度反演的最低大复制子预期 ONT 覆盖度 <25x），路由 "sr_first" 保护 0-Indel 分相骨架；
+      否则均质单菌返回 "ont_first"（长读高连续性主干 + 短读小质粒补救 + Polypolish 抛光）。
     """
     norm = (strategy or "auto").strip().lower()
     if norm in ("ont_first", "sr_first"):
         return norm
     mode_low = (sr_mode or "isolate").strip().lower()
-    if "metagenome" not in mode_low and float(ont_est_cov) >= 25.0 and float(ont_n50) >= 5000.0:
-        return "ont_first"
-    return "sr_first"
+    if "metagenome" in mode_low or float(ont_est_cov) < 25.0 or float(ont_n50) < 5000.0:
+        return "sr_first"
+    if unitigs_fa:
+        ld_items = _parse_unitig_header_lens_depths(unitigs_fa)
+        large = sorted(
+            [(u_len, u_dep) for u_len, u_dep in ld_items if u_len >= 20000 and u_dep > 0.0],
+            key=lambda x: x[1],
+        )
+        if len(large) >= 2:
+            tot_large_bp = sum(u_len for u_len, _ in large)
+            acc_bp = 0
+            d_med = large[-1][1]
+            for u_len, u_dep in large:
+                acc_bp += u_len
+                if acc_bp * 2 >= tot_large_bp:
+                    d_med = u_dep
+                    break
+            d_min = large[0][1]
+            d_max = large[-1][1]
+            if d_med > 0.0 and (d_max >= 2.5 * d_med or d_min <= 0.65 * d_med):
+                return "sr_first"
+            tot_all_bp = sum(u_len for u_len, _ in ld_items)
+            tot_all_mass = sum(u_len * u_dep for u_len, u_dep in ld_items)
+            if tot_all_bp > 0 and tot_all_mass > 0.0:
+                mean_sr_dep = tot_all_mass / float(tot_all_bp)
+                est_min_large_ont = float(ont_est_cov) * (d_min / mean_sr_dep)
+                if est_min_large_ont < 25.0:
+                    return "sr_first"
+    return "ont_first"
 
 
 def _compute_covered_fraction_kmer(query_seq: str, ref_kmer_set: Set[str], k: int = 21) -> float:
@@ -2602,11 +2710,10 @@ def _rescue_unmapped_sr_plasmids(
             seq = str(sc.get("sequence") or "").upper()
             if len(seq) < k_val:
                 continue
-            step = 1 if len(seq) <= 500_000 else 2
-            for i in range(0, len(seq) - k_val + 1, step):
+            for i in range(0, len(seq) - k_val + 1):
                 ref_kmers.add(seq[i : i + k_val])
             rc_seq = reverse_complement(seq)
-            for i in range(0, len(rc_seq) - k_val + 1, step):
+            for i in range(0, len(rc_seq) - k_val + 1):
                 ref_kmers.add(rc_seq[i : i + k_val])
         for r in candidates:
             cov_fracs[r["name"]] = _compute_covered_fraction_kmer(r["sequence"], ref_kmers, k=k_val)

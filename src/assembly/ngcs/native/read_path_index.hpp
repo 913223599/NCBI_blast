@@ -646,6 +646,8 @@ public:
 
     std::vector<ReadMapping> mappings;
     std::vector<OrientNode> path_pool;
+    std::vector<ReadMapping> merged_mappings;
+    std::vector<OrientNode> merged_path_pool;
     std::vector<std::vector<uint32_t>> node_to_slots; // sparse inverted index for branching / bubble / end reads
     InsertDist ins;
     size_t ins_sample_count = 0;
@@ -661,10 +663,32 @@ public:
     inline bool spans_multi(size_t slot) const noexcept {
         return slot < mappings.size() && (mappings[slot].flags & FLAG_MULTI) != 0u;
     }
+    inline bool has_merged_pair(size_t pi) const noexcept {
+        return pi < merged_mappings.size() &&
+               (merged_mappings[pi].flags & (FLAG_MAPPED | FLAG_MERGED)) == (FLAG_MAPPED | FLAG_MERGED);
+    }
+    inline bool is_merged_periodic_pair(size_t pi) const noexcept {
+        return pi < merged_mappings.size() &&
+               (merged_mappings[pi].flags & (FLAG_MAPPED | FLAG_MERGED_PERIODIC)) == (FLAG_MAPPED | FLAG_MERGED_PERIODIC);
+    }
+    inline bool has_clean_merged_pair(size_t pi) const noexcept {
+        return has_merged_pair(pi) &&
+               (merged_mappings[pi].flags & FLAG_UNIQUE) != 0u &&
+               (merged_mappings[pi].flags & FLAG_MERGED_PERIODIC) == 0u &&
+               merged_mappings[pi].mm == 0u;
+    }
+    inline const OrientNode* merged_path_data(size_t pi) const noexcept {
+        return merged_path_pool.data() + merged_mappings[pi].path_off;
+    }
+    inline size_t merged_path_size(size_t pi) const noexcept {
+        return static_cast<size_t>(merged_mappings[pi].path_len);
+    }
     inline bool is_merged(size_t slot) const noexcept {
+        if (has_r2 && (slot & 1u) == 0u && has_merged_pair(slot >> 1)) return true;
         return slot < mappings.size() && (mappings[slot].flags & (FLAG_MAPPED | FLAG_MERGED)) == (FLAG_MAPPED | FLAG_MERGED);
     }
     inline bool is_merged_periodic(size_t slot) const noexcept {
+        if (has_r2 && (slot & 1u) == 0u && is_merged_periodic_pair(slot >> 1)) return true;
         return slot < mappings.size() && (mappings[slot].flags & (FLAG_MAPPED | FLAG_MERGED_PERIODIC)) == (FLAG_MAPPED | FLAG_MERGED_PERIODIC);
     }
     inline const OrientNode* path_data(size_t slot) const noexcept {
@@ -1492,17 +1516,15 @@ public:
 
     size_t revert_suspicious_merged_slots(
         const BidirectedUnitigGraph& g,
-        const GraphSeedIndex& idx,
-        const ReadPairPool& pool,
-        const MergeReport& merged_pool,
-        int n_threads
+        const MergeReport& merged_pool
     ) {
-        if (!has_r2 || !ins.estimated || merged_pool.pair_to_merged.size() != n_pairs) return 0u;
-        std::vector<uint32_t> bad_pairs;
+        if (!has_r2 || !ins.estimated || merged_mappings.size() != n_pairs ||
+            merged_pool.pair_to_merged.size() != n_pairs) {
+            return 0u;
+        }
+        size_t reverted = 0u;
         for (size_t pi = 0u; pi < n_pairs; ++pi) {
-            const size_t s1 = pi << 1;
-            if (s1 >= mappings.size()) break;
-            const auto& rm = mappings[s1];
+            const auto& rm = merged_mappings[pi];
             if ((rm.flags & (FLAG_MAPPED | FLAG_MERGED)) != (FLAG_MAPPED | FLAG_MERGED)) continue;
             if ((rm.flags & FLAG_MERGED_PERIODIC) != 0u) continue;
             if (rm.path_len < 2u) continue;
@@ -1510,72 +1532,12 @@ public:
             if (midx == UINT32_MAX || static_cast<size_t>(midx) >= merged_pool.size()) continue;
             const size_t merged_len = merged_pool.seq_len(midx);
             if (is_suspicious_merged_collapse(
-                    g, ins, path_pool.data() + rm.path_off, static_cast<size_t>(rm.path_len), merged_len)) {
-                bad_pairs.push_back(static_cast<uint32_t>(pi));
+                    g, ins, merged_path_pool.data() + rm.path_off, static_cast<size_t>(rm.path_len), merged_len)) {
+                merged_mappings[pi] = ReadMapping{};
+                reverted++;
             }
         }
-        if (bad_pairs.empty()) return 0u;
-
-        // 撤销假缩并合并槽位，回退为原始未合并 (R1, R2) 双端映射并清除 FLAG_MERGED
-        struct RevertOut {
-            std::vector<OrientNode> paths;
-            std::vector<std::pair<uint32_t, ReadMapping>> recs;
-        };
-        const int eff_t = std::max(1, std::min<int>(n_threads, static_cast<int>(bad_pairs.size())));
-        std::vector<RevertOut> routs(static_cast<size_t>(eff_t));
-        #pragma omp parallel num_threads(eff_t) if(eff_t > 1)
-        {
-            int tid = (eff_t > 1) ? omp_get_thread_num() : 0;
-            auto& ro = routs[static_cast<size_t>(tid)];
-            std::string dec_buf;
-            std::vector<OrientNode> pbuf;
-            pbuf.reserve(28);
-            AlignScratch scratch;
-            #pragma omp for schedule(static, 64)
-            for (size_t bi = 0u; bi < bad_pairs.size(); ++bi) {
-                const size_t pi = static_cast<size_t>(bad_pairs[bi]);
-                for (size_t side = 0u; side < 2u; ++side) {
-                    const size_t slot = (pi << 1) + side;
-                    uint32_t soff = 0, eoff = 0;
-                    int mm = 0;
-                    bool uniq = false;
-                    if (align_slot_with_scratch(pool, slot, g, idx, scratch, dec_buf, pbuf, soff, eoff, mm, uniq) &&
-                        !pbuf.empty() && pbuf.size() <= 65535u) {
-                        ReadMapping nm;
-                        nm.path_off = static_cast<uint32_t>(ro.paths.size());
-                        nm.start_off = soff;
-                        nm.end_off = eoff;
-                        nm.path_len = static_cast<uint16_t>(pbuf.size());
-                        nm.flags = static_cast<uint8_t>(
-                            FLAG_MAPPED | (uniq ? FLAG_UNIQUE : 0u) | (pbuf.size() >= 2u ? FLAG_MULTI : 0u)
-                        );
-                        nm.mm = static_cast<uint8_t>(std::min(255, mm));
-                        ro.paths.insert(ro.paths.end(), pbuf.begin(), pbuf.end());
-                        ro.recs.emplace_back(static_cast<uint32_t>(slot), nm);
-                    } else {
-                        ro.recs.emplace_back(static_cast<uint32_t>(slot), ReadMapping{});
-                    }
-                }
-            }
-        }
-        size_t extra_paths = 0u;
-        const size_t base_total = path_pool.size();
-        for (int tid = 0; tid < eff_t; ++tid) extra_paths += routs[static_cast<size_t>(tid)].paths.size();
-        path_pool.resize(base_total + extra_paths);
-        size_t cur_off = base_total;
-        for (int tid = 0; tid < eff_t; ++tid) {
-            auto& ro = routs[static_cast<size_t>(tid)];
-            if (!ro.paths.empty()) {
-                std::memcpy(path_pool.data() + cur_off, ro.paths.data(), ro.paths.size() * sizeof(OrientNode));
-            }
-            for (const auto& rec : ro.recs) {
-                ReadMapping m = rec.second;
-                if ((m.flags & FLAG_MAPPED) != 0u) m.path_off += static_cast<uint32_t>(cur_off);
-                mappings[rec.first] = m;
-            }
-            cur_off += ro.paths.size();
-        }
-        return bad_pairs.size();
+        return reverted;
     }
 
     void build(
@@ -1589,6 +1551,8 @@ public:
     ) {
         mappings.clear();
         path_pool.clear();
+        merged_mappings.clear();
+        merged_path_pool.clear();
         node_to_slots.clear();
         ins = InsertDist{};
         ins_sample_count = 0;
@@ -1603,9 +1567,12 @@ public:
         struct ThreadOut {
             std::vector<std::pair<uint32_t, ReadMapping>> recs;
             std::vector<OrientNode> paths;
+            std::vector<OrientNode> merged_paths;
             std::vector<int64_t> ins_samples;
             size_t slot_lo = 0;
             size_t slot_hi = 0;
+            size_t pair_lo = 0;
+            size_t pair_hi = 0;
         };
         std::vector<ThreadOut> touts(static_cast<size_t>(n_threads));
         constexpr size_t MAX_INS = 50000u;
@@ -1687,6 +1654,9 @@ public:
                 merged_pool->pair_to_merged.size() == n_pairs
             );
             mappings.assign(total_slots, ReadMapping{});
+            if (use_merged) {
+                merged_mappings.assign(n_pairs, ReadMapping{});
+            }
 
             const size_t est_slots_per_t = std::min<size_t>(
                 1000000u,
@@ -1694,6 +1664,9 @@ public:
             );
             for (auto& to : touts) {
                 to.paths.reserve(est_slots_per_t + est_slots_per_t / 4u);
+                if (use_merged) {
+                    to.merged_paths.reserve(est_slots_per_t / 2u + 32u);
+                }
                 to.ins_samples.reserve(std::min<size_t>(max_ins_per_t, 4096u));
             }
 
@@ -1705,6 +1678,8 @@ public:
                 auto& to = touts[static_cast<size_t>(tid)];
                 const size_t p_lo = std::min(n_pairs, static_cast<size_t>(tid) * chunk);
                 const size_t p_hi = std::min(n_pairs, p_lo + chunk);
+                to.pair_lo = p_lo;
+                to.pair_hi = p_hi;
                 to.slot_lo = has_r2 ? (p_lo << 1) : p_lo;
                 to.slot_hi = has_r2 ? (p_hi << 1) : p_hi;
 
@@ -1732,6 +1707,9 @@ public:
                     if (has_r2) {
                         const size_t s1_idx = pi << 1;
                         const size_t s2_idx = s1_idx + 1u;
+                        const bool got1 = map_direct_pool_slot(s1_idx);
+                        const bool got2 = map_direct_pool_slot(s2_idx);
+                        bool sampled_merged_ins = false;
                         if (use_merged) {
                             const uint32_t midx = merged_pool->pair_to_merged[pi];
                             if (midx != UINT32_MAX && static_cast<size_t>(midx) < merged_pool->size()) {
@@ -1746,24 +1724,22 @@ public:
                                     if (merged_pool->is_periodic_or_indel(midx)) {
                                         extra |= FLAG_MERGED_PERIODIC;
                                     }
-                                    ReadMapping rm = make_mapping(static_cast<uint32_t>(to.paths.size()), pbuf, soff, eoff, mm, uniq, extra);
-                                    to.paths.insert(to.paths.end(), pbuf.begin(), pbuf.end());
-                                    mappings[s1_idx] = rm;
+                                    ReadMapping rm = make_mapping(
+                                        static_cast<uint32_t>(to.merged_paths.size()), pbuf, soff, eoff, mm, uniq, extra
+                                    );
+                                    to.merged_paths.insert(to.merged_paths.end(), pbuf.begin(), pbuf.end());
+                                    merged_mappings[pi] = rm;
                                     if (uniq && rm.path_len == 1u && to.ins_samples.size() < max_ins_per_t) {
                                         const int64_t merged_len = static_cast<int64_t>(dec_buf.size());
                                         if (merged_len >= 1 && merged_len <= InsertDist::MAX_SAMPLE_INSERT) {
                                             to.ins_samples.push_back(merged_len);
+                                            sampled_merged_ins = true;
                                         }
                                     }
                                 }
-                                // Keep partner slot explicitly unmapped (zero double-counting)
-                                mappings[s2_idx] = ReadMapping{};
-                                continue;
                             }
                         }
-                        const bool got1 = map_direct_pool_slot(s1_idx);
-                        const bool got2 = map_direct_pool_slot(s2_idx);
-                        if (got1 && got2) {
+                        if (!sampled_merged_ins && got1 && got2) {
                             sample_pair_ins(
                                 to, mappings[s1_idx], mappings[s2_idx],
                                 pool->seq_len(s1_idx), pool->seq_len(s2_idx), to.ins_samples
@@ -1776,12 +1752,16 @@ public:
             }
             // Prefix sum + parallel memcpy of paths and slot path_off relocation
             std::vector<uint32_t> path_bases(static_cast<size_t>(n_threads), 0u);
+            std::vector<uint32_t> m_path_bases(static_cast<size_t>(n_threads), 0u);
             size_t total_paths = 0u;
+            size_t total_m_paths = 0u;
             std::vector<int64_t> all_ins;
             for (int tid = 0; tid < n_threads; ++tid) {
                 auto& to = touts[static_cast<size_t>(tid)];
                 path_bases[static_cast<size_t>(tid)] = static_cast<uint32_t>(total_paths);
                 total_paths += to.paths.size();
+                m_path_bases[static_cast<size_t>(tid)] = static_cast<uint32_t>(total_m_paths);
+                total_m_paths += to.merged_paths.size();
                 if (all_ins.size() < MAX_INS) {
                     size_t take = std::min(to.ins_samples.size(), MAX_INS - all_ins.size());
                     all_ins.insert(all_ins.end(), to.ins_samples.begin(), to.ins_samples.begin() + static_cast<ptrdiff_t>(take));
@@ -1792,6 +1772,9 @@ public:
             ins_sample_count = all_ins.size();
 
             path_pool.resize(total_paths);
+            if (use_merged) {
+                merged_path_pool.resize(total_m_paths);
+            }
             #pragma omp parallel for num_threads(n_threads) schedule(static, 1)
             for (int tid = 0; tid < n_threads; ++tid) {
                 auto& to = touts[static_cast<size_t>(tid)];
@@ -1812,11 +1795,30 @@ public:
                         }
                     }
                 }
+                if (use_merged) {
+                    const uint32_t m_base = m_path_bases[static_cast<size_t>(tid)];
+                    if (!to.merged_paths.empty()) {
+                        std::memcpy(
+                            merged_path_pool.data() + m_base,
+                            to.merged_paths.data(),
+                            to.merged_paths.size() * sizeof(OrientNode)
+                        );
+                        to.merged_paths.clear();
+                        to.merged_paths.shrink_to_fit();
+                    }
+                    if (m_base != 0u) {
+                        for (size_t p = to.pair_lo; p < to.pair_hi; ++p) {
+                            if ((merged_mappings[p].flags & FLAG_MAPPED) != 0u) {
+                                merged_mappings[p].path_off += m_base;
+                            }
+                        }
+                    }
+                }
             }
+            idx.clear();
             if (use_merged && merged_pool != nullptr) {
-                revert_suspicious_merged_slots(g, idx, *pool, *merged_pool, n_threads);
+                revert_suspicious_merged_slots(g, *merged_pool);
             }
-            idx.clear(); // free seed index after suspicious merged revert!
             rebuild_node_to_slots(g, n_threads);
             return;
         }
@@ -1968,14 +1970,6 @@ public:
         std::vector<uint8_t> need_remap(total_slots, 0u);
         #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
         for (size_t s = 0; s < total_slots; ++s) {
-            if (use_merged && (s & 1u) != 0u) {
-                const uint32_t midx = merged_pool->pair_to_merged[s >> 1];
-                if (midx != UINT32_MAX && static_cast<size_t>(midx) < merged_pool->size()) {
-                    // Partner slot of a merged pair stays unmapped
-                    if (is_mapped(s)) need_remap[s] = 1u;
-                    continue;
-                }
-            }
             if (!is_mapped(s) || !is_unique(s)) {
                 need_remap[s] = 1u;
                 continue;
@@ -2061,10 +2055,6 @@ public:
                 #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
                 for (size_t s = 0; s < total_slots; ++s) {
                     if (need_remap[s] != 0u) continue;
-                    if (use_merged && (s & 1u) != 0u) {
-                        const uint32_t midx = merged_pool->pair_to_merged[s >> 1];
-                        if (midx != UINT32_MAX && static_cast<size_t>(midx) < merged_pool->size()) continue;
-                    }
                     const auto& m = mappings[s];
                     const OrientNode* p = path_pool.data() + m.path_off;
                     for (uint16_t j = 0; j < m.path_len; ++j) {
@@ -2111,30 +2101,7 @@ public:
                 uint32_t soff = 0, eoff = 0;
                 int mm = 0;
                 bool uniq = false;
-                uint8_t extra_flags = 0u;
-                bool ok = false;
-                if (use_merged) {
-                    const uint32_t midx = merged_pool->pair_to_merged[s >> 1];
-                    if (midx != UINT32_MAX && static_cast<size_t>(midx) < merged_pool->size()) {
-                        if ((s & 1u) != 0u) {
-                            continue; // partner slot stays cleared
-                        }
-                        merged_pool->decode_into(midx, dec_buf);
-                        if (dec_buf.size() >= static_cast<size_t>(GraphSeedIndex::SK)) {
-                            ok = align_read_with_scratch(g, idx, dec_buf, scratch, pbuf, soff, eoff, mm, uniq);
-                            if (ok) {
-                                extra_flags = FLAG_MERGED;
-                                if (merged_pool->is_periodic_or_indel(midx)) {
-                                    extra_flags |= FLAG_MERGED_PERIODIC;
-                                }
-                            }
-                        }
-                    } else {
-                        ok = align_slot_with_scratch(*pool, s, g, idx, scratch, dec_buf, pbuf, soff, eoff, mm, uniq);
-                    }
-                } else {
-                    ok = align_slot_with_scratch(*pool, s, g, idx, scratch, dec_buf, pbuf, soff, eoff, mm, uniq);
-                }
+                const bool ok = align_slot_with_scratch(*pool, s, g, idx, scratch, dec_buf, pbuf, soff, eoff, mm, uniq);
                 if (!ok || pbuf.empty() || pbuf.size() > 65535u) continue;
                 ReadMapping rm;
                 rm.path_off = static_cast<uint32_t>(to.paths.size());
@@ -2144,8 +2111,7 @@ public:
                 rm.flags = static_cast<uint8_t>(
                     FLAG_MAPPED |
                     (uniq ? FLAG_UNIQUE : 0u) |
-                    (pbuf.size() >= 2u ? FLAG_MULTI : 0u) |
-                    extra_flags
+                    (pbuf.size() >= 2u ? FLAG_MULTI : 0u)
                 );
                 rm.mm = static_cast<uint8_t>(std::min(255, mm));
                 to.paths.insert(to.paths.end(), pbuf.begin(), pbuf.end());
@@ -2227,6 +2193,107 @@ public:
         has_r2 = pool->has_r2;
         n_pairs = pool->pair_count();
 
+        // Incrementally refresh auxiliary merged_mappings view when present
+        if (use_merged && merged_pool != nullptr) {
+            if (merged_mappings.size() != n_pairs) {
+                merged_mappings.assign(n_pairs, ReadMapping{});
+                merged_path_pool.clear();
+            }
+            std::vector<uint32_t> remap_m;
+            std::vector<uint8_t> need_m(n_pairs, 0u);
+            for (size_t pi = 0; pi < n_pairs; ++pi) {
+                const uint32_t midx = merged_pool->pair_to_merged[pi];
+                if (midx == UINT32_MAX || static_cast<size_t>(midx) >= merged_pool->size()) {
+                    merged_mappings[pi] = ReadMapping{};
+                    continue;
+                }
+                const auto& mm_rec = merged_mappings[pi];
+                const bool m_mapped = (mm_rec.flags & FLAG_MAPPED) != 0u;
+                const bool m_uniq = (mm_rec.flags & FLAG_UNIQUE) != 0u;
+                if (!m_mapped || !m_uniq) {
+                    need_m[pi] = 1u;
+                    remap_m.push_back(static_cast<uint32_t>(pi));
+                    continue;
+                }
+                const OrientNode* mp = merged_path_pool.data() + mm_rec.path_off;
+                for (uint16_t j = 0; j < mm_rec.path_len; ++j) {
+                    if (mp[j].u >= old_n || dirty_node[mp[j].u] != 0u) {
+                        need_m[pi] = 1u;
+                        remap_m.push_back(static_cast<uint32_t>(pi));
+                        break;
+                    }
+                }
+            }
+            if (!remap_m.empty()) {
+                std::vector<RemapOut> mouts(static_cast<size_t>(n_threads));
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& mo = mouts[static_cast<size_t>(tid)];
+                    std::string dec_buf;
+                    dec_buf.reserve(320);
+                    std::vector<OrientNode> pbuf;
+                    pbuf.reserve(28);
+                    AlignScratch scratch;
+                    #pragma omp for schedule(static, 256)
+                    for (size_t ri = 0; ri < remap_m.size(); ++ri) {
+                        const size_t pi = static_cast<size_t>(remap_m[ri]);
+                        const uint32_t midx = merged_pool->pair_to_merged[pi];
+                        if (midx == UINT32_MAX || static_cast<size_t>(midx) >= merged_pool->size()) continue;
+                        merged_pool->decode_into(midx, dec_buf);
+                        if (dec_buf.size() < static_cast<size_t>(GraphSeedIndex::SK)) continue;
+                        uint32_t soff = 0, eoff = 0;
+                        int mm = 0;
+                        bool uniq = false;
+                        if (!align_read_with_scratch(g, idx, dec_buf, scratch, pbuf, soff, eoff, mm, uniq)) continue;
+                        if (pbuf.empty() || pbuf.size() > 65535u) continue;
+                        uint8_t extra = FLAG_MERGED;
+                        if (merged_pool->is_periodic_or_indel(midx)) extra |= FLAG_MERGED_PERIODIC;
+                        ReadMapping rm;
+                        rm.path_off = static_cast<uint32_t>(mo.paths.size());
+                        rm.start_off = soff;
+                        rm.end_off = eoff;
+                        rm.path_len = static_cast<uint16_t>(pbuf.size());
+                        rm.flags = static_cast<uint8_t>(
+                            FLAG_MAPPED | (uniq ? FLAG_UNIQUE : 0u) | (pbuf.size() >= 2u ? FLAG_MULTI : 0u) | extra
+                        );
+                        rm.mm = static_cast<uint8_t>(std::min(255, mm));
+                        mo.paths.insert(mo.paths.end(), pbuf.begin(), pbuf.end());
+                        mo.recs.emplace_back(static_cast<uint32_t>(pi), rm);
+                    }
+                }
+                std::vector<OrientNode> next_mpool;
+                for (size_t pi = 0; pi < n_pairs; ++pi) {
+                    if (need_m[pi] != 0u) {
+                        merged_mappings[pi] = ReadMapping{};
+                    } else if ((merged_mappings[pi].flags & FLAG_MAPPED) != 0u) {
+                        auto& m = merged_mappings[pi];
+                        const uint32_t new_off = static_cast<uint32_t>(next_mpool.size());
+                        next_mpool.insert(
+                            next_mpool.end(),
+                            merged_path_pool.begin() + static_cast<ptrdiff_t>(m.path_off),
+                            merged_path_pool.begin() + static_cast<ptrdiff_t>(m.path_off + m.path_len)
+                        );
+                        m.path_off = new_off;
+                    }
+                }
+                for (int tid = 0; tid < n_threads; ++tid) {
+                    auto& mo = mouts[static_cast<size_t>(tid)];
+                    const uint32_t base_off = static_cast<uint32_t>(next_mpool.size());
+                    next_mpool.insert(next_mpool.end(), mo.paths.begin(), mo.paths.end());
+                    for (const auto& rec : mo.recs) {
+                        ReadMapping m = rec.second;
+                        m.path_off += base_off;
+                        merged_mappings[rec.first] = m;
+                    }
+                }
+                merged_path_pool.swap(next_mpool);
+            }
+        } else {
+            merged_mappings.clear();
+            merged_path_pool.clear();
+        }
+
         // Reuse InsertDist when already solidly estimated (>= 2000 samples); otherwise resample from memory mappings
         if (!(ins.estimated && ins_sample_count >= 2000u)) {
             constexpr size_t MAX_INS = 50000u;
@@ -2236,16 +2303,16 @@ public:
                 for (size_t pi = 0; pi < n_pairs && all_ins.size() < MAX_INS; ++pi) {
                     const size_t s1 = pi << 1;
                     const size_t s2 = s1 + 1u;
-                    if (use_merged) {
+                    if (use_merged && merged_pool != nullptr) {
                         const uint32_t midx = merged_pool->pair_to_merged[pi];
-                        if (midx != UINT32_MAX && static_cast<size_t>(midx) < merged_pool->size()) {
-                            if (is_unique(s1) && mappings[s1].path_len == 1u) {
-                                const int64_t merged_len = static_cast<int64_t>(merged_pool->seq_len(midx));
-                                if (merged_len >= 1 && merged_len <= InsertDist::MAX_SAMPLE_INSERT) {
-                                    all_ins.push_back(merged_len);
-                                }
+                        if (midx != UINT32_MAX && static_cast<size_t>(midx) < merged_pool->size() &&
+                            has_merged_pair(pi) && (merged_mappings[pi].flags & FLAG_UNIQUE) != 0u &&
+                            merged_mappings[pi].path_len == 1u) {
+                            const int64_t merged_len = static_cast<int64_t>(merged_pool->seq_len(midx));
+                            if (merged_len >= 1 && merged_len <= InsertDist::MAX_SAMPLE_INSERT) {
+                                all_ins.push_back(merged_len);
+                                continue;
                             }
-                            continue;
                         }
                     }
                     if (!is_unique(s1) || !is_unique(s2)) continue;
@@ -2272,10 +2339,10 @@ public:
             ins_sample_count = all_ins.size();
         }
 
-        if (use_merged && merged_pool != nullptr) {
-            revert_suspicious_merged_slots(g, idx, *pool, *merged_pool, n_threads);
-        }
         idx.clear();
+        if (use_merged && merged_pool != nullptr) {
+            revert_suspicious_merged_slots(g, *merged_pool);
+        }
         rebuild_node_to_slots(g, n_threads);
     }
 };

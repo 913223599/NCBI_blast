@@ -501,7 +501,8 @@ public:
         std::vector<Unitig>& contigs,
         const ReadPairPool& pool,
         int threads,
-        int seed_k = 25
+        int seed_k = 25,
+        bool allow_indel = true
     ) {
         auto t0 = std::chrono::steady_clock::now();
         PolishReport rep;
@@ -549,17 +550,43 @@ public:
             }
             const size_t nb = batch.size();
 
+            // Build circular seam wrap-padding (min(L/2, 300) bp) so reads spanning 0|L polish without blindspots,
+            // while indexing each circular sk-mer start [0, orig_len) exactly once (zero DUP_MARK self-shadowing).
+            std::vector<size_t> orig_lens(nb, 0u);
+            std::vector<size_t> wrap_pads(nb, 0u);
+            std::vector<uint8_t> is_circ_b(nb, 0u);
+            std::vector<std::string> circ_ext_seqs(nb);
+            std::vector<size_t> cnt_off(nb + 1u, 0u);
             std::vector<size_t> base_off(nb + 1u, 0u);
+            size_t ext_batch_bases = 0u;
             for (size_t bi = 0; bi < nb; ++bi) {
-                base_off[bi + 1u] = base_off[bi] + contigs[batch[bi]].seq.size();
+                const Unitig& u = contigs[batch[bi]];
+                const size_t L = u.seq.size();
+                orig_lens[bi] = L;
+                if (u.is_circular && L >= MIN_CONTIG_LEN) {
+                    const size_t pad = std::min<size_t>(L / 2u, 300u);
+                    if (pad >= static_cast<size_t>(sk)) {
+                        is_circ_b[bi] = 1u;
+                        wrap_pads[bi] = pad;
+                        circ_ext_seqs[bi].reserve(L + pad);
+                        circ_ext_seqs[bi].append(u.seq);
+                        circ_ext_seqs[bi].append(u.seq.data(), pad);
+                    }
+                }
+                cnt_off[bi + 1u] = cnt_off[bi] + L;
+                ext_batch_bases += L + wrap_pads[bi];
+                base_off[bi + 1u] = ext_batch_bases;
             }
+            auto get_work_seq = [&](size_t bi) -> const std::string& {
+                return is_circ_b[bi] ? circ_ext_seqs[bi] : contigs[batch[bi]].seq;
+            };
 
-            // Pre-pack batch contigs into flat 2-bit array (0..3 or 0xFF for N) for fast ungapped comparison
-            std::vector<uint8_t> batch_c2bit(batch_bases, 0xFFu);
-            if (batch_bases >= 200000u && n_threads > 1) {
+            // Pre-pack batch contigs (including circular wrap pads) into flat 2-bit array for fast ungapped comparison
+            std::vector<uint8_t> batch_c2bit(ext_batch_bases, 0xFFu);
+            if (ext_batch_bases >= 200000u && n_threads > 1) {
                 #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
                 for (size_t bi = 0; bi < nb; ++bi) {
-                    const std::string& seq = contigs[batch[bi]].seq;
+                    const std::string& seq = get_work_seq(bi);
                     uint8_t* dst = batch_c2bit.data() + base_off[bi];
                     for (size_t p = 0; p < seq.size(); ++p) {
                         dst[p] = char_to_2bit(seq[p]);
@@ -567,7 +594,7 @@ public:
                 }
             } else {
                 for (size_t bi = 0; bi < nb; ++bi) {
-                    const std::string& seq = contigs[batch[bi]].seq;
+                    const std::string& seq = get_work_seq(bi);
                     uint8_t* dst = batch_c2bit.data() + base_off[bi];
                     for (size_t p = 0; p < seq.size(); ++p) {
                         dst[p] = char_to_2bit(seq[p]);
@@ -593,9 +620,9 @@ public:
             std::vector<ContigSlice> slices;
             slices.reserve(nb);
             for (size_t bi = 0; bi < nb; ++bi) {
-                const size_t L = contigs[batch[bi]].seq.size();
+                const size_t L = orig_lens[bi];
                 if (L < static_cast<size_t>(sk)) continue;
-                const size_t total_p = L - static_cast<size_t>(sk) + 1u;
+                const size_t total_p = is_circ_b[bi] ? L : (L - static_cast<size_t>(sk) + 1u);
                 for (size_t pb = 0; pb < total_p; pb += CHUNK_BP) {
                     const size_t pe = std::min(total_p, pb + CHUNK_BP);
                     slices.push_back(ContigSlice{static_cast<uint32_t>(bi), pb, pe});
@@ -800,9 +827,16 @@ public:
                             return;
                         }
                         const bool fwd = (r_is_rc == sp->is_rc);
-                        const int64_t r_start = fwd
+                        int64_t r_start = fwd
                             ? (static_cast<int64_t>(sp->pos) - static_cast<int64_t>(p))
                             : (static_cast<int64_t>(sp->pos + static_cast<uint32_t>(sk) + p) - static_cast<int64_t>(rlen));
+                        if (is_circ_b[sp->local_ci] && r_start < 0) {
+                            const int64_t shifted = r_start + static_cast<int64_t>(orig_lens[sp->local_ci]);
+                            if (shifted >= 0 &&
+                                static_cast<size_t>(shifted) <= orig_lens[sp->local_ci] + wrap_pads[sp->local_ci]) {
+                                r_start = shifted;
+                            }
+                        }
                         const size_t orient_p = fwd ? p : (max_pos - p);
                         bool merged = false;
                         for (auto& v : votes) {
@@ -860,9 +894,12 @@ public:
                         continue;
                     }
 
-                    const std::string& cseq = contigs[batch[primary.local_ci]].seq;
-                    const size_t c_off = base_off[primary.local_ci];
-                    const uint8_t* c2_base = batch_c2bit.data() + c_off;
+                    const std::string& cseq = get_work_seq(primary.local_ci);
+                    const size_t orig_L = orig_lens[primary.local_ci];
+                    const bool circ_ci = (is_circ_b[primary.local_ci] != 0u);
+                    const size_t c_ext_off = base_off[primary.local_ci];
+                    const size_t c_cnt_off = cnt_off[primary.local_ci];
+                    const uint8_t* c2_base = batch_c2bit.data() + c_ext_off;
 
                     // Try ungapped extension in 2-bit space when no strong same-contig indel hint overrides it
                     bool ungapped_ok = false;
@@ -905,12 +942,14 @@ public:
                         // Require >= 2 agreeing anchors for ungapped SNP reference accumulation
                         if (primary.votes < 2) continue;
                         const size_t start_pos = static_cast<size_t>(primary.r_start);
-                        const size_t base_pos = c_off + start_pos;
                         const uint8_t* q2 = q2buf.data();
                         if (use_thread_local_cnt) {
                             uint16_t* target_local = fwd ? local_fwd_ptr : local_rev_ptr;
                             for (size_t i = 0; i < rlen; ++i) {
-                                uint16_t& cell = target_local[(base_pos + i) * 4u + static_cast<size_t>(q2[i])];
+                                size_t rp = start_pos + i;
+                                if (circ_ci && rp >= orig_L) rp -= orig_L;
+                                if (rp >= orig_L) continue;
+                                uint16_t& cell = target_local[(c_cnt_off + rp) * 4u + static_cast<size_t>(q2[i])];
                                 if (cell < std::numeric_limits<uint16_t>::max()) {
                                     cell++;
                                 }
@@ -918,7 +957,10 @@ public:
                         } else {
                             auto& target = fwd ? fwd_cnt : rev_cnt;
                             for (size_t i = 0; i < rlen; ++i) {
-                                const size_t idx = (base_pos + i) * 4u + static_cast<size_t>(q2[i]);
+                                size_t rp = start_pos + i;
+                                if (circ_ci && rp >= orig_L) rp -= orig_L;
+                                if (rp >= orig_L) continue;
+                                const size_t idx = (c_cnt_off + rp) * 4u + static_cast<size_t>(q2[i]);
                                 if (target[idx].load(std::memory_order_relaxed) < 65000u) {
                                     target[idx].fetch_add(1u, std::memory_order_relaxed);
                                 }
@@ -932,6 +974,10 @@ public:
                         continue;
                     }
 
+                    if (!allow_indel) {
+                        continue;
+                    }
+
                     // Indel branch: convert 2-bit buffer to chars on demand -> locate breakpoint via LCP/LCS.
                     qbuf.resize(rlen);
                     for (size_t i = 0; i < rlen; ++i) {
@@ -942,11 +988,17 @@ public:
                         static_cast<size_t>(sk), hint_delta
                     );
                     if (ic.valid) {
-                        detail_polisher::IndelKey ik{primary.local_ci, ic.pos, ic.del_len, std::move(ic.ins_seq)};
-                        auto& sv = local_indels[ik];
-                        if (fwd) sv.fwd++;
-                        else sv.rev++;
-                        local_mapped++;
+                        uint32_t norm_pos = ic.pos;
+                        if (circ_ci && norm_pos >= static_cast<uint32_t>(orig_L)) {
+                            norm_pos -= static_cast<uint32_t>(orig_L);
+                        }
+                        if (static_cast<size_t>(norm_pos) + static_cast<size_t>(ic.del_len) <= orig_L) {
+                            detail_polisher::IndelKey ik{primary.local_ci, norm_pos, ic.del_len, std::move(ic.ins_seq)};
+                            auto& sv = local_indels[ik];
+                            if (fwd) sv.fwd++;
+                            else sv.rev++;
+                            local_mapped++;
+                        }
                     }
                 }
                 t_mapped[static_cast<size_t>(tid)] = local_mapped;
@@ -985,7 +1037,7 @@ public:
             for (size_t bi = 0; bi < nb; ++bi) {
                 std::string& cseq = contigs[batch[bi]].seq;
                 const size_t L = cseq.size();
-                const size_t c_off = base_off[bi];
+                const size_t c_off = cnt_off[bi];
                 for (size_t pos = 0; pos < L; ++pos) {
                     uint8_t ref_b = char_to_2bit(cseq[pos]);
                     if (ref_b > 3u) continue;
@@ -1048,9 +1100,10 @@ public:
                     const uint32_t alt_tot = alt_f + alt_r;
                     if (alt_tot < 5u) continue;
                     const size_t L = contigs[batch[ik.local_ci]].seq.size();
+                    const bool circ_ci = (is_circ_b[ik.local_ci] != 0u);
                     if (static_cast<size_t>(ik.pos) + static_cast<size_t>(ik.del_len) > L) continue;
 
-                    const size_t c_off = base_off[ik.local_ci];
+                    const size_t c_off = cnt_off[ik.local_ci];
                     auto site_depth = [&](size_t p) -> std::pair<uint32_t, uint32_t> {
                         if (p >= L) return {0u, 0u};
                         uint32_t df = 0u, dr = 0u;
@@ -1061,8 +1114,11 @@ public:
                         }
                         return {df, dr};
                     };
-                    auto d_left = (ik.pos > 0u) ? site_depth(ik.pos - 1u) : site_depth(ik.pos);
-                    const size_t r_idx = std::min<size_t>(L - 1u, static_cast<size_t>(ik.pos) + static_cast<size_t>(ik.del_len));
+                    auto d_left = (ik.pos > 0u)
+                        ? site_depth(ik.pos - 1u)
+                        : (circ_ci ? site_depth(L - 1u) : site_depth(ik.pos));
+                    const size_t raw_r = static_cast<size_t>(ik.pos) + static_cast<size_t>(ik.del_len);
+                    const size_t r_idx = (raw_r < L) ? raw_r : (circ_ci ? (raw_r % L) : (L - 1u));
                     auto d_right = site_depth(r_idx);
                     // Use mean flanking coverage (and min with interior for deletions) instead of max(d_left, d_right)
                     // so single-flank spikes never inflate the denominator and suppress valid indels.
@@ -1087,6 +1143,7 @@ public:
                         per_contig[ik.local_ci].push_back(IndelCand{ik.pos, ik.del_len, ik.ins_seq, alt_tot, frac});
                     }
                 }
+                std::vector<size_t> indel_touched_global;
                 for (size_t bi = 0; bi < nb; ++bi) {
                     auto& cands = per_contig[bi];
                     if (cands.empty()) continue;
@@ -1110,11 +1167,30 @@ public:
                         return a.pos > b.pos;
                     });
                     std::string& cseq = contigs[batch[bi]].seq;
+                    bool mod_this = false;
                     for (const auto& s : selected) {
                         if (static_cast<size_t>(s.pos) + static_cast<size_t>(s.del_len) > cseq.size()) continue;
                         cseq.replace(static_cast<size_t>(s.pos), static_cast<size_t>(s.del_len), s.ins_seq);
                         rep.indels_corrected++;
+                        mod_this = true;
                     }
+                    if (mod_this) {
+                        indel_touched_global.push_back(batch[bi]);
+                    }
+                }
+                // Re-scan pure 2-bit SNPs ONLY on contigs modified by short indels so nearby SNPs
+                // previously masked within 150 bp of an indel (including across circular 0|L seams) are recovered.
+                if (allow_indel && !indel_touched_global.empty()) {
+                    std::vector<Unitig> sub_contigs;
+                    sub_contigs.reserve(indel_touched_global.size());
+                    for (size_t gi : indel_touched_global) {
+                        sub_contigs.push_back(contigs[gi]);
+                    }
+                    PolishReport sub_rep = polish_contigs(sub_contigs, pool, threads, seed_k, /*allow_indel=*/false);
+                    for (size_t k_i = 0; k_i < indel_touched_global.size(); ++k_i) {
+                        contigs[indel_touched_global[k_i]].seq = std::move(sub_contigs[k_i].seq);
+                    }
+                    rep.snps_corrected += sub_rep.snps_corrected;
                 }
             }
         }

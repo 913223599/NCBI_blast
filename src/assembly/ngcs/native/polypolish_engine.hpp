@@ -38,6 +38,7 @@ struct CliOptions {
     std::string ref_fa;
     std::string out_fa;
     std::string stats_json;
+    std::string circular_pad_file;
     bool paired = false;
     int min_depth = 5;
     double min_alt_frac = 0.65;
@@ -49,6 +50,8 @@ struct RefContig {
     std::string name;
     std::string header;
     std::string seq;
+    uint32_t orig_len = 0;
+    bool is_circular_padded = false;
 };
 
 struct CigarOp {
@@ -63,9 +66,11 @@ struct SamHit {
     uint16_t flag = 0;
     uint8_t mate_id = 0; // 0 = unpaired/unknown, 1 = R1, 2 = R2
     uint8_t is_rev = 0;
+    uint8_t exact_no_mismatch = 0;
     int nm = -1;
     std::string cigar;
     std::string seq;
+    std::string qual;
 };
 
 struct SamGroup {
@@ -163,6 +168,8 @@ inline bool parse_args(int argc, char** argv, CliOptions& opt, std::string& err)
             opt.out_fa = argv[++i];
         } else if (a == "--stats" && i + 1 < argc) {
             opt.stats_json = argv[++i];
+        } else if (a == "--circular-pad-file" && i + 1 < argc) {
+            opt.circular_pad_file = argv[++i];
         } else if (a == "--min-depth" && i + 1 < argc) {
             opt.min_depth = std::max(1, std::atoi(argv[++i]));
         } else if (a == "--min-alt-frac" && i + 1 < argc) {
@@ -229,6 +236,7 @@ inline bool load_fasta(
         if (line[0] == '>') {
             if (in_rec) {
                 uppercase_inplace(cur.seq);
+                cur.orig_len = static_cast<uint32_t>(cur.seq.size());
                 uint32_t cid = static_cast<uint32_t>(contigs.size());
                 name_to_cid[cur.name] = cid;
                 contigs.push_back(std::move(cur));
@@ -244,11 +252,41 @@ inline bool load_fasta(
     }
     if (in_rec) {
         uppercase_inplace(cur.seq);
+        cur.orig_len = static_cast<uint32_t>(cur.seq.size());
         uint32_t cid = static_cast<uint32_t>(contigs.size());
         name_to_cid[cur.name] = cid;
         contigs.push_back(std::move(cur));
     }
     return !contigs.empty();
+}
+
+inline void load_circular_pad_map(
+    const std::string& path,
+    std::vector<RefContig>& contigs,
+    const ContigNameMap& name_to_cid
+) {
+    if (path.empty()) return;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        size_t sep = line.find_first_of("\t :");
+        if (sep == std::string::npos) continue;
+        std::string cname = line.substr(0, sep);
+        size_t vpos = line.find_first_not_of("\t :", sep);
+        if (vpos == std::string::npos) continue;
+        uint64_t olen = std::strtoull(line.c_str() + vpos, nullptr, 10);
+        auto it = name_to_cid.find(cname);
+        if (it != name_to_cid.end()) {
+            RefContig& rc = contigs[it->second];
+            if (olen > 0u && olen < rc.seq.size()) {
+                rc.orig_len = static_cast<uint32_t>(olen);
+                rc.is_circular_padded = true;
+            }
+        }
+    }
 }
 
 inline std::string_view strip_mate_suffix(std::string_view qname) noexcept {
@@ -380,25 +418,91 @@ inline void left_normalize_indel(const std::string& ref_seq, uint32_t& pos, uint
     }
 }
 
+inline bool is_single_ungapped_match_cigar(std::string_view cigar) noexcept {
+    if (cigar.size() < 2u) return false;
+    const char last = cigar.back();
+    if (last != 'M' && last != '=') return false;
+    for (size_t i = 0; i + 1u < cigar.size(); ++i) {
+        if (cigar[i] < '0' || cigar[i] > '9') return false;
+    }
+    return true;
+}
+
 inline bool is_valid_fr_pair(const SamHit& h1, const SamHit& h2, int max_insert, int64_t& out_frag) noexcept {
     if (h1.cid != h2.cid) return false;
     if (h1.is_rev == h2.is_rev) return false;
+    constexpr int64_t FR_OV_TOL = 10;
     const int64_t p1 = static_cast<int64_t>(h1.pos0);
     const int64_t p2 = static_cast<int64_t>(h2.pos0);
     const int64_t l1 = static_cast<int64_t>(h1.ref_len);
     const int64_t l2 = static_cast<int64_t>(h2.ref_len);
-    int64_t frag = 0;
-    if (h1.is_rev == 0u && h2.is_rev != 0u) {
-        if (p1 > p2) return false;
-        frag = (p2 + l2) - p1;
-    } else {
-        if (p2 > p1) return false;
-        frag = (p1 + l1) - p2;
-    }
-    const int64_t min_ins = std::max<int64_t>(1, std::min(l1, l2) / 2);
+    const SamHit& fwd = (h1.is_rev == 0u) ? h1 : h2;
+    const SamHit& rev = (h1.is_rev == 0u) ? h2 : h1;
+    const int64_t pf = static_cast<int64_t>(fwd.pos0);
+    const int64_t pr = static_cast<int64_t>(rev.pos0);
+    const int64_t lf = static_cast<int64_t>(fwd.ref_len);
+    const int64_t lr = static_cast<int64_t>(rev.ref_len);
+    if (pf > pr + FR_OV_TOL) return false;
+    if (pr + lr < pf) return false;
+    const int64_t frag = std::max(pf + lf, pr + lr) - std::min(pf, pr);
+    const int64_t min_ins = std::max<int64_t>(1, std::min(l1, l2) - FR_OV_TOL);
     if (frag < min_ins || frag > static_cast<int64_t>(max_insert)) return false;
+    (void)p1;
+    (void)p2;
     out_frag = frag;
     return true;
+}
+
+inline bool is_valid_cross_contig_boundary_pair(
+    const SamHit& h1,
+    const SamHit& h2,
+    const std::vector<RefContig>& contigs,
+    int max_insert
+) noexcept {
+    if (h1.cid == h2.cid) return false;
+    auto near_outward_end = [&](const SamHit& h) noexcept -> int64_t {
+        const int64_t L = static_cast<int64_t>(contigs[h.cid].orig_len);
+        const int64_t p = static_cast<int64_t>(h.pos0);
+        const int64_t rl = static_cast<int64_t>(h.ref_len);
+        if (h.is_rev == 0u) {
+            return std::max<int64_t>(0, L - p);
+        }
+        return std::min<int64_t>(L, p + rl);
+    };
+    const int64_t d1 = near_outward_end(h1);
+    const int64_t d2 = near_outward_end(h2);
+    const int64_t lim = static_cast<int64_t>(std::max(max_insert, 500));
+    return (d1 <= lim && d2 <= lim && (d1 + d2) <= lim + 150);
+}
+
+inline void push_folded_cov_span(
+    const RefContig& ref,
+    uint32_t cid,
+    uint32_t s0,
+    uint32_t e0,
+    double w,
+    uint8_t is_rev,
+    std::vector<CovSpan>& out_cov
+) {
+    if (s0 >= e0 || w <= 0.0) return;
+    const uint32_t L = ref.orig_len;
+    if (!ref.is_circular_padded || L == 0u) {
+        if (s0 < L) {
+            out_cov.push_back(CovSpan{cid, s0, std::min(e0, L), w, is_rev});
+        }
+        return;
+    }
+    if (e0 <= L) {
+        out_cov.push_back(CovSpan{cid, s0, e0, w, is_rev});
+    } else if (s0 >= L) {
+        const uint32_t ws = s0 - L;
+        const uint32_t we = std::min(L, e0 - L);
+        if (we > ws) out_cov.push_back(CovSpan{cid, ws, we, w, is_rev});
+    } else {
+        out_cov.push_back(CovSpan{cid, s0, L, w, is_rev});
+        const uint32_t we = std::min(L, e0 - L);
+        if (we > 0u) out_cov.push_back(CovSpan{cid, 0u, we, w, is_rev});
+    }
 }
 
 inline void emit_hit_observations(
@@ -411,22 +515,40 @@ inline void emit_hit_observations(
     std::vector<IndelObs>& out_indel
 ) {
     if (w <= 0.0 || hit.ref_len == 0u) return;
+    const size_t ref_size = ref.seq.size();
+    const uint32_t orig_L = ref.orig_len;
+    if (orig_L == 0u) return;
+    constexpr uint32_t FLANK = 3u;
+    constexpr char MIN_QUAL_CHR = static_cast<char>(15 + 33); // Phred Q15 ('0')
+
+    // Fast O(1) bit-exact path for error-free ungapped hits (NM==0 & single M/= op)
+    if (hit.exact_no_mismatch != 0u) {
+        const uint32_t aln_start = hit.pos0;
+        const uint32_t aln_end = aln_start + hit.ref_len;
+        if (aln_start >= ref_size || hit.ref_len <= FLANK * 2u) return;
+        const uint32_t inner_lo = aln_start + FLANK;
+        const uint32_t inner_hi = std::min<uint32_t>(aln_end - FLANK, static_cast<uint32_t>(ref_size));
+        if (inner_hi > inner_lo) {
+            push_folded_cov_span(ref, hit.cid, inner_lo, inner_hi, w, hit.is_rev, out_cov);
+        }
+        return;
+    }
+
     uint32_t rlen_check = 0;
     if (!parse_cigar_ops(hit.cigar, ops_buf, rlen_check)) return;
-    const size_t ref_size = ref.seq.size();
     const uint32_t aln_start = hit.pos0;
     const uint32_t aln_end = aln_start + rlen_check;
-    if (aln_start >= ref_size || rlen_check <= 6u) return;
+    if (aln_start >= ref_size || rlen_check <= FLANK * 2u) return;
 
-    constexpr uint32_t FLANK = 3u;
     const uint32_t inner_lo = aln_start + FLANK;
     const uint32_t inner_hi = (aln_end > FLANK) ? std::min<uint32_t>(aln_end - FLANK, static_cast<uint32_t>(ref_size)) : 0u;
     if (inner_hi <= inner_lo) return;
 
     const bool has_seq = (!hit.seq.empty() && hit.seq != "*");
+    const uint32_t qlen = has_seq ? static_cast<uint32_t>(hit.seq.size()) : 0u;
+    const bool has_qual = (has_seq && hit.qual.size() == hit.seq.size());
     uint32_t rpos = aln_start;
     uint32_t qpos = 0;
-    const uint32_t qlen = has_seq ? static_cast<uint32_t>(hit.seq.size()) : 0u;
 
     for (const auto& cop : ops_buf) {
         const uint32_t len = cop.len;
@@ -435,13 +557,14 @@ inline void emit_hit_observations(
             const uint32_t seg_s = std::max(rpos, inner_lo);
             const uint32_t seg_e = std::min(rpos + len, inner_hi);
             if (seg_e > seg_s) {
-                out_cov.push_back(CovSpan{hit.cid, seg_s, seg_e, w, hit.is_rev});
+                push_folded_cov_span(ref, hit.cid, seg_s, seg_e, w, hit.is_rev, out_cov);
             }
             if (has_seq && qpos + len <= qlen && rpos + len <= ref_size) {
                 if (op == 'X' || op == 'M') {
                     for (uint32_t j = 0; j < len; ++j) {
                         const uint32_t rp = rpos + j;
                         if (rp < inner_lo || rp >= inner_hi) continue;
+                        if (has_qual && hit.qual[qpos + j] < MIN_QUAL_CHR) continue;
                         const char rc = ref.seq[rp];
                         char qc = hit.seq[qpos + j];
                         if (qc >= 'a' && qc <= 'z') qc = static_cast<char>(qc - 'a' + 'A');
@@ -449,7 +572,10 @@ inline void emit_hit_observations(
                         const uint8_t qb = char_to_2bit(qc);
                         const uint8_t rb = char_to_2bit(rc);
                         if (qb > 3u || rb > 3u) continue;
-                        out_snp.push_back(SnpObs{hit.cid, rp, w, qb, hit.is_rev});
+                        const uint32_t fold_rp = (ref.is_circular_padded && rp >= orig_L) ? (rp % orig_L) : rp;
+                        if (fold_rp < orig_L) {
+                            out_snp.push_back(SnpObs{hit.cid, fold_rp, w, qb, hit.is_rev});
+                        }
                     }
                 }
             }
@@ -457,19 +583,30 @@ inline void emit_hit_observations(
             qpos += len;
         } else if (op == 'I') {
             if (has_seq && qpos + len <= qlen && len <= 50u && rpos >= inner_lo && rpos <= inner_hi) {
-                std::string ins_seq = hit.seq.substr(qpos, len);
-                uppercase_inplace(ins_seq);
-                bool valid_dna = true;
-                for (char c : ins_seq) {
-                    if (char_to_2bit(c) > 3u) {
-                        valid_dna = false;
-                        break;
+                bool qual_ok = true;
+                if (has_qual) {
+                    for (uint32_t k_q = 0; k_q < len; ++k_q) {
+                        if (hit.qual[qpos + k_q] < MIN_QUAL_CHR) { qual_ok = false; break; }
                     }
                 }
-                if (valid_dna) {
-                    uint32_t npos = rpos;
-                    left_normalize_indel(ref.seq, npos, 0u, ins_seq);
-                    out_indel.push_back(IndelObs{hit.cid, npos, 0u, w, hit.is_rev, std::move(ins_seq)});
+                if (qual_ok) {
+                    std::string ins_seq = hit.seq.substr(qpos, len);
+                    uppercase_inplace(ins_seq);
+                    bool valid_dna = true;
+                    for (char c : ins_seq) {
+                        if (char_to_2bit(c) > 3u) {
+                            valid_dna = false;
+                            break;
+                        }
+                    }
+                    if (valid_dna) {
+                        uint32_t npos = rpos;
+                        left_normalize_indel(ref.seq, npos, 0u, ins_seq);
+                        if (ref.is_circular_padded && npos >= orig_L) npos %= orig_L;
+                        if (npos <= orig_L) {
+                            out_indel.push_back(IndelObs{hit.cid, npos, 0u, w, hit.is_rev, std::move(ins_seq)});
+                        }
+                    }
                 }
             }
             qpos += len;
@@ -479,7 +616,10 @@ inline void emit_hit_observations(
                 uint32_t npos = rpos;
                 std::string empty_ins;
                 left_normalize_indel(ref.seq, npos, len, empty_ins);
-                out_indel.push_back(IndelObs{hit.cid, npos, len, w, hit.is_rev, {}});
+                if (ref.is_circular_padded && npos >= orig_L) npos %= orig_L;
+                if (static_cast<size_t>(npos) + static_cast<size_t>(len) <= static_cast<size_t>(orig_L)) {
+                    out_indel.push_back(IndelObs{hit.cid, npos, len, w, hit.is_rev, {}});
+                }
             }
             rpos += len;
         } else if (op == 'N') {
@@ -493,7 +633,7 @@ inline void emit_hit_observations(
 }
 
 inline int resolve_max_insert_from_samples(std::vector<int64_t>& samples) {
-    if (samples.size() < 20u) return 1200;
+    if (samples.size() < 20u) return 1500;
     std::sort(samples.begin(), samples.end());
     const size_t n = samples.size();
     const double med = static_cast<double>(samples[n / 2u]);
@@ -507,7 +647,7 @@ inline int resolve_max_insert_from_samples(std::vector<int64_t>& samples) {
     const double sigma = std::max(25.0, 1.4826 * mad);
     const double p99 = static_cast<double>(samples[static_cast<size_t>(0.99 * static_cast<double>(n - 1u))]);
     const double est = std::round(p99 + 4.0 * sigma);
-    return std::clamp(static_cast<int>(est), 800, 3000);
+    return std::clamp(static_cast<int>(est), 800, 25000);
 }
 
 inline std::string json_escape_pp(const std::string& s) {
@@ -577,6 +717,91 @@ inline void process_group_batch(
         ops_buf.reserve(16);
         std::vector<std::pair<uint32_t, uint32_t>> valid_pairs;
         valid_pairs.reserve(16);
+        std::vector<double> weights;
+        weights.reserve(16);
+        std::vector<uint32_t> dedup_idx;
+        dedup_idx.reserve(16);
+
+        auto pair_paralog_weights = [&](const auto& plist, const auto& r1v, const auto& r2v, int grace_nm) {
+            weights.assign(plist.size(), 1.0);
+            if (plist.size() <= 1u) return;
+            int min_nm = std::numeric_limits<int>::max();
+            bool all_have_nm = true;
+            for (const auto& pr : plist) {
+                const int nm1 = r1v[pr.first].nm;
+                const int nm2 = r2v[pr.second].nm;
+                if (nm1 < 0 || nm2 < 0) { all_have_nm = false; break; }
+                min_nm = std::min(min_nm, nm1 + nm2);
+            }
+            double wsum = 0.0;
+            for (size_t k = 0; k < plist.size(); ++k) {
+                double wk = 1.0;
+                if (all_have_nm) {
+                    const int pnm = r1v[plist[k].first].nm + r2v[plist[k].second].nm;
+                    const int delta = pnm - min_nm;
+                    // Strictly 1/n equal weight within grace_nm (<=2 for pairs) to protect identical repeats with 1-2 draft errors;
+                    // smoothly decay diverged paralogs (delta >= 3) so 99% prophage/paralog shadows cannot lock polishing.
+                    if (delta > grace_nm) {
+                        wk = std::pow(0.15, static_cast<double>(std::min(12, delta - grace_nm)));
+                    }
+                }
+                weights[k] = wk;
+                wsum += wk;
+            }
+            if (wsum > 0.0) {
+                for (double& wk : weights) wk /= wsum;
+            }
+        };
+
+        auto emit_dedup_single_list = [&](const std::vector<SamHit>& hits) {
+            if (hits.empty()) return;
+            dedup_idx.clear();
+            for (uint32_t idx = 0; idx < static_cast<uint32_t>(hits.size()); ++idx) {
+                const auto& h = hits[idx];
+                const uint32_t L = std::max(1u, contigs[h.cid].orig_len);
+                const uint32_t p_mod = contigs[h.cid].is_circular_padded ? (h.pos0 % L) : h.pos0;
+                bool dup = false;
+                for (uint32_t prev : dedup_idx) {
+                    const auto& hp = hits[prev];
+                    const uint32_t Lp = std::max(1u, contigs[hp.cid].orig_len);
+                    const uint32_t pp_mod = contigs[hp.cid].is_circular_padded ? (hp.pos0 % Lp) : hp.pos0;
+                    if (hp.cid == h.cid && pp_mod == p_mod && hp.is_rev == h.is_rev && hp.ref_len == h.ref_len) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) dedup_idx.push_back(idx);
+            }
+            if (dedup_idx.empty()) return;
+            weights.assign(dedup_idx.size(), 1.0);
+            if (dedup_idx.size() > 1u) {
+                int min_nm = std::numeric_limits<int>::max();
+                bool all_nm = true;
+                for (uint32_t idx : dedup_idx) {
+                    if (hits[idx].nm < 0) { all_nm = false; break; }
+                    min_nm = std::min(min_nm, hits[idx].nm);
+                }
+                double wsum = 0.0;
+                for (size_t k = 0; k < dedup_idx.size(); ++k) {
+                    double wk = 1.0;
+                    if (all_nm) {
+                        const int delta = hits[dedup_idx[k]].nm - min_nm;
+                        if (delta > 1) {
+                            wk = std::pow(0.15, static_cast<double>(std::min(12, delta - 1)));
+                        }
+                    }
+                    weights[k] = wk;
+                    wsum += wk;
+                }
+                if (wsum > 0.0) {
+                    for (double& wk : weights) wk /= wsum;
+                }
+            }
+            for (size_t k = 0; k < dedup_idx.size(); ++k) {
+                const auto& h = hits[dedup_idx[k]];
+                emit_hit_observations(contigs[h.cid], h, weights[k], ops_buf, tb.covs, tb.snps, tb.indels);
+            }
+        };
 
         #pragma omp for schedule(static, 256)
         for (size_t gi = 0; gi < nb; ++gi) {
@@ -588,18 +813,49 @@ inline void process_group_batch(
                         for (uint32_t i2 = 0; i2 < static_cast<uint32_t>(grp.r2.size()); ++i2) {
                             int64_t frag = 0;
                             if (is_valid_fr_pair(grp.r1[i1], grp.r2[i2], resolved_max_ins, frag)) {
-                                valid_pairs.emplace_back(i1, i2);
+                                // Deduplicate circular-pad mirror pairs with identical modulo coordinates
+                                const auto& h1 = grp.r1[i1];
+                                const auto& h2 = grp.r2[i2];
+                                const uint32_t L1 = std::max(1u, contigs[h1.cid].orig_len);
+                                const uint32_t L2 = std::max(1u, contigs[h2.cid].orig_len);
+                                const uint32_t m1 = contigs[h1.cid].is_circular_padded ? (h1.pos0 % L1) : h1.pos0;
+                                const uint32_t m2 = contigs[h2.cid].is_circular_padded ? (h2.pos0 % L2) : h2.pos0;
+                                bool dup = false;
+                                for (const auto& vp : valid_pairs) {
+                                    const auto& p1 = grp.r1[vp.first];
+                                    const auto& p2 = grp.r2[vp.second];
+                                    const uint32_t pm1 = contigs[p1.cid].is_circular_padded ? (p1.pos0 % L1) : p1.pos0;
+                                    const uint32_t pm2 = contigs[p2.cid].is_circular_padded ? (p2.pos0 % L2) : p2.pos0;
+                                    if (p1.cid == h1.cid && p2.cid == h2.cid &&
+                                        pm1 == m1 && pm2 == m2 &&
+                                        p1.is_rev == h1.is_rev && p2.is_rev == h2.is_rev) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) valid_pairs.emplace_back(i1, i2);
                             }
                         }
                     }
-                    // Strict FR filter: drop group completely when both mates hit without a valid FR pair
+                    // When no same-contig FR pair exists, rescue legitimate cross-contig boundary pairs near contig ends
+                    if (valid_pairs.empty()) {
+                        for (uint32_t i1 = 0; i1 < static_cast<uint32_t>(grp.r1.size()); ++i1) {
+                            for (uint32_t i2 = 0; i2 < static_cast<uint32_t>(grp.r2.size()); ++i2) {
+                                if (is_valid_cross_contig_boundary_pair(grp.r1[i1], grp.r2[i2], contigs, resolved_max_ins)) {
+                                    valid_pairs.emplace_back(i1, i2);
+                                }
+                            }
+                        }
+                    }
                     if (valid_pairs.empty()) continue;
-                    const double w = 1.0 / static_cast<double>(valid_pairs.size());
-                    for (const auto& pr : valid_pairs) {
+                    pair_paralog_weights(valid_pairs, grp.r1, grp.r2, /*grace_nm=*/2);
+                    for (size_t k = 0; k < valid_pairs.size(); ++k) {
+                        const auto& pr = valid_pairs[k];
+                        const double wk = weights[k];
                         const auto& h1 = grp.r1[pr.first];
                         const auto& h2 = grp.r2[pr.second];
-                        emit_hit_observations(contigs[h1.cid], h1, w, ops_buf, tb.covs, tb.snps, tb.indels);
-                        emit_hit_observations(contigs[h2.cid], h2, w, ops_buf, tb.covs, tb.snps, tb.indels);
+                        emit_hit_observations(contigs[h1.cid], h1, wk, ops_buf, tb.covs, tb.snps, tb.indels);
+                        emit_hit_observations(contigs[h2.cid], h2, wk, ops_buf, tb.covs, tb.snps, tb.indels);
                     }
                     continue;
                 }
@@ -608,25 +864,15 @@ inline void process_group_batch(
                 else if (!grp.r2.empty()) side = &grp.r2;
                 else if (!grp.single.empty()) side = &grp.single;
                 if (side && !side->empty()) {
-                    const double w = 1.0 / static_cast<double>(side->size());
-                    for (const auto& h : *side) {
-                        emit_hit_observations(contigs[h.cid], h, w, ops_buf, tb.covs, tb.snps, tb.indels);
-                    }
+                    emit_dedup_single_list(*side);
                 }
             } else {
-                auto emit_list = [&](const std::vector<SamHit>& hits) {
-                    if (hits.empty()) return;
-                    const double w = 1.0 / static_cast<double>(hits.size());
-                    for (const auto& h : hits) {
-                        emit_hit_observations(contigs[h.cid], h, w, ops_buf, tb.covs, tb.snps, tb.indels);
-                    }
-                };
                 if (!grp.r1.empty() || !grp.r2.empty()) {
-                    emit_list(grp.r1);
-                    emit_list(grp.r2);
+                    emit_dedup_single_list(grp.r1);
+                    emit_dedup_single_list(grp.r2);
                 }
                 if (!grp.single.empty()) {
-                    emit_list(grp.single);
+                    emit_dedup_single_list(grp.single);
                 }
             }
         }
@@ -678,11 +924,12 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
         std::cerr << "[ERROR] polypolish-sam: failed to load reference FASTA: " << opt.ref_fa << "\n";
         return 2;
     }
+    load_circular_pad_map(opt.circular_pad_file, contigs, name_to_cid);
 
     const size_t n_contigs = contigs.size();
     std::vector<ContigAccum> accums(n_contigs);
     for (size_t ci = 0; ci < n_contigs; ++ci) {
-        const size_t L = contigs[ci].seq.size();
+        const size_t L = contigs[ci].orig_len;
         accums[ci].diff_fwd.assign(L + 1u, 0.0);
         accums[ci].diff_rev.assign(L + 1u, 0.0);
     }
@@ -727,7 +974,7 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
         if (need_auto_ins) {
             if (cur_grp.r1.size() == 1u && cur_grp.r2.size() == 1u) {
                 int64_t frag = 0;
-                if (is_valid_fr_pair(cur_grp.r1[0], cur_grp.r2[0], 10000, frag)) {
+                if (is_valid_fr_pair(cur_grp.r1[0], cur_grp.r2[0], 25000, frag)) {
                     ins_samples.push_back(frag);
                 }
             }
@@ -747,30 +994,30 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
     };
 
     std::array<std::string_view, 11> f{};
-    while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '@') continue;
+    auto ingest_sam_line = [&](std::string_view sv) {
+        if (!sv.empty() && sv.back() == '\r') sv.remove_suffix(1u);
+        if (sv.empty() || sv[0] == '@') return;
 
         size_t opt_start = 0;
-        if (!split_sam_fields(line, f, opt_start)) continue;
+        if (!split_sam_fields(sv, f, opt_start)) return;
 
         bool ok_flag = false;
         const uint32_t flag = parse_u32_fast(f[1], ok_flag);
-        if (!ok_flag) continue;
+        if (!ok_flag) return;
         // Skip unmapped (4), QC fail (512), and supplementary (2048)
-        if ((flag & (4u | 512u | 2048u)) != 0u) continue;
+        if ((flag & (4u | 512u | 2048u)) != 0u) return;
         reads_processed++;
 
         std::string_view rname = f[2];
-        if (rname == "*") continue;
+        if (rname == "*") return;
         auto it_cid = name_to_cid.find(rname);
-        if (it_cid == name_to_cid.end()) continue;
+        if (it_cid == name_to_cid.end()) return;
 
         bool ok_pos = false;
         const uint32_t pos1 = parse_u32_fast(f[3], ok_pos);
-        if (!ok_pos || pos1 == 0u) continue;
+        if (!ok_pos || pos1 == 0u) return;
         const uint32_t ref_len = cigar_ref_len_fast(f[5]);
-        if (ref_len == 0u) continue;
+        if (ref_len == 0u) return;
 
         std::string_view qraw = f[0];
         std::string_view qkey = opt.paired ? strip_mate_suffix(qraw) : qraw;
@@ -786,12 +1033,22 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
         hit.ref_len = ref_len;
         hit.flag = static_cast<uint16_t>(flag & 0xFFFFu);
         hit.is_rev = ((flag & 16u) != 0u) ? 1u : 0u;
-        if (opt_start < line.size()) {
-            hit.nm = parse_nm_tag(std::string_view(line).substr(opt_start));
+        if (opt_start < sv.size()) {
+            hit.nm = parse_nm_tag(sv.substr(opt_start));
         }
-        hit.cigar.assign(f[5].data(), f[5].size());
-        if (f[9] != "*") {
-            hit.seq.assign(f[9].data(), f[9].size());
+        // Zero-copy fast path: ~98% of short reads match draft with NM==0 and single M/= op (no seq/qual copy needed!)
+        if ((hit.nm == 0 && is_single_ungapped_match_cigar(f[5])) ||
+            (f[5].size() >= 2u && f[5].back() == '=' && is_single_ungapped_match_cigar(f[5]))) {
+            hit.exact_no_mismatch = 1u;
+            if (hit.nm < 0) hit.nm = 0;
+        } else {
+            hit.cigar.assign(f[5].data(), f[5].size());
+            if (f[9] != "*") {
+                hit.seq.assign(f[9].data(), f[9].size());
+            }
+            if (f[10] != "*") {
+                hit.qual.assign(f[10].data(), f[10].size());
+            }
         }
 
         const bool is_r1 = ((flag & 64u) != 0u);
@@ -804,7 +1061,41 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
             hit.mate_id = 0u;
             cur_grp.single.push_back(std::move(hit));
         }
+    };
+
+    // High-throughput 8 MB buffered fread line splitter (eliminates millions of std::getline heap reallocations)
+    constexpr size_t IO_BUF_SZ = 8ULL * 1024ULL * 1024ULL;
+    std::vector<char> io_buf(IO_BUF_SZ);
+    size_t carry = 0u;
+    while (true) {
+        if (carry == io_buf.size()) {
+            io_buf.resize(io_buf.size() * 2u);
+        }
+        const size_t got = std::fread(io_buf.data() + carry, 1u, io_buf.size() - carry, stdin);
+        const size_t avail = carry + got;
+        if (avail == 0u) break;
+        size_t start = 0u;
+        const char* base = io_buf.data();
+        while (start < avail) {
+            const void* nl_ptr = std::memchr(base + start, '\n', avail - start);
+            if (!nl_ptr) break;
+            const size_t nl_idx = static_cast<size_t>(static_cast<const char*>(nl_ptr) - base);
+            ingest_sam_line(std::string_view(base + start, nl_idx - start));
+            start = nl_idx + 1u;
+        }
+        carry = avail - start;
+        if (carry > 0u && start > 0u) {
+            std::memmove(io_buf.data(), base + start, carry);
+        }
+        if (got == 0u) {
+            if (carry > 0u) {
+                ingest_sam_line(std::string_view(io_buf.data(), carry));
+                carry = 0u;
+            }
+            break;
+        }
     }
+    (void)line;
     flush_cur_group();
     if (need_auto_ins) {
         finalize_auto_ins_and_flush();
@@ -832,10 +1123,22 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
         return (v.fwd_cnt >= 1u && v.rev_cnt >= 1u && v.fwd_w > 0.0 && v.rev_w > 0.0);
     };
 
+    auto depth_and_frac_ok = [&](double w_cov, double frac, const WeightVote& v, double cf, double cr) noexcept -> bool {
+        if (w_cov >= static_cast<double>(opt.min_depth)) {
+            return (frac >= opt.min_alt_frac) && strand_ok(v, cf, cr, w_cov);
+        }
+        // Poisson lower-tail unanimous double-strand rescue (3.0 <= w_cov < min_depth, e.g. 6x minor strain):
+        // requires >= 90% concordant support across both strands (>=1 fwd & >=1 rev independent reads).
+        if (w_cov >= 3.0 && frac >= std::max(0.90, opt.min_alt_frac)) {
+            return (v.fwd_cnt >= 1u && v.rev_cnt >= 1u && v.fwd_w > 0.0 && v.rev_w > 0.0);
+        }
+        return false;
+    };
+
     for (size_t ci = 0; ci < n_contigs; ++ci) {
         const auto& ref = contigs[ci];
         auto& ac = accums[ci];
-        const size_t L = ref.seq.size();
+        const size_t L = ref.orig_len;
 
         std::vector<double> cov_fwd(L, 0.0);
         std::vector<double> cov_rev(L, 0.0);
@@ -852,7 +1155,7 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
         ac.diff_rev.clear();
         ac.diff_rev.shrink_to_fit();
 
-        std::vector<ContigEdit> edits;
+        std::vector<ContigEdit> cands;
 
         for (const auto& kv : ac.snp_votes) {
             const uint32_t pos = kv.first;
@@ -860,7 +1163,7 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
             const double cf = cov_fwd[pos];
             const double cr = cov_rev[pos];
             const double w_cov = cf + cr;
-            if (w_cov < static_cast<double>(opt.min_depth)) continue;
+            if (w_cov < std::min(3.0, static_cast<double>(opt.min_depth))) continue;
             const uint8_t rb = char_to_2bit(ref.seq[pos]);
             if (rb > 3u) continue;
 
@@ -877,10 +1180,9 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
             }
             if (best_b < 0) continue;
             const double frac = best_w / w_cov;
-            if (frac < opt.min_alt_frac) continue;
-            if (!strand_ok(kv.second.bases[static_cast<size_t>(best_b)], cf, cr, w_cov)) continue;
+            if (!depth_and_frac_ok(w_cov, frac, kv.second.bases[static_cast<size_t>(best_b)], cf, cr)) continue;
 
-            edits.push_back(ContigEdit{
+            cands.push_back(ContigEdit{
                 pos,
                 1u,
                 true,
@@ -896,11 +1198,10 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
             if (key.pos > L) continue;
             if (key.del_len > 0u && static_cast<size_t>(key.pos + key.del_len) > L) continue;
 
-            // Anchor position for coverage lookup: insertions use key.pos (or L-1),
-            // deletions use the flanking base before key.pos because D itself is excluded from cov.
             uint32_t anchor = key.pos;
             if (key.del_len > 0u) {
                 if (key.pos > 0u) anchor = key.pos - 1u;
+                else if (ref.is_circular_padded && L > 0u) anchor = static_cast<uint32_t>(L - 1u);
                 else if (key.pos + key.del_len < L) anchor = key.pos + key.del_len;
                 else anchor = 0u;
             } else if (anchor >= L && L > 0u) {
@@ -911,15 +1212,14 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
             const double cf = cov_fwd[anchor];
             const double cr = cov_rev[anchor];
             const double w_cov = cf + cr;
-            if (w_cov < static_cast<double>(opt.min_depth)) continue;
+            if (w_cov < std::min(3.0, static_cast<double>(opt.min_depth))) continue;
 
             const auto& vv = kv.second;
             const double alt_w = vv.fwd_w + vv.rev_w;
             const double frac = alt_w / w_cov;
-            if (frac < opt.min_alt_frac) continue;
-            if (!strand_ok(vv, cf, cr, w_cov)) continue;
+            if (!depth_and_frac_ok(w_cov, frac, vv, cf, cr)) continue;
 
-            edits.push_back(ContigEdit{
+            cands.push_back(ContigEdit{
                 key.pos,
                 key.del_len,
                 false,
@@ -930,10 +1230,33 @@ inline int run_polypolish_sam_cli(int argc, char** argv) {
             });
         }
 
+        // Confidence-first conflict resolution so low-confidence edge edits never shadow adjacent high-confidence calls
+        std::sort(cands.begin(), cands.end(), [](const ContigEdit& a, const ContigEdit& b) {
+            if (a.frac != b.frac) return a.frac > b.frac;
+            if (a.alt_w != b.alt_w) return a.alt_w > b.alt_w;
+            return a.pos < b.pos;
+        });
+        std::vector<ContigEdit> edits;
+        edits.reserve(cands.size());
+        for (const auto& cand : cands) {
+            const uint32_t c_end = cand.pos + cand.del_len;
+            bool clash = false;
+            for (const auto& sel : edits) {
+                const uint32_t s_end = sel.pos + sel.del_len;
+                const bool ov = (cand.del_len == 0u && sel.del_len == 0u)
+                    ? (cand.pos == sel.pos)
+                    : (cand.del_len == 0u
+                        ? (cand.pos > sel.pos && cand.pos < s_end)
+                        : (sel.del_len == 0u
+                            ? (sel.pos > cand.pos && sel.pos < c_end)
+                            : (cand.pos < s_end && sel.pos < c_end)));
+                if (ov) { clash = true; break; }
+            }
+            if (!clash) edits.push_back(cand);
+        }
         std::sort(edits.begin(), edits.end(), [](const ContigEdit& a, const ContigEdit& b) {
             if (a.pos != b.pos) return a.pos < b.pos;
-            if (a.frac != b.frac) return a.frac > b.frac;
-            return a.alt_w > b.alt_w;
+            return a.del_len < b.del_len;
         });
 
         std::string out_seq;

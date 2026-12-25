@@ -286,16 +286,40 @@ class AssemblyPostProcessor:
                 if count >= 3:
                     axis_cands = [a for a in hits if abs(a - dom_bin) <= 2000]
                     axis = sum(axis_cands) // len(axis_cands)
-                    if self.verbose:
-                        print(f"[Foldback Disjoint] Contig {name}: 成功解离发卡对称轴={axis:,} bp (支持探针={count}).")
-
-                    arm_left_rc = reverse_complement(seq[:axis])
-                    arm_right = seq[axis:]
-                    if len(arm_left_rc) >= self.min_length:
-                        disjointed.append((f"{name}_arm1", arm_left_rc, is_circ))
-                    if len(arm_right) >= self.min_length:
-                        disjointed.append((f"{name}_arm2", arm_right, is_circ))
-                    continue
+                    arm_len = min(axis, L - axis)
+                    # 真实 ONT 1D^2 / 回折发卡嵌合体必须从对称轴连续向外镜像折叠（覆盖短臂 >=60% 且紧贴对称轴内侧必有折返命中），
+                    # 杜绝相距数十 kb 的一对 5 kb 反向互补 rRNA 操纵子因共享同一中点对称轴误腰斩正常染色体
+                    if arm_len >= min_foldback_arm:
+                        v_step = max(500, arm_len // 12)
+                        v_offsets = list(range(probe_sz // 2, arm_len - probe_sz // 2, v_step))
+                        near_axis_ok = False
+                        mirror_ok = 0
+                        for d_off in v_offsets:
+                            lp = axis - d_off - probe_sz // 2
+                            rp = max(axis, axis + d_off - probe_sz // 2 - 1500)
+                            rp_end = min(L, axis + d_off + probe_sz // 2 + 1500)
+                            if lp < 0 or rp >= rp_end:
+                                continue
+                            l_rc = reverse_complement(seq[lp : lp + probe_sz])
+                            v_aln = edlib.align(l_rc, seq[rp:rp_end], mode="HW", task="distance", k=k_err)
+                            if _safe_get_ed(v_aln) != -1:
+                                mirror_ok += 1
+                                if d_off <= 3000:
+                                    near_axis_ok = True
+                        mirror_frac = mirror_ok / float(max(1, len(v_offsets)))
+                        if near_axis_ok and mirror_frac >= 0.60:
+                            if self.verbose:
+                                print(
+                                    f"[Foldback Disjoint] Contig {name}: 成功解离发卡对称轴={axis:,} bp "
+                                    f"(支持探针={count}, 镜像覆盖={mirror_frac:.2f})."
+                                )
+                            arm_left_rc = reverse_complement(seq[:axis])
+                            arm_right = seq[axis:]
+                            if len(arm_left_rc) >= self.min_length:
+                                disjointed.append((f"{name}_arm1", arm_left_rc, is_circ))
+                            if len(arm_right) >= self.min_length:
+                                disjointed.append((f"{name}_arm2", arm_right, is_circ))
+                            continue
 
             disjointed.append(rec)
 
@@ -472,13 +496,15 @@ class AssemblyPostProcessor:
                                 trimmed = seq[:-cand_ovlp]
                                 return trimmed, True, cand_ovlp
 
-                        # 备选 HW 半全局容错闭合 (容忍前端/后端存在百碱基级测序末端噪声)
-                        hw_aln = edlib.align(sub_tail, seq[:cand_ovlp + 2500], mode="HW", k=k_full)
+                        # 备选 HW 半全局容错闭合 (容忍前端/后端存在百碱基级测序末端噪声，同步裁除头部悬垂)
+                        hw_aln = edlib.align(sub_tail, seq[:cand_ovlp + 2500], mode="HW", task="locations", k=k_full)
                         ed_hw = _safe_get_ed(hw_aln)
-                        if ed_hw != -1 and ed_hw <= k_full:
+                        hw_locs = _safe_get_locations(hw_aln)
+                        if ed_hw != -1 and ed_hw <= k_full and hw_locs:
                             err_hw = float(ed_hw) / float(cand_ovlp)
-                            if err_hw <= effective_err_rate:
-                                trimmed = seq[:-cand_ovlp]
+                            head_hang = max(0, int(hw_locs[0][0]))
+                            if err_hw <= effective_err_rate and head_hang + cand_ovlp < L:
+                                trimmed = seq[head_hang:-cand_ovlp]
                                 return trimmed, True, cand_ovlp
 
         # 2. 多尺度探针聚类自适应首尾回环检测 (Probe Clustering Wrap Detection)
@@ -710,8 +736,8 @@ class AssemblyPostProcessor:
                     is_contained = True
                     break
 
-                # 2. 环状双倍流形展开比对 (严格要求 >= 90% 全长共线覆盖)
-                if ret_circ or L_ret >= 80000:
+                # 2. 环状双倍流形展开比对 (仅对已证实环状 contig 展开 T+T，严格要求 >= 90% 全长共线覆盖)
+                if ret_circ:
                     manifold_target, m_kms = _get_manifold_info(ret_name, ret_seq)
                     if self.is_syntenic_contained_fast(
                         seq,

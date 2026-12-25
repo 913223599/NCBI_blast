@@ -684,13 +684,15 @@ def _accumulate_read_cigar_stats(
     return active_counts, active_w_sum, active_w_n
 
 
-def _counter_best_key(cnt_map: Dict[int, float]) -> Tuple[int, float]:
+def _counter_best_key(cnt_map: Any) -> Tuple[int, float]:
     best_k = -1
     best_v = -1.0
     for k, v in cnt_map.items():
-        if v > best_v or (v == best_v and k < best_k):
-            best_k = k
-            best_v = v
+        fv = float(v)
+        ik = int(k)
+        if fv > best_v or (fv == best_v and ik < best_k):
+            best_k = ik
+            best_v = fv
     return best_k, best_v
 
 
@@ -699,8 +701,8 @@ _EDIT_KIND_PRIORITY: Dict[str, int] = {"snp": 2, "indel": 1, "hp": 0}
 
 def _select_hp_edits_scored(
     runs: List[Tuple[int, int, str, int]],
-    fwd_obs: List[collections.Counter],
-    rev_obs: List[collections.Counter],
+    fwd_obs: List[Any],
+    rev_obs: List[Any],
     min_total_cov: int,
     min_strand_cov: int,
     min_majority_ratio: float,
@@ -1044,8 +1046,8 @@ def _calibrate_homopolymers_from_sam_stream(
 
     run_starts = [r[0] for r in runs]
     n_runs = len(runs)
-    fwd_obs: List[collections.Counter] = [collections.Counter() for _ in range(n_runs)]
-    rev_obs: List[collections.Counter] = [collections.Counter() for _ in range(n_runs)]
+    fwd_obs: List[Any] = [collections.defaultdict(float) for _ in range(n_runs)]
+    rev_obs: List[Any] = [collections.defaultdict(float) for _ in range(n_runs)]
     fwd_cnts: List[collections.Counter] = [collections.Counter() for _ in range(n_runs)]
     rev_cnts: List[collections.Counter] = [collections.Counter() for _ in range(n_runs)]
     flank = 2
@@ -1425,10 +1427,10 @@ class HierarchicalPolisher:
             else:
                 break
 
-        # 真实双链 Phred 加权全位点堆叠校准 (同聚物 >=2 bp + 非同聚物 SNP + 1-5 bp 短 Indel)
+        # 真实双链 Phred 加权全位点堆叠校准 (同聚物 >=2 bp + 非同聚物 SNP + 1-5 bp 短 Indel，支持环状接缝无盲区旋转)
         if self.enable_pileup_refinement and len(cur_seq) >= 500:
             cur_seq, n_hp_fixed = self._calibrate_homopolymers_with_reads(
-                cur_seq, reads_target, work_slot, mm2_cmd, use_wsl, threads, contig_label
+                cur_seq, reads_target, work_slot, mm2_cmd, use_wsl, threads, contig_label, is_circular=is_circular
             )
             if n_hp_fixed > 0:
                 _log(f"          -> [{contig_label} Pileup-Cal] Verified & calibrated {n_hp_fixed} site(s).")
@@ -1486,9 +1488,23 @@ class HierarchicalPolisher:
         use_wsl: bool,
         threads: int,
         contig_label: str,
+        is_circular: bool = False,
     ) -> Tuple[str, int]:
+        orig_len = len(draft_seq)
+        use_circ_wrap = is_circular and orig_len >= 2000
+        if use_circ_wrap:
+            rot_shift = orig_len // 2
+            rot_base = draft_seq[rot_shift:] + draft_seq[:rot_shift]
+            overhang_bp = min(12000, max(1200, orig_len // 3))
+            if overhang_bp >= orig_len:
+                overhang_bp = orig_len // 2
+            ref_work = rot_base + rot_base[:overhang_bp]
+        else:
+            overhang_bp = 0
+            ref_work = draft_seq
+
         tmp_ref = f"{work_slot}/hp_ref.fasta"
-        _write_text_to_target(f">{contig_label}\n{draft_seq}\n", tmp_ref, use_wsl)
+        _write_text_to_target(f">{contig_label}\n{ref_work}\n", tmp_ref, use_wsl)
         cmd = mm2_cmd + ["-a", "-x", "map-ont", "--eqx", "--secondary=no", "-t", str(max(1, threads)), tmp_ref, reads_target]
         proc = popen_process(
             cmd,
@@ -1501,7 +1517,7 @@ class HierarchicalPolisher:
             if proc.stdout is None:
                 return draft_seq, 0
             calibrated, n_fixed = _calibrate_homopolymers_from_sam_stream(
-                draft_seq,
+                ref_work,
                 proc.stdout,
                 min_hp_len=2,
                 enable_snp=True,
@@ -1511,6 +1527,11 @@ class HierarchicalPolisher:
             if proc.stdout is not None:
                 proc.stdout.close()
             proc.wait()
+        if use_circ_wrap and len(calibrated) >= max(500, int(orig_len * 0.7)):
+            if n_fixed == 0:
+                return draft_seq, 0
+            mono = _extract_interior_circular_monomer(calibrated, overhang_bp, orig_len)
+            return (mono if len(mono) >= 500 else draft_seq), n_fixed
         return (calibrated if len(calibrated) >= 500 else draft_seq), n_fixed
 
     @staticmethod

@@ -9,7 +9,7 @@ import subprocess
 import time
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 import numpy as np
 import networkx as nx
 
@@ -898,7 +898,7 @@ class DirectedStringGraphAssembler:
         return removed
 
     def _spell_bubble_arm_seq(self, nodes_p, out_edges, seq_cache) -> str:
-        """利用气泡臂的边坐标拼接气泡内部序列（排除公共锚点外延部分）。"""
+        """利用气泡臂的边坐标拼接气泡内部序列（严格裁除首尾公共锚点读段在分叉/汇合点之外的外延部分）。"""
         if not seq_cache or len(nodes_p) < 2:
             return ""
         edges_p = []
@@ -907,7 +907,22 @@ class DirectedStringGraphAssembler:
             if ed is None:
                 return ""
             edges_p.append(ed)
-        return self._spell_unitig_sequence(nodes_p, edges_p, False, seq_cache)
+        full_seq = self._spell_unitig_sequence(nodes_p, edges_p, False, seq_cache)
+        if not full_seq:
+            return ""
+        u_len = len(seq_cache.get(nodes_p[0][0], ""))
+        w_len = len(seq_cache.get(nodes_p[-1][0], ""))
+        e_first = edges_p[0]
+        e_last = edges_p[-1]
+        u_cut = max(0, min(int(e_first.get("u_en", u_len)), u_len))
+        ov0 = max(0, int(e_first.get("ovlp_len", 0)))
+        head_trim = max(0, u_cut - ov0) if ov0 > 0 else max(0, u_cut - 200)
+        w_entry = max(0, min(int(e_last.get("v_en", w_len)), w_len))
+        tail_trim = max(0, w_len - w_entry)
+        end_idx = len(full_seq) - tail_trim
+        if end_idx > head_trim + 50:
+            return full_seq[head_trim:end_idx]
+        return full_seq
 
     @staticmethod
     def _bubble_arm_support(nodes_p, out_edges) -> int:
@@ -966,12 +981,19 @@ class DirectedStringGraphAssembler:
         dv_alt: float,
         nodes_alt,
         out_edges,
-        seq_cache: Optional[dict],
+        seq_cache: Optional[Any],
     ) -> bool:
-        """判定次气泡臂是否允许塌缩；宏基因组下基于实测误差核执行单尾 z-检验保护分化亚株双臂。"""
-        if not use_meta:
-            return abs(d_alt - best_dist) <= max(600, int(max(best_dist, d_alt) * 0.12))
+        """判定次气泡臂是否允许塌缩；单菌与宏基因组均校验同源性以防误删结构变异臂，宏基因组下基于实测误差核保护亚株双臂。"""
         alt_sup = self._bubble_arm_support(nodes_alt, out_edges)
+        if not use_meta:
+            if abs(d_alt - best_dist) > max(600, int(max(best_dist, d_alt) * 0.12)):
+                return False
+            if best_seq and seq_cache and best_sup >= 2 and alt_sup >= 2:
+                alt_seq = self._spell_bubble_arm_seq(nodes_alt, out_edges, seq_cache)
+                sim_iso = self._estimate_bubble_similarity(best_seq, alt_seq)
+                if sim_iso is not None and sim_iso < 0.80:
+                    return False
+            return True
         len_close = abs(d_alt - best_dist) <= max(250, int(max(best_dist, d_alt) * 0.05))
         clearly_err = (s_alt < 0.65 * max(1.0, best_score)) or (
             best_dv >= 0.0 and dv_alt >= 0.0 and dv_alt > best_dv + 0.05
@@ -994,7 +1016,7 @@ class DirectedStringGraphAssembler:
         in_edges,
         max_depth: int = 6,
         is_metagenome: Optional[bool] = None,
-        seq_cache: Optional[dict] = None,
+        seq_cache: Optional[Any] = None,
     ) -> int:
         """
         对称气泡消解 (Bubble Popping):
@@ -1049,7 +1071,7 @@ class DirectedStringGraphAssembler:
                     plist.sort(key=lambda x: (x[2], -x[1], x[4]), reverse=True)
                     best_dist, best_score, best_dv, best_nodes = plist[0][1], plist[0][2], plist[0][3], plist[0][4]
                     best_sup = self._bubble_arm_support(best_nodes, out_edges)
-                    best_seq = self._spell_bubble_arm_seq(best_nodes, out_edges, seq_cache) if (use_meta and seq_cache) else ""
+                    best_seq = self._spell_bubble_arm_seq(best_nodes, out_edges, seq_cache) if seq_cache else ""
                     for _, d_alt, s_alt, dv_alt, nodes_alt in plist[1:]:
                         if self._should_pop_bubble_arm(
                             use_meta, best_dist, best_score, best_dv, best_sup, best_seq,
@@ -1088,17 +1110,24 @@ class DirectedStringGraphAssembler:
             # edges_path 长度 == len(nodes_path)，最后一个边闭合 nodes_path[-1] -> nodes_path[0]
             close_edge = edges_path[-1]
             cur_start = max(0, min(close_edge["v_en"], len(_get_seq(nodes_path[0]))))
+            wrap_head_trim = 0
             for idx, node in enumerate(nodes_path):
                 seq = _get_seq(node)
                 ed = edges_path[idx]
                 cut_end = max(0, min(ed["u_en"], len(seq)))
+                next_idx = (idx + 1) % len(nodes_path)
+                next_len = len(_get_seq(nodes_path[next_idx]))
                 if cut_end > cur_start:
                     chunks.append(seq[cur_start:cut_end])
-                    cur_start = max(0, min(ed["v_en"], len(_get_seq(nodes_path[(idx + 1) % len(nodes_path)]))))
+                    cur_start = max(0, min(ed["v_en"], next_len))
                 else:
-                    # 极端短读跨过时安全平移
+                    # 极端短读跨过时安全平移；若发生在闭合末边，同步补扣 chunks[0] 已提前切出的头部重叠
                     shift = cur_start - cut_end
-                    cur_start = max(0, min(ed["v_en"] + shift, len(_get_seq(nodes_path[(idx + 1) % len(nodes_path)]))))
+                    if next_idx == 0:
+                        wrap_head_trim += shift
+                    cur_start = max(0, min(ed["v_en"] + shift, next_len))
+            if wrap_head_trim > 0 and chunks:
+                chunks[0] = chunks[0][min(wrap_head_trim, len(chunks[0])):]
             return "".join(chunks)
 
         cur_start = 0
@@ -1403,7 +1432,7 @@ class DirectedStringGraphAssembler:
                         cur_id = tok[0][1:] if tok and tok[0].startswith("@") else (tok[0] if tok else "")
                     elif m == 1 and cur_id:
                         read_lens[cur_id] = len(line.strip())
-            if read_lens and not read_store.get_many(list(read_lens.keys())[:1]):
+            if read_lens and (read_store is None or not read_store.get_many(list(read_lens.keys())[:1])):
                 use_rs = False
 
         if use_rs:

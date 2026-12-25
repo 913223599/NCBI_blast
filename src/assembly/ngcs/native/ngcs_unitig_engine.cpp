@@ -995,7 +995,9 @@ int main(int argc, char** argv) {
 
     size_t rescued_count = 0;
     if (!prior_to_final_unitigs.empty() && prior_to_final_k > 0) {
-        rescued_count += supplement_uncovered_prior(final_unitigs, prior_to_final_unitigs, prior_to_final_k, ptf_min_cov, 150);
+        rescued_count += supplement_uncovered_prior(
+            final_unitigs, prior_to_final_unitigs, prior_to_final_k, ptf_min_cov, 150, !is_meta_mode
+        );
     }
     if (!historical_long_priors.empty()) {
         std::vector<Unitig> hist_filtered;
@@ -1012,7 +1014,9 @@ int main(int argc, char** argv) {
             return a.cov > b.cov;
         });
         if (!hist_filtered.empty()) {
-            rescued_count += supplement_uncovered_prior(final_unitigs, hist_filtered, 25, 2.0, 500);
+            rescued_count += supplement_uncovered_prior(
+                final_unitigs, hist_filtered, 25, 2.0, 500, !is_meta_mode
+            );
         }
     }
 

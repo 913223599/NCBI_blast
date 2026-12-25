@@ -7206,7 +7206,8 @@ inline size_t supplement_uncovered_prior(
     const std::vector<Unitig>& prior,
     int prev_k,
     double prior_min_cov,
-    size_t min_len = 150
+    size_t min_len = 150,
+    bool allow_partial_slice = true
 ) {
     if (prior.empty()) return 0;
     int probe_k = std::min(25, std::max(15, prev_k));
@@ -7293,7 +7294,11 @@ inline size_t supplement_uncovered_prior(
             added++;
             continue;
         }
-        // Extract contiguous uncovered spans >= len_floor from partially covered prior unitigs
+        if (!allow_partial_slice) {
+            continue;
+        }
+        // Extract contiguous uncovered spans >= max(len_floor, 220) from partially covered prior unitigs
+        const size_t slice_floor = std::max<size_t>(len_floor, 220u);
         const size_t nk = km_uncov.size();
         size_t i = 0u;
         while (i < nk) {
@@ -7305,7 +7310,7 @@ inline size_t supplement_uncovered_prior(
             while (i < nk && km_uncov[i]) ++i;
             const size_t run_last = i - 1u;
             const size_t seg_end = run_last + static_cast<size_t>(probe_k);
-            if (seg_end > run_start && (seg_end - run_start) >= len_floor && seg_end <= slen) {
+            if (seg_end > run_start && (seg_end - run_start) >= slice_floor && seg_end <= slen) {
                 Unitig seg;
                 seg.id = static_cast<uint32_t>(current.size());
                 seg.seq = pu.seq.substr(run_start, seg_end - run_start);

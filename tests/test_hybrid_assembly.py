@@ -236,6 +236,123 @@ class TestHybridGfaAndPolypolish(unittest.TestCase):
             "sr_first",
         )
 
+    def test_stitch_cons_into_pair_preserves_exact_right_unitig(self):
+        """Wave 10: 右锚点缝合必须裁剪 ONT 共识右侧翼并 100% 保留 0-Indel 右侧短读 unitig 头部。"""
+        import random
+        from src.assembly.ngcs.pipeline_hybrid import _stitch_cons_into_pair
+
+        rng = random.Random(202610)
+        left_unitig = "".join(rng.choices("ACGT", k=600))
+        true_gap = "".join(rng.choices("ACGT", k=120))
+        right_unitig = "".join(rng.choices("ACGT", k=600))
+
+        # 构造带左右 280 bp 侧翼的 ONT 共识，并在右侧翼注入多处 ONT SNP 与 1-bp Indel 误差
+        noisy_right_flank = list(right_unitig[:280])
+        for pos in (15, 45, 90, 140, 195, 240):
+            noisy_right_flank[pos] = "T" if noisy_right_flank[pos] != "T" else "G"
+        del noisy_right_flank[110]
+        cons = left_unitig[-280:] + true_gap + "".join(noisy_right_flank)
+
+        # 线性非末跳模式
+        joined_lin, trim_lin = _stitch_cons_into_pair(
+            left_unitig, cons, right_unitig, is_last=False, skip_last_anchor=False
+        )
+        self.assertEqual(trim_lin, 0)
+        self.assertTrue(joined_lin.startswith(left_unitig))
+        self.assertTrue(joined_lin.endswith(right_unitig))
+        self.assertEqual(joined_lin, left_unitig + true_gap + right_unitig)
+
+        # skip_last_anchor=True 模式（外层拼接 cur_seq + mid_seq + right_unitig[dst_trim:]）
+        joined_last, dst_trim = _stitch_cons_into_pair(
+            left_unitig, cons, right_unitig, is_last=True, skip_last_anchor=True
+        )
+        reconstructed = joined_last + right_unitig[dst_trim:]
+        self.assertEqual(dst_trim, 0)
+        self.assertEqual(reconstructed, left_unitig + true_gap + right_unitig)
+
+    def test_racon_consensus_gap_never_leaks_raw_ont_template(self):
+        """Wave 10: Racon 失败或裁边越界时严禁将未打磨的单条裸 ONT template 泄漏为共识序列。"""
+        import subprocess
+        from src.assembly.ngcs.pipeline_hybrid import _racon_consensus_gap
+
+        raw_reads = ["ACGT" * 60 + "A" * 10, "ACGT" * 60 + "C" * 10, "ACGT" * 60 + "G" * 10]
+        # 模拟 Racon 产出了严重过短的碎片 (< lo)，旧代码会在 else: break 后泄漏未打磨的裸 template (raw_reads[0])
+        fake_short = subprocess.CompletedProcess(args=["racon"], returncode=0, stdout=">gap\n" + ("ACGT" * 8) + "\n", stderr="")
+        with patch(
+            "src.assembly.ngcs.pipeline_hybrid.resolve_tool_runner",
+            side_effect=[(["minimap2"], False), (["racon"], False)],
+        ), patch("src.assembly.ngcs.pipeline_hybrid._safe_run", return_value=fake_short):
+            res = _racon_consensus_gap(raw_reads, threads=2)
+        self.assertIsNone(res)
+
+    def test_hybrid_strategy_routes_multi_abundance_replicons_to_sr_first(self):
+        """Wave 10: 多丰度大型复制子共组装（如宿主+噬菌体+低丰度前噬菌体）路由 sr_first；均质主干+小质粒保持 ont_first。"""
+        from src.assembly.ngcs.pipeline_hybrid import select_hybrid_strategy
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            s3_like_fa = Path(tmp_dir) / "s3_unitigs.fasta"
+            s3_like_fa.write_text(
+                f">u_host length=400000 depth=40.0 circular=false\n{'A' * 100}\n"
+                f">u_phage_a length=45000 depth=300.0 circular=true\n{'C' * 100}\n"
+                f">u_prophage length=35000 depth=22.0 circular=false\n{'G' * 100}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                select_hybrid_strategy(
+                    ont_n50=9500,
+                    ont_est_cov=49.0,
+                    sr_mode="isolate",
+                    strategy="auto",
+                    unitigs_fa=str(s3_like_fa),
+                ),
+                "sr_first",
+            )
+
+            plasmid_iso_fa = Path(tmp_dir) / "iso_plasmid_unitigs.fasta"
+            plasmid_iso_fa.write_text(
+                f">u_chr1 length=800000 depth=48.0 circular=false\n{'A' * 100}\n"
+                f">u_chr2 length=600000 depth=51.0 circular=false\n{'T' * 100}\n"
+                f">u_small_plasmid length=4200 depth=260.0 circular=true\n{'G' * 100}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                select_hybrid_strategy(
+                    ont_n50=9500,
+                    ont_est_cov=38.0,
+                    sr_mode="isolate",
+                    strategy="auto",
+                    unitigs_fa=str(plasmid_iso_fa),
+                ),
+                "ont_first",
+            )
+
+    def test_offline_plasmid_rescue_kmer_no_parity_blindspot(self):
+        """Wave 10: >500 kb 主干离线 k-mer 覆盖检测不得因奇偶步长相位差把已覆盖序列误判为 0% 覆盖。"""
+        import random
+        from src.assembly.ngcs.pipeline_hybrid import _rescue_unmapped_sr_plasmids
+
+        rng = random.Random(202611)
+        backbone_seq = "".join(rng.choices("ACGT", k=500200))
+        # 从奇数下标 1001 截取 1500 bp 子串：旧代码 ref step=2 (全偶数) + query step=2 (从 0 偶数即原奇数) 会 0% 命中
+        sub_odd = backbone_seq[1001:2501]
+        true_plasmid = "".join(rng.choices("ACGT", k=1600))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            u_fa = Path(tmp_dir) / "unitigs.fa"
+            b_fa = Path(tmp_dir) / "ont.fa"
+            u_fa.write_text(
+                f">sub_odd length={len(sub_odd)} depth=45.0 circular=false\n{sub_odd}\n"
+                f">plasmid1 length={len(true_plasmid)} depth=120.0 circular=true\n{true_plasmid}\n",
+                encoding="utf-8",
+            )
+            b_fa.write_text(f">ont_chr\n{backbone_seq}\n", encoding="utf-8")
+            ont_scafs = [{"name": "ont_chr", "sequence": backbone_seq, "length": len(backbone_seq), "circular": True}]
+            with patch("src.assembly.ngcs.pipeline_hybrid.resolve_tool_runner", return_value=(None, False)):
+                rescued = _rescue_unmapped_sr_plasmids(str(u_fa), str(b_fa), ont_scafs, threads=2)
+        rescued_names = [r["name"] for r in rescued]
+        self.assertIn("rescued_sr_plasmid1", rescued_names)
+        self.assertNotIn("rescued_sr_sub_odd", rescued_names)
+
 
 if __name__ == "__main__":
     unittest.main()

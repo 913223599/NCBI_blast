@@ -29,7 +29,6 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from src.assembly.ngcs.runtime import (
     build_native_engine_cmd,
     copy_from_wsl,
-    copy_to_wsl,
     make_task_temp_dir,
     popen_process,
     read_text_from_wsl,
@@ -349,8 +348,7 @@ def _accumulate_match_block(
             if covered_del is not None:
                 covered_del.append((r_start, r_end))
             return
-        if covered_del is not None:
-            seg_start = r_start
+        seg_start = r_start
         for i in range(span):
             qb = q_sub[i]
             if qb == r_sub[i]:
@@ -913,6 +911,7 @@ def _write_fasta(
     *,
     use_wsl: bool,
     rot_shifts: Optional[Dict[str, int]] = None,
+    circ_pads: Optional[Dict[str, int]] = None,
 ) -> None:
     """将当前参考序列集合写入本地或 WSL 临时目录 FASTA（支持按 scaffold 旋转）。"""
     chunks: List[str] = []
@@ -922,6 +921,9 @@ def _write_fasta(
         shift = rot_shifts.get(name, 0) if rot_shifts else 0
         if shift > 0 and len(seq) >= 2:
             seq = _rotate_seq(seq, shift)
+        pad = circ_pads.get(name, 0) if circ_pads else 0
+        if pad > 0 and len(seq) > pad:
+            seq = seq + seq[:pad]
         chunks.append(f">{name}\n{seq}\n")
     content = "".join(chunks)
     if use_wsl:
@@ -976,6 +978,7 @@ def _run_cxx_polypolish_pipe(
     cxx_ref_path: str,
     cxx_out_path: str,
     cxx_stats_path: str,
+    cxx_pad_path: Optional[str] = None,
     cxx_use_wsl: bool,
     is_paired: bool,
     min_depth: int,
@@ -1006,6 +1009,8 @@ def _run_cxx_polypolish_pipe(
         "--threads",
         str(threads),
     ]
+    if cxx_pad_path:
+        cxx_full_cmd.extend(["--circular-pad-file", cxx_pad_path])
     if is_paired:
         cxx_full_cmd.append("--paired")
 
@@ -1073,19 +1078,9 @@ def _run_cxx_polypolish_pipe(
 
 
 def _prepare_fastq_exec_path(local_path: str, work_dir: str, tag: str, *, use_wsl: bool) -> str:
-    """准备 FASTQ 执行路径；WSL 下仅对中小型文件拷入 /tmp 提速，避免超大文件撑爆临时分区。"""
-    if not use_wsl:
-        return to_exec_path(local_path, use_wsl=False)
-    try:
-        file_size = os.path.getsize(local_path)
-    except OSError:
-        file_size = _WSL_COPY_FASTQ_LIMIT_BYTES + 1
-    if file_size <= _WSL_COPY_FASTQ_LIMIT_BYTES:
-        ext = ".fastq.gz" if local_path.endswith(".gz") else ".fastq"
-        wsl_dst = f"{work_dir}/{tag}{ext}"
-        copy_to_wsl(local_path, wsl_dst)
-        return wsl_dst
-    return to_exec_path(local_path, use_wsl=True)
+    """直接返回目标执行路径供 minimap2 流式多线程读取，避免预先单核跨盘复制双倍 I/O。"""
+    del work_dir, tag
+    return to_exec_path(local_path, use_wsl=use_wsl)
 
 
 def _run_bayesian_fallback(
@@ -1178,6 +1173,8 @@ def _try_cxx_polypolish_round(
     cxx_work_dir: str,
     cxx_use_wsl: bool,
     rot_shifts: Dict[str, int],
+    circ_pads: Optional[Dict[str, int]] = None,
+    orig_lens: Optional[Dict[str, int]] = None,
     is_paired: bool,
     min_depth: int,
     min_alt_frac: float,
@@ -1196,7 +1193,21 @@ def _try_cxx_polypolish_round(
         if not cxx_use_wsl and use_wsl:
             copy_from_wsl(ref_path, cxx_ref_path)
         else:
-            _write_fasta(current_scaffolds, cxx_ref_path, use_wsl=cxx_use_wsl, rot_shifts=rot_shifts)
+            _write_fasta(current_scaffolds, cxx_ref_path, use_wsl=cxx_use_wsl, rot_shifts=rot_shifts, circ_pads=circ_pads)
+
+    cxx_pad_path: Optional[str] = None
+    if circ_pads and orig_lens:
+        cxx_pad_path = (
+            f"{cxx_work_dir}/pad_r{round_idx}.tsv"
+            if cxx_use_wsl
+            else os.path.join(cxx_work_dir, f"pad_r{round_idx}.tsv")
+        )
+        pad_txt = "".join(f"{nm}\t{orig_lens[nm]}\n" for nm in circ_pads if nm in orig_lens)
+        if cxx_use_wsl:
+            write_text_to_wsl(pad_txt, cxx_pad_path)
+        else:
+            with open(cxx_pad_path, "w", encoding="utf-8") as fp:
+                fp.write(pad_txt)
 
     cxx_out_path = (
         f"{cxx_work_dir}/out_r{round_idx}.fasta"
@@ -1214,6 +1225,7 @@ def _try_cxx_polypolish_round(
         cxx_ref_path=cxx_ref_path,
         cxx_out_path=cxx_out_path,
         cxx_stats_path=cxx_stats_path,
+        cxx_pad_path=cxx_pad_path,
         cxx_use_wsl=cxx_use_wsl,
         is_paired=is_paired,
         min_depth=min_depth,
@@ -1406,14 +1418,25 @@ def polish_scaffolds_polypolish(
         fq1_exec = _prepare_fastq_exec_path(sr_r1, work_dir, "sr_r1", use_wsl=use_wsl)
         fq2_exec = _prepare_fastq_exec_path(sr_r2, work_dir, "sr_r2", use_wsl=use_wsl) if (is_paired and sr_r2) else None
 
+        cur_max_ins_opt = max_insert_size
         for round_idx in range(1, effective_rounds + 1):
-            rot_shifts = {
-                s["name"]: s["length"] // 2
-                for s in current_scaffolds
-                if round_idx % 2 == 0 and s.get("circular") and s["length"] >= 2
-            }
+            use_cxx_circ_pad = bool(cxx_available and cxx_cmd_prefix)
+            circ_pads: Dict[str, int] = {}
+            orig_lens: Dict[str, int] = {}
+            rot_shifts: Dict[str, int] = {}
+            if use_cxx_circ_pad:
+                for s in current_scaffolds:
+                    if s.get("circular") and s["length"] >= 400:
+                        circ_pads[s["name"]] = min(s["length"] // 2, 2000)
+                        orig_lens[s["name"]] = s["length"]
+            else:
+                rot_shifts = {
+                    s["name"]: s["length"] // 2
+                    for s in current_scaffolds
+                    if round_idx % 2 == 0 and s.get("circular") and s["length"] >= 2
+                }
             ref_path = f"{work_dir}/ref_r{round_idx}.fasta" if use_wsl else os.path.join(work_dir, f"ref_r{round_idx}.fasta")
-            _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts)
+            _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts, circ_pads=circ_pads)
 
             mm2_full_cmd = [
                 *mm2_cmd, "-a", "-x", "sr", "--secondary=yes", "-N", str(n_secondary),
@@ -1428,27 +1451,34 @@ def polish_scaffolds_polypolish(
                     current_scaffolds, mm2_full_cmd, cxx_cmd_prefix,
                     round_idx=round_idx, ref_path=ref_path, use_wsl=use_wsl,
                     cxx_work_dir=cxx_work_dir, cxx_use_wsl=cxx_use_wsl,
-                    rot_shifts=rot_shifts, is_paired=is_paired, min_depth=min_depth,
-                    min_alt_frac=min_alt_frac, max_insert_size=max_insert_size,
+                    rot_shifts=rot_shifts, circ_pads=circ_pads, orig_lens=orig_lens,
+                    is_paired=is_paired, min_depth=min_depth,
+                    min_alt_frac=min_alt_frac, max_insert_size=cur_max_ins_opt,
                     n_threads=n_threads, log=log,
                 )
                 if cxx_out is None:
                     cxx_available = False
                     log("[PolypolishLite] C++20 原生管道不可用或不支持 --polypolish-sam，回退 Python 实现")
+                    if circ_pads:
+                        _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts)
 
             if cxx_out is not None:
                 round_snps, round_indels, ins_opt = cxx_out
                 if ins_opt:
                     resolved_max_ins = ins_opt
+                    if cur_max_ins_opt is None:
+                        cur_max_ins_opt = ins_opt
                 engine_used = "polypolish_cxx"
             else:
                 rc, round_snps, round_indels, ins_opt = _run_python_polypolish_round(
                     current_scaffolds, mm2_full_cmd, rot_shifts=rot_shifts,
                     is_paired=is_paired, min_depth=min_depth, min_alt_frac=min_alt_frac,
-                    max_insert_size=max_insert_size, use_nm_weighting=use_nm_weighting,
+                    max_insert_size=cur_max_ins_opt, use_nm_weighting=use_nm_weighting,
                 )
                 if ins_opt:
                     resolved_max_ins = ins_opt
+                    if cur_max_ins_opt is None:
+                        cur_max_ins_opt = ins_opt
                 if rc != 0:
                     if round_idx == 1 and (total_snps + total_indels) == 0:
                         return _run_bayesian_fallback(
@@ -1463,7 +1493,9 @@ def polish_scaffolds_polypolish(
             total_indels += round_indels
             round_edits = round_snps + round_indels
             log(f"[PolypolishLite] 第 {round_idx}/{effective_rounds} 轮 ({engine_used}): SNP={round_snps}, Indel={round_indels}, 合计={round_edits}")
-            if round_edits == 0 and not (has_circular and round_idx == 1 and effective_rounds >= 2):
+            # C++20 --circular-pad-file 已在第 1 轮单遍覆盖 0|L 闭环接缝，0 编辑时直接收敛无需白跑第 2 轮
+            need_rot_pass2 = (engine_used != "polypolish_cxx") and has_circular and round_idx == 1 and effective_rounds >= 2
+            if round_edits == 0 and not need_rot_pass2:
                 break
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if rounds_run == 0:
