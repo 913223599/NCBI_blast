@@ -219,31 +219,12 @@ def _trim_inverted_overhang(
     min_overhang: int,
     max_divergence: float,
 ) -> Tuple[str, bool, int]:
-    """末端反向互补拼接重叠修剪 (Tail ≈ RC(Head))。"""
-    L = len(seq)
-    max_search_w = min(4000, L // 4)
-    if L < min_period + min_overhang or max_search_w < min_overhang:
-        return seq, False, 0
-    w_exact = 0
-    while w_exact < max_search_w and seq[L - 1 - w_exact] == reverse_complement(seq[w_exact]):
-        w_exact += 1
-    best_inv_w = w_exact if w_exact >= min_overhang else 0
-    if best_inv_w == 0:
-        for test_w in range(max_search_w, min_overhang - 1, -10):
-            max_ed = max(2, int(test_w * max_divergence))
-            ed_check = _extract_edit_distance(
-                edlib.align(seq[L - test_w :], reverse_complement(seq[:test_w]), mode='NW', task='distance', k=max_ed)
-            )
-            if ed_check != -1 and ed_check <= max_ed:
-                best_inv_w = test_w
-                break
-    if best_inv_w >= min_overhang:
-        cand_sub = seq[: L - best_inv_w]
-        if len(cand_sub) >= min_period:
-            sub_seq, sub_circ, _ = trim_circular_wrap(
-                cand_sub, min_period=min_period, min_overhang=min_overhang, max_divergence=max_divergence
-            )
-            return (sub_seq, True, len(sub_seq)) if sub_circ else (cand_sub, True, len(cand_sub))
+    """保留物理末端反向重复 (ITR)，严禁仅凭首尾反向互补就裁剪并强标环状。
+
+    线性噬菌体 (如 Phi29)、腺病毒及线性质粒天然携带 40 bp 以上的物理 ITR；
+    仅凭序列首尾反向互补无法区分物理 ITR 与组装伪重叠，必须原样保留。
+    """
+    _ = (min_period, min_overhang, max_divergence)
     return seq, False, 0
 
 

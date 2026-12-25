@@ -36,6 +36,7 @@ HEADERS = (
     NATIVE_SRC_DIR / "read_path_index.hpp",
     NATIVE_SRC_DIR / "path_expander_phasing.hpp",
     NATIVE_SRC_DIR / "contig_polisher.hpp",
+    NATIVE_SRC_DIR / "polypolish_engine.hpp",
 )
 
 

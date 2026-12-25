@@ -102,6 +102,60 @@ def _pick_existing_fq(*cands: Optional[str]) -> Optional[str]:
     return None
 
 
+def _estimate_fastq_n50_and_bp(fq_path: str) -> tuple[int, float]:
+    """流式估算 FASTQ/FASTQ.GZ 的总碱基数与读长 N50，供混合组装策略路由使用。"""
+    if not fq_path or not os.path.exists(fq_path):
+        return 0, 0.0
+    import gzip
+
+    opener = gzip.open if fq_path.endswith(".gz") else open
+    lengths: list[int] = []
+    total_bp = 0
+    try:
+        with opener(fq_path, "rt", encoding="utf-8", errors="ignore") as fh:
+            while True:
+                hdr = fh.readline()
+                if not hdr:
+                    break
+                seq = fh.readline().strip()
+                fh.readline()
+                fh.readline()
+                if (hdr.startswith("@") or hdr.startswith(">")) and seq:
+                    slen = len(seq)
+                    lengths.append(slen)
+                    total_bp += slen
+    except OSError:
+        return 0, 0.0
+    if not lengths or total_bp <= 0:
+        return 0, 0.0
+    lengths.sort(reverse=True)
+    half = total_bp * 0.5
+    acc = 0
+    n50 = float(lengths[0])
+    for slen in lengths:
+        acc += slen
+        if acc >= half:
+            n50 = float(slen)
+            break
+    return total_bp, n50
+
+
+def _estimate_fasta_total_bp(fa_path: str) -> int:
+    """快速统计 FASTA 序列总碱基数作为初估基因组规模。"""
+    if not fa_path or not os.path.exists(fa_path):
+        return 0
+    total = 0
+    try:
+        with open(fa_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                s = line.strip()
+                if s and not s.startswith(">"):
+                    total += len(s)
+    except OSError:
+        return 0
+    return total
+
+
 def main():
     import random
     import numpy as np
@@ -124,6 +178,7 @@ def main():
     p_asm.add_argument("-t", "--threads", type=int, default=None, help="Number of CPU worker threads (default: auto-detected, safe core allocation)")
     p_asm.add_argument("--mode", default="isolate", choices=["isolate", "metagenome", "metagenome_deep", "unconstrained", "hybrid"], help="Assembly mode ('isolate', 'metagenome', 'metagenome_deep', 'unconstrained', 'hybrid')")
     p_asm.add_argument("--sr-mode", choices=["isolate", "metagenome", "metagenome_deep", "unconstrained"], default=None, help="Short-read unitig assembly mode when running hybrid assembly")
+    p_asm.add_argument("--hybrid-strategy", choices=("auto", "sr_first", "ont_first"), default="auto", help="Hybrid assembly strategy: auto (adaptive by ONT N50/coverage), sr_first, or ont_first")
     p_asm.add_argument("--sr-engine", choices=["native", "paired"], default="native", help="Short-read core: native residual-flow engine (default) or paired-end multi-k graph solver")
     p_asm.add_argument("--max-reads", type=int, default=None, help="Maximum number of reads to ingest (default: None for full throttle)")
     p_asm.add_argument("--max-backbone-reads", type=int, default=None, help="Maximum number of longest reads for backbone graph construction")
@@ -209,8 +264,12 @@ def main():
             )
             unitigs_fa = sr_res.get('output_fasta', os.path.join(sr_out, "assembly.fasta"))
             
-            # Phase 2: 长读长物理跨越桥接、染色体骨架合成与短读抛光
-            from src.assembly.ngcs.pipeline_hybrid import assemble_hybrid_from_unitigs
+            # Phase 2: 根据 ONT N50/覆盖率自适应路由 ONT-first 或 SR-first 混合组装
+            from src.assembly.ngcs.pipeline_hybrid import (
+                assemble_hybrid_from_unitigs,
+                assemble_hybrid_ont_first,
+                select_hybrid_strategy,
+            )
             final_fa = os.path.join(out_dir, "assembly.fasta")
 
             sr_r1_pass = _pick_existing_fq(
@@ -225,14 +284,49 @@ def main():
                 sr_res.get("qc_r2"),
                 r2_val,
             )
-            hybrid_res = assemble_hybrid_from_unitigs(
-                unitigs_fa=unitigs_fa,
-                ont_fq=long_val,
-                output_fasta=final_fa,
-                threads=threads if threads else 0,
-                sr_r1=sr_r1_pass,
-                sr_r2=sr_r2_pass,
+            hybrid_strategy_req = getattr(args, "hybrid_strategy", "auto")
+            ont_total_bp, ont_n50 = _estimate_fastq_n50_and_bp(long_val)
+            est_genome_bp = int(sr_res.get("total_length_bp") or sr_res.get("total_bp") or 0)
+            if est_genome_bp <= 0:
+                est_genome_bp = _estimate_fasta_total_bp(unitigs_fa)
+            ont_est_cov = ont_total_bp / float(max(1, est_genome_bp)) if est_genome_bp > 0 else 0.0
+            chosen_strategy = select_hybrid_strategy(
+                ont_n50=ont_n50,
+                ont_est_cov=ont_est_cov,
+                sr_mode=sr_mode,
+                strategy=hybrid_strategy_req,
             )
+            if verbose:
+                print(
+                    f"  Hybrid Strategy : {chosen_strategy} "
+                    f"(requested={hybrid_strategy_req}, ONT_N50={int(ont_n50)} bp, ONT_cov_est={ont_est_cov:.1f}x)"
+                )
+
+            if chosen_strategy == "ont_first":
+                hybrid_res = assemble_hybrid_ont_first(
+                    unitigs_fa=unitigs_fa,
+                    ont_fq=long_val,
+                    output_fasta=final_fa,
+                    threads=threads if threads else 0,
+                    sr_r1=sr_r1_pass,
+                    sr_r2=sr_r2_pass,
+                    min_read_len=getattr(args, "min_len", 1000),
+                    mode=sr_mode,
+                    max_reads=max_reads,
+                    max_backbone_reads=max_backbone_reads,
+                    min_contig_len=min_contig_len,
+                    min_containment_identity=min_identity,
+                    verbose=verbose,
+                )
+            else:
+                hybrid_res = assemble_hybrid_from_unitigs(
+                    unitigs_fa=unitigs_fa,
+                    ont_fq=long_val,
+                    output_fasta=final_fa,
+                    threads=threads if threads else 0,
+                    sr_r1=sr_r1_pass,
+                    sr_r2=sr_r2_pass,
+                )
             
             # Phase 3: 生成标准 assembly_manifest.json 与评估指标（严格反映抛光后的长度与深度）
             scaffolds = hybrid_res.get("scaffolds", [])
@@ -277,6 +371,10 @@ def main():
                 "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "engine": "NGCS_HybridEngine_UnitigLongReadBridge",
                 "assembly_mode": "hybrid",
+                "hybrid_strategy": chosen_strategy,
+                "hybrid_strategy_requested": hybrid_strategy_req,
+                "ont_n50_est": round(ont_n50, 1),
+                "ont_cov_est": round(ont_est_cov, 2),
                 "input_fastq1": r1_val,
                 "input_fastq2": r2_val,
                 "input_long_reads": long_val,

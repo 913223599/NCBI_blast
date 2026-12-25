@@ -390,6 +390,7 @@ class DirectedStringGraphAssembler:
         self._last_dv_valley: Optional[float] = None
         self._last_effective_max_dv: float = self.max_dv
         self._last_containment_max_dv: float = self.max_dv
+        self._containment_counts: dict[str, int] = {}
 
     @staticmethod
     def _estimate_dv_error_kernel(
@@ -576,48 +577,101 @@ class DirectedStringGraphAssembler:
     ):
         """
         检测中部断崖嵌合读段：
-        若读段内部 [margin, L - margin] 存在无跨越支撑的覆盖空洞，且断口两侧各自有
-        >= min_side_support 条独立长重叠比对在断口附近终止/起始，则判定为嵌合体。
-        在低深度区（单侧仅 1 条读段）避免因偶发未衔接空洞误杀唯一桥接读段。
+        1. 零覆盖空洞检测：读段内部 [margin, L - margin] 存在无跨越支撑的覆盖空洞，且断口两侧各自有
+           >= min_side_support 条独立长重叠比对在断口附近终止/起始；
+        2. 微同源轻度重叠断点检测：即便存在轻度微同源重叠导致 merged 区间未断开，若某内部位置同时
+           出现强双侧悬垂终止峰（左终止峰与右起始峰均 >= min_side_support）且跨越该断点窗口的长比对
+           骤降（spanning == 0，或强峰下 <= 1 且 <= 0.15 * min(left_peak, right_peak)），亦判为嵌合体。
+        在低深度区避免因偶发未衔接空洞误杀唯一桥接读段。
         """
         chimeras = set()
+        band = 300
+        span_half = 250
         for r_id, ivs in cov_intervals.items():
             r_len = read_lens.get(r_id, 0)
             if r_len < min_internal_len or len(ivs) < max(2, 2 * min_side_support):
                 continue
             merged = self._merge_intervals(list(ivs))
-            if len(merged) < 2:
-                continue
-            for idx in range(len(merged) - 1):
-                left_st, left_en = merged[idx]
-                right_st, right_en = merged[idx + 1]
-                # _merge_intervals 保证 right_st > left_en，即空洞处无任何原始比对跨越
-                if not (
-                    left_en >= margin
-                    and right_st <= r_len - margin
-                    and (left_en - left_st) >= 800
-                    and (right_en - right_st) >= 800
-                    and right_st > left_en
-                ):
-                    continue
-                left_support = 0
-                right_support = 0
-                for st, en in ivs:
-                    if (en - st) < 600:
+            found = False
+            if len(merged) >= 2:
+                for idx in range(len(merged) - 1):
+                    left_st, left_en = merged[idx]
+                    right_st, right_en = merged[idx + 1]
+                    # _merge_intervals 保证 right_st > left_en，即空洞处无任何原始比对跨越
+                    if not (
+                        left_en >= margin
+                        and right_st <= r_len - margin
+                        and (left_en - left_st) >= 800
+                        and (right_en - right_st) >= 800
+                        and right_st > left_en
+                    ):
                         continue
-                    if en <= left_en and en >= left_en - 300:
-                        left_support += 1
-                    elif st >= right_st and st <= right_st + 300:
-                        right_support += 1
-                    if left_support >= min_side_support and right_support >= min_side_support:
-                        chimeras.add(r_id)
+                    left_support = 0
+                    right_support = 0
+                    for st, en in ivs:
+                        if (en - st) < 600:
+                            continue
+                        if en <= left_en and en >= left_en - band:
+                            left_support += 1
+                        elif st >= right_st and st <= right_st + band:
+                            right_support += 1
+                        if left_support >= min_side_support and right_support >= min_side_support:
+                            chimeras.add(r_id)
+                            found = True
+                            break
+                    if found:
                         break
-                if r_id in chimeras:
+            if found:
+                continue
+
+            # 补充检测：微同源轻度重叠处的双侧悬垂终止峰 + 内部跨越骤降
+            long_ivs = [(st, en) for st, en in ivs if (en - st) >= 600]
+            if len(long_ivs) < max(4, 2 * min_side_support):
+                continue
+            right_ends = sorted(en for st, en in long_ivs if margin <= en <= r_len - margin and en < r_len - 200)
+            left_starts = sorted(st for st, en in long_ivs if margin <= st <= r_len - margin and st > 200)
+            if len(right_ends) < min_side_support or len(left_starts) < min_side_support:
+                continue
+
+            cand_bps = sorted({(en + st) // 2 for en in right_ends for st in left_starts if -500 <= st - en <= band})
+            last_bp = -10**9
+            for bp in cand_bps:
+                if bp - last_bp < 150:
+                    continue
+                last_bp = bp
+                if bp < margin or bp > r_len - margin:
+                    continue
+                left_peak = sum(1 for en in right_ends if abs(en - bp) <= band)
+                if left_peak < min_side_support:
+                    continue
+                right_peak = sum(1 for st in left_starts if abs(st - bp) <= band)
+                if right_peak < min_side_support:
+                    continue
+                spanning = sum(1 for st, en in long_ivs if st < bp - span_half and en > bp + span_half)
+                if spanning == 0 or (
+                    spanning == 1
+                    and left_peak + right_peak >= 6
+                    and spanning <= 0.15 * min(left_peak, right_peak)
+                ):
+                    chimeras.add(r_id)
                     break
         return chimeras
 
     @staticmethod
-    def _build_oriented_edge(u_node, v_node, u_len, u_st, u_en, v_len, v_st, v_en, n_match, aln_len, dv):
+    def _build_oriented_edge(
+        u_node,
+        v_node,
+        u_len,
+        u_st,
+        u_en,
+        v_len,
+        v_st,
+        v_en,
+        n_match,
+        aln_len,
+        dv,
+        support: int = 1,
+    ):
         ovlp_u = u_en - u_st
         ovlp_v = v_en - v_st
         ovlp_len = min(ovlp_u, ovlp_v)
@@ -641,21 +695,44 @@ class DirectedStringGraphAssembler:
             "score": float(n_match),
             "aln_len": aln_len,
             "dv": dv,
+            "support": max(1, int(support)),
         }
 
     @staticmethod
     def _rc_node(node):
         return (node[0], 1 - node[1])
 
-    def _add_bidirected_edge(self, out_edges, in_edges, u_node, v_node, u_len, u_st, u_en, v_len, v_st, v_en, n_match, aln_len, dv):
+    def _add_bidirected_edge(
+        self,
+        out_edges,
+        in_edges,
+        u_node,
+        v_node,
+        u_len,
+        u_st,
+        u_en,
+        v_len,
+        v_st,
+        v_en,
+        n_match,
+        aln_len,
+        dv,
+        support: int = 1,
+    ):
         def _upsert(src, dst, ed):
             bucket = out_edges[src]
             prev = bucket.get(dst)
-            if prev is None or (ed["score"], ed["ovlp_len"]) > (prev["score"], prev["ovlp_len"]):
+            if prev is None or (ed["score"], ed["ovlp_len"], ed["support"]) > (
+                prev["score"],
+                prev["ovlp_len"],
+                int(prev.get("support", 1)),
+            ):
                 bucket[dst] = ed
                 in_edges[dst][src] = ed
 
-        e_fwd = self._build_oriented_edge(u_node, v_node, u_len, u_st, u_en, v_len, v_st, v_en, n_match, aln_len, dv)
+        e_fwd = self._build_oriented_edge(
+            u_node, v_node, u_len, u_st, u_en, v_len, v_st, v_en, n_match, aln_len, dv, support=support
+        )
         _upsert(u_node, v_node, e_fwd)
 
         # RC 对偶边: (v, 1-ov) -> (u, 1-ou)
@@ -663,7 +740,9 @@ class DirectedStringGraphAssembler:
         rv = self._rc_node(u_node)
         ru_st, ru_en = v_len - v_en, v_len - v_st
         rv_st, rv_en = u_len - u_en, u_len - u_st
-        e_rev = self._build_oriented_edge(ru, rv, v_len, ru_st, ru_en, u_len, rv_st, rv_en, n_match, aln_len, dv)
+        e_rev = self._build_oriented_edge(
+            ru, rv, v_len, ru_st, ru_en, u_len, rv_st, rv_en, n_match, aln_len, dv, support=support
+        )
         _upsert(ru, rv, e_rev)
 
     def _remove_edge_sym(self, out_edges, in_edges, u, v):
@@ -774,6 +853,7 @@ class DirectedStringGraphAssembler:
         """
         对出度 >= 2 的节点，若存在明显弱于最强跨越边的短重复重叠边（如重复子片段），
         且弱边目标存在其他入边（剪除不切断孤立分子），保守剔除。
+        对拥有多条 contained 读段深度支撑或连接多条跨分支读段的边予以保护，避免在多拷贝重复入口误剪真实分支。
         """
         to_remove = set()
         for u in sorted(out_edges.keys()):
@@ -782,21 +862,34 @@ class DirectedStringGraphAssembler:
                 continue
             ranked = sorted(nbrs.items(), key=lambda kv: (kv[1]["ovlp_len"], kv[1]["score"], kv[0]), reverse=True)
             best_v, best_e = ranked[0]
+            best_sup = int(best_e.get("support", 1))
             for v, e in ranked[1:]:
+                in_deg_v = len(in_edges.get(v, {}))
+                if in_deg_v < 2:
+                    continue
                 is_weak_short = (
                     e["ovlp_len"] < best_e["ovlp_len"] * 0.45
                     and e["score"] < best_e["score"] * 0.45
-                    and len(in_edges.get(v, {})) >= 2
                 )
                 is_high_dv_short = (
                     best_e["dv"] >= 0
                     and e["dv"] >= 0
                     and e["dv"] > best_e["dv"] + 0.05
                     and e["ovlp_len"] < best_e["ovlp_len"] * 0.75
-                    and len(in_edges.get(v, {})) >= 2
                 )
-                if is_weak_short or is_high_dv_short:
-                    to_remove.add((u, v))
+                if not (is_weak_short or is_high_dv_short):
+                    continue
+                e_sup = int(e.get("support", 1))
+                is_supported_branch = e_sup >= 2 and (best_sup <= 1 or e_sup >= max(2, int(best_sup * 0.35)))
+                has_multi_branch_target = len(out_edges.get(v, {})) >= 2 or in_deg_v >= 3
+                if is_weak_short and (is_supported_branch or has_multi_branch_target):
+                    continue
+                if is_high_dv_short and is_supported_branch and (
+                    self._last_dv_mode is not None
+                    and e["dv"] <= self._last_dv_mode + 3.0 * (self._last_dv_sigma_l or 0.003)
+                ):
+                    continue
+                to_remove.add((u, v))
         removed = 0
         for u, v in sorted(to_remove):
             if v in out_edges.get(u, {}):
@@ -1216,6 +1309,17 @@ class DirectedStringGraphAssembler:
             for sub_id, (eff_dv, _neg_len, sup_id) in best_cont_by_dv.items()
             if eff_dv <= cont_max_dv
         }
+        # 统计每条骨架读段吸收的 contained read 深度桩（沿链上溯至非 contained 骨架读段并防环）
+        containment_counts: dict[str, int] = defaultdict(int)
+        for sub_id in contained_by:
+            cur = contained_by[sub_id]
+            seen = {sub_id}
+            while cur in contained_by and cur not in seen:
+                seen.add(cur)
+                cur = contained_by[cur]
+            if cur not in contained_by:
+                containment_counts[cur] += 1
+        self._containment_counts = dict(containment_counts)
         chimeras = self._detect_chimeras(read_lens, cov_intervals)
         return contained_by, chimeras, self_palindromes, pass1_hits
 
@@ -1264,13 +1368,17 @@ class DirectedStringGraphAssembler:
                 if eff_dv <= cont_max_dv:
                     pass2_cont_removed.add(t_id)
                 return
+            ed_sup = min(
+                1 + self._containment_counts.get(q_id, 0),
+                1 + self._containment_counts.get(t_id, 0),
+            )
             if q_left > ts and q_right < t_right and ts <= max_oh and q_right <= max_oh:
                 if (q_left - ts) >= self.min_ext_len and (t_right - q_right) >= self.min_ext_len:
-                    self._add_bidirected_edge(out_edges, in_edges, (q_id, 0), (t_id, t_ori), q_len, q_st, q_en, t_len, ts, te, n_match, aln_len, dv)
+                    self._add_bidirected_edge(out_edges, in_edges, (q_id, 0), (t_id, t_ori), q_len, q_st, q_en, t_len, ts, te, n_match, aln_len, dv, support=ed_sup)
                     raw_dovetail_edges += 1
             elif ts > q_left and t_right < q_right and q_left <= max_oh and t_right <= max_oh:
                 if (ts - q_left) >= self.min_ext_len and (q_right - t_right) >= self.min_ext_len:
-                    self._add_bidirected_edge(out_edges, in_edges, (t_id, t_ori), (q_id, 0), t_len, ts, te, q_len, q_st, q_en, n_match, aln_len, dv)
+                    self._add_bidirected_edge(out_edges, in_edges, (t_id, t_ori), (q_id, 0), t_len, ts, te, q_len, q_st, q_en, n_match, aln_len, dv, support=ed_sup)
                     raw_dovetail_edges += 1
 
         self._run_ava_paf_stream(mm2_cmd, use_wsl, active_fq_name, ["-g", "5000", "-N", "200"], _handle_pass2)
@@ -1378,6 +1486,7 @@ class DirectedStringGraphAssembler:
             shutil.copy2(fastq_path, pass1_fq)
 
         try:
+            self._containment_counts = {}
             read_lens, seq_cache, use_rs = self._load_read_lens_and_cache(fastq_path, read_store)
             if not read_lens:
                 return [], {"engine": "directed_string_graph", "status": "empty_input"}

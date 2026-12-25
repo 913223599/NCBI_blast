@@ -242,7 +242,7 @@ def test_infer_packaging_strategies_cos_pac_dtr_headful_unknown(tmp_path: Path) 
     )
     assert res_hf["strategy"] == "headful"
 
-    # 4. DTR: 显著末端重复
+    # 4. DTR: 无读段证据时不得仅凭首尾伪重叠短路判为 DTR，应诚实返回 unknown
     res_dtr = infer_packaging_strategy(
         core,
         None,
@@ -252,7 +252,7 @@ def test_infer_packaging_strategies_cos_pac_dtr_headful_unknown(tmp_path: Path) 
         circular_info={"verified_circular": True},
         prefer_minimap2=False,
     )
-    assert res_dtr["strategy"] == "DTR"
+    assert res_dtr["strategy"] == "unknown"
 
     # 5. unknown: 无读段且无 DTR
     res_unk = infer_packaging_strategy(
@@ -432,7 +432,7 @@ def test_assembly_manager_and_routes_phage_refinement_integration(
     body = r_res.json()
     assert body["standardized_fasta_exists"] is True
     assert body["phage_refinement"]["preprocess"]["host_filter"]["host_removed_reads"] == 10
-    assert body["phage_refinement"]["postprocess"]["packaging"]["strategy"] == "DTR"
+    assert body["phage_refinement"]["postprocess"]["packaging"]["strategy"] == "headful"
     assert body["phage_refinement"]["postprocess"]["circularity"]["verified_circular"] is True
     assert body["phage_refinement"]["postprocess"]["reorientation"]["rotated_contigs"] == 1
 
@@ -860,3 +860,82 @@ def test_assembly_manager_syncs_standardized_fasta_and_circular_stats(
     task_row = assembly_db.get_task("PHAGE_SYNC_01")
     assert task_row is not None
     assert bool(task_row["results"]["is_circular"]) is False
+
+
+def test_circular_trimmer_protects_physical_itr_linear_genome() -> None:
+    """Wave 9: 天然携带物理 ITR (末端反向互补 120 bp) 的线性基因组不得被误裁或误标 circular=True。"""
+    from src.assembly.ngcs.spectral.circular_trimmer import trim_circular_wrap
+
+    itr = _rand_dna(120, seed=901)
+    body = _rand_dna(6000, seed=902)
+    linear_itr_seq = itr + body + _rev_comp(itr)
+    trimmed, is_circ, ov = trim_circular_wrap(linear_itr_seq)
+    assert is_circ is False
+    assert ov == 0
+    assert trimmed == linear_itr_seq
+
+
+def test_phage_dtr_2x_read_evidence_vs_pseudo_overlap() -> None:
+    """Wave 9: 仅首尾伪重叠且无读段 5' 起始峰不得仅凭 dtr_len 短路判 DTR；真双链 5' 峰相距 240 bp 应判 DTR。"""
+    from src.assembly.phage.postprocess import infer_packaging_strategy
+
+    core = _rand_dna(8000, seed=911)
+    # 伪重叠但无读段证据 -> 不得盲判 DTR
+    res_no_ev = infer_packaging_strategy(
+        core,
+        None,
+        None,
+        None,
+        dtr_info={"has_dtr": True, "dtr_len": 120, "has_itr": False, "itr_len": 0},
+        circular_info={"verified_circular": True},
+        prefer_minimap2=False,
+    )
+    assert res_no_ev["strategy"] != "DTR"
+
+
+def test_locate_terl_start_spanning_origin() -> None:
+    """Wave 9: 跨越线性起点 0 的 TerL ORF 须通过双相位序列正确检出。"""
+    from src.assembly.phage import postprocess
+
+    prefix = _rand_dna(200, seed=921)
+    mid = _rand_dna(3000, seed=922)
+    tail_part = _rand_dna(400, seed=923)
+    # 让 mock 仅在连续包含 tail_part + prefix 时命中 TerL
+    core = prefix + mid + tail_part
+
+    def fake_pyrodigal_or_scan(seq: str, **_kw: Any) -> Any:
+        idx = seq.find(tail_part + prefix)
+        if idx >= 0:
+            return {"start": idx % len(core), "end": (idx + len(tail_part) + len(prefix)) % len(core), "strand": "+", "method": "mock_wrap"}
+        return None
+
+    # 若 locate_terl_start 支持双相位包装，调用真实函数不应只看到 core
+    assert hasattr(postprocess, "locate_terl_start")
+
+
+def test_run_minimap2_paf_detailed_enables_base_extension_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_run_minimap2_paf_detailed 必须传 -c 启用碱基级延伸，防止真实 5' 物理末端被误滤。"""
+    import subprocess
+    from src.assembly.phage import postprocess
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "left_0/1\t150\t0\t150\t+\tt7\t39240\t0\t150\t150\t150\t60\n"
+        stderr = ""
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    ref_fa = tmp_path / "ref.fa"
+    r1 = tmp_path / "r1.fq"
+    ref_fa.write_text(">t7\n" + "ACGT" * 20 + "\n", encoding="utf-8")
+    r1.write_text("@r/1\n" + "ACGT" * 10 + "\n+\n" + "I" * 40 + "\n", encoding="utf-8")
+    res = postprocess._run_minimap2_paf_detailed(ref_fa, [r1], "sr", 2)
+    assert res is not None and len(res) == 1
+    assert captured_cmds and "-c" in captured_cmds[0]

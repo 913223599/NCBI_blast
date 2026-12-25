@@ -34,6 +34,7 @@
 #endif
 
 #include "compact_kmer_v2.hpp"
+#include "read_ec_merger.hpp"
 
 #if defined(__has_include)
 #if __has_include(<zlib.h>)
@@ -52,6 +53,16 @@ int gzclose(gzFile file);
 #endif
 
 namespace ngcs_v2 {
+
+inline void prefetch_read_t0(const void* addr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(addr, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(addr), _MM_HINT_T0);
+#else
+    (void)addr;
+#endif
+}
 
 inline void prefetch_write_t1(const void* addr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
@@ -241,7 +252,7 @@ private:
     }
 
 public:
-    explicit FlatRobinHoodMap(size_t initial_cap = 64, float max_load = 0.80f)
+    explicit FlatRobinHoodMap(size_t initial_cap = 64, float max_load = 0.72f)
         : max_load_factor_(max_load) {
         size_t cap = next_pow2(initial_cap);
         table_.assign(cap, Slot{});
@@ -251,6 +262,7 @@ public:
     inline size_t size() const noexcept { return num_elements_; }
     inline size_t capacity() const noexcept { return table_.size(); }
     inline size_t mask() const noexcept { return mask_; }
+    inline size_t index_of_hash(uint64_t h) const noexcept { return static_cast<size_t>(h) & mask_; }
     inline bool empty() const noexcept { return num_elements_ == 0; }
     inline size_t slot_count() const noexcept { return table_.size(); }
     inline const Slot& slot_at(size_t idx) const noexcept { return table_[idx]; }
@@ -393,6 +405,10 @@ public:
         return insert_impl(key, floor_val, 2);
     }
 
+    inline bool raise_min_with_hash(const KeyType& key, uint64_t h, const ValType& floor_val) {
+        return insert_impl_with_hash(key, h, floor_val, 2);
+    }
+
     inline ValType* find_by_hash(const KeyType& key, uint64_t h) noexcept {
         size_t idx = static_cast<size_t>(h) & mask_;
         uint16_t dist = 1;
@@ -461,12 +477,26 @@ class FastqFileReader {
     size_t buf_pos_ = 0;
     size_t buf_len_ = 0;
     bool eof_ = false;
+    uint64_t file_size_ = 0ULL;
+    uint64_t plain_bytes_read_ = 0ULL;
 
-    static bool detect_gzip(const std::string& path) {
+    static bool detect_gzip_and_size(const std::string& path, uint64_t& size_out) {
+        size_out = 0ULL;
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return false;
         unsigned char magic[2] = {0, 0};
         size_t n = std::fread(magic, 1, 2, f);
+#if defined(_WIN32)
+        if (_fseeki64(f, 0, SEEK_END) == 0) {
+            long long sz = _ftelli64(f);
+            if (sz > 0) size_out = static_cast<uint64_t>(sz);
+        }
+#else
+        if (fseeko(f, 0, SEEK_END) == 0) {
+            off_t sz = ftello(f);
+            if (sz > 0) size_out = static_cast<uint64_t>(sz);
+        }
+#endif
         std::fclose(f);
         return (n == 2 && magic[0] == 0x1F && magic[1] == 0x8B);
     }
@@ -489,9 +519,72 @@ class FastqFileReader {
                 eof_ = true;
                 return false;
             }
+            plain_bytes_read_ += static_cast<uint64_t>(n);
             buf_len_ = n;
         }
         return true;
+    }
+
+    // Zero-copy line skip using memchr('\n'); returns false on EOF with no bytes remaining.
+    bool skip_line() {
+        bool got_any = false;
+        while (true) {
+            if (buf_pos_ >= buf_len_) {
+                if (!refill()) break;
+            }
+            const char* base = buf_.data() + buf_pos_;
+            const size_t avail = buf_len_ - buf_pos_;
+            const void* nl = std::memchr(base, '\n', avail);
+            if (nl) {
+                const size_t len = static_cast<size_t>(static_cast<const char*>(nl) - base);
+                buf_pos_ += len + 1u;
+                return true;
+            }
+            buf_pos_ = buf_len_;
+            got_any = true;
+        }
+        return got_any;
+    }
+
+    // Zero-copy header line reader: skips blank lines and returns first char of non-empty header.
+    bool skip_to_nonempty_header(char& first_ch_out) {
+        first_ch_out = '\0';
+        while (true) {
+            if (buf_pos_ >= buf_len_) {
+                if (!refill()) return false;
+            }
+            const char* base = buf_.data() + buf_pos_;
+            const size_t avail = buf_len_ - buf_pos_;
+            const void* nl = std::memchr(base, '\n', avail);
+            if (nl) {
+                size_t len = static_cast<size_t>(static_cast<const char*>(nl) - base);
+                if (len > 0u && base[len - 1u] == '\r') len--;
+                buf_pos_ += static_cast<size_t>(static_cast<const char*>(nl) - base) + 1u;
+                if (len == 0u) continue;
+                first_ch_out = base[0];
+                return true;
+            }
+            // Header spans buffer boundary: capture first non-CR char if present and skip rest of line.
+            if (avail == 1u && base[0] == '\r') {
+                buf_pos_ = buf_len_;
+                continue;
+            }
+            first_ch_out = base[0];
+            buf_pos_ = buf_len_;
+            while (true) {
+                if (buf_pos_ >= buf_len_) {
+                    if (!refill()) return true;
+                }
+                const char* b2 = buf_.data() + buf_pos_;
+                const size_t a2 = buf_len_ - buf_pos_;
+                const void* nl2 = std::memchr(b2, '\n', a2);
+                if (nl2) {
+                    buf_pos_ += static_cast<size_t>(static_cast<const char*>(nl2) - b2) + 1u;
+                    return true;
+                }
+                buf_pos_ = buf_len_;
+            }
+        }
     }
 
     bool read_line(std::string& out) {
@@ -528,7 +621,7 @@ public:
     explicit FastqFileReader(const std::string& path, size_t buf_bytes = 4 * 1024 * 1024)
         : buf_(buf_bytes) {
         if (path.empty() || path == "-") return;
-        is_gz_ = detect_gzip(path);
+        is_gz_ = detect_gzip_and_size(path, file_size_);
         if (is_gz_) {
             gz_ = gzopen(path.c_str(), "rb");
             if (gz_) gzbuffer(gz_, 1u << 20);
@@ -543,6 +636,21 @@ public:
     FastqFileReader& operator=(const FastqFileReader&) = delete;
 
     bool is_open() const noexcept { return (gz_ != nullptr) || (fp_ != nullptr); }
+    uint64_t file_size_bytes() const noexcept { return file_size_; }
+
+    uint64_t consumed_file_bytes() const noexcept {
+        if (is_gz_) {
+#ifdef NGCS_V2_HAS_ZLIB
+            if (gz_) {
+                const z_off_t off = gzoffset(gz_);
+                return off > 0 ? static_cast<uint64_t>(off) : 0ULL;
+            }
+#endif
+            return 0ULL;
+        }
+        const uint64_t rem = static_cast<uint64_t>(buf_len_ - buf_pos_);
+        return (plain_bytes_read_ > rem) ? (plain_bytes_read_ - rem) : 0ULL;
+    }
 
     void close() {
         if (gz_) {
@@ -556,21 +664,18 @@ public:
     }
 
     // Read next sequence and quality lines; returns false on EOF.
+    // Zero-copy skips header and '+' lines via memchr('\n').
     // Tolerates missing trailing newline, blank trailing lines, and truncated FASTA-like records.
     bool next_seq_with_qual(std::string& seq_out, std::string& qual_out) {
-        while (true) {
-            if (!read_line(tmp_hdr_)) return false;
-            if (tmp_hdr_.empty()) continue; // skip blank trailing lines
-            if (!read_line(seq_out)) return false;
-            if (!read_line(tmp_plus_)) {
-                qual_out.clear();
-                // Truncated record without plus/qual: return sequence if header looked valid
-                return (tmp_hdr_[0] == '@' || tmp_hdr_[0] == '>');
-            }
-            // Note: last record may miss trailing newline; read_line handles it.
-            if (!read_line(qual_out)) qual_out.clear();
-            return true;
+        char hdr_first = '\0';
+        if (!skip_to_nonempty_header(hdr_first)) return false;
+        if (!read_line(seq_out)) return false;
+        if (!skip_line()) {
+            qual_out.clear();
+            return (hdr_first == '@' || hdr_first == '>');
         }
+        if (!read_line(qual_out)) qual_out.clear();
+        return true;
     }
 
     // Read next sequence line; returns false on EOF.
@@ -1336,13 +1441,19 @@ struct ReadPairPool {
         pool.data.reserve(std::min<size_t>(max_total_bases / 2 + 16, 16ULL * 1024 * 1024));
 
         if (pool.has_r2 && f2.is_open() && threads >= 2) {
-            // Bounded-batch 2-thread parallel gzip decompression + 4-bit encoding (R1 & R2 concurrently).
+            // Double-buffered 2-side parallel gzip decompression overlapped with main-thread pool merge.
+            // Strictly bit-exact vs 1-thread load (appends pairs in deterministic index order).
             constexpr size_t BATCH_READS = 65536u;
             struct EncBatch {
                 std::vector<uint8_t> nibs;
                 std::vector<uint32_t> offs;
                 std::vector<uint8_t> has_n;
                 size_t count = 0u;
+                void reserve_hint(size_t n) {
+                    nibs.reserve(n * 152u);
+                    offs.reserve(n + 1u);
+                    has_n.reserve(n);
+                }
                 void clear() {
                     nibs.clear();
                     offs.clear();
@@ -1351,13 +1462,11 @@ struct ReadPairPool {
                     count = 0u;
                 }
             };
-            EncBatch b1, b2;
-            b1.nibs.reserve(BATCH_READS * 152u);
-            b2.nibs.reserve(BATCH_READS * 152u);
-            b1.offs.reserve(BATCH_READS + 1u);
-            b2.offs.reserve(BATCH_READS + 1u);
-            b1.has_n.reserve(BATCH_READS);
-            b2.has_n.reserve(BATCH_READS);
+            EncBatch b1_a, b2_a, b1_b, b2_b;
+            b1_a.reserve_hint(BATCH_READS);
+            b2_a.reserve_hint(BATCH_READS);
+            b1_b.reserve_hint(BATCH_READS);
+            b2_b.reserve_hint(BATCH_READS);
 
             auto fill_side = [](FastqFileReader& fr, EncBatch& out, size_t limit) {
                 out.clear();
@@ -1381,31 +1490,14 @@ struct ReadPairPool {
                 }
             };
 
-            while (true) {
-                size_t want = BATCH_READS;
-                if (max_pairs > 0u) {
-                    if (pool.total_pairs >= max_pairs) break;
-                    want = std::min(want, max_pairs - pool.total_pairs);
-                }
-                #pragma omp parallel sections num_threads(2)
-                {
-                    #pragma omp section
-                    {
-                        fill_side(f1, b1, want);
-                    }
-                    #pragma omp section
-                    {
-                        fill_side(f2, b2, want);
-                    }
-                }
+            auto append_batch = [&](const EncBatch& b1, const EncBatch& b2) -> bool {
                 const size_t n_batch = std::max(b1.count, b2.count);
-                if (n_batch == 0u) break;
                 for (size_t i = 0; i < n_batch; ++i) {
                     const size_t l1 = (i < b1.count) ? static_cast<size_t>(b1.offs[i + 1u] - b1.offs[i]) : 0u;
                     const size_t l2 = (i < b2.count) ? static_cast<size_t>(b2.offs[i + 1u] - b2.offs[i]) : 0u;
                     if (pool.total_bases + l1 + l2 > max_total_bases) {
                         pool.clear_storage();
-                        return pool;
+                        return false;
                     }
                     if (l1 > 0u) {
                         pool.append_encoded_nibs(b1.nibs.data() + b1.offs[i], l1, b1.has_n[i] != 0u);
@@ -1419,7 +1511,89 @@ struct ReadPairPool {
                     }
                     pool.total_pairs++;
                 }
-                if (b1.count < want && b2.count < want) break;
+                return true;
+            };
+
+            bool did_reserve_est = false;
+            auto try_reserve_from_first_batch = [&](const EncBatch& b1, const EncBatch& b2) {
+                if (did_reserve_est) return;
+                did_reserve_est = true;
+                const uint64_t fsz_total = f1.file_size_bytes() + f2.file_size_bytes();
+                const uint64_t fcons = f1.consumed_file_bytes() + f2.consumed_file_bytes();
+                const uint64_t first_bases = static_cast<uint64_t>(b1.nibs.size() + b2.nibs.size());
+                const size_t first_pairs = std::max(b1.count, b2.count);
+                if (fsz_total == 0ULL || fcons == 0ULL || first_bases == 0ULL || first_pairs == 0u) return;
+                const double ratio = static_cast<double>(fsz_total) / static_cast<double>(fcons);
+                if (!(ratio > 1.05 && ratio < 2000.0)) return;
+                const uint64_t est_bases = static_cast<uint64_t>(
+                    static_cast<double>(first_bases) * ratio * 1.08
+                );
+                const uint64_t est_pairs = static_cast<uint64_t>(
+                    static_cast<double>(first_pairs) * ratio * 1.08
+                );
+                const size_t cap_bases = static_cast<size_t>(std::min<uint64_t>(est_bases, max_total_bases));
+                const size_t cap_pairs = (max_pairs > 0u)
+                    ? static_cast<size_t>(std::min<uint64_t>(est_pairs, max_pairs))
+                    : static_cast<size_t>(std::min<uint64_t>(est_pairs, 200000000ULL));
+                const size_t cap_bytes = (cap_bases + 1u) >> 1;
+                if (cap_bytes > pool.data.capacity()) pool.data.reserve(cap_bytes);
+                if (cap_pairs * 2u + 1u > pool.base_offsets.capacity()) pool.base_offsets.reserve(cap_pairs * 2u + 1u);
+                const size_t nbits_words = (cap_pairs * 2u) / 64u + 2u;
+                if (nbits_words > pool.slot_has_n_bits.capacity()) pool.slot_has_n_bits.reserve(nbits_words);
+            };
+
+            EncBatch* cur1 = &b1_a;
+            EncBatch* cur2 = &b2_a;
+            EncBatch* nxt1 = &b1_b;
+            EncBatch* nxt2 = &b2_b;
+
+            size_t want_init = (max_pairs > 0u) ? std::min(BATCH_READS, max_pairs) : BATCH_READS;
+            #pragma omp parallel sections num_threads(2)
+            {
+                #pragma omp section
+                { fill_side(f1, *cur1, want_init); }
+                #pragma omp section
+                { fill_side(f2, *cur2, want_init); }
+            }
+            size_t issued_pairs = std::max(cur1->count, cur2->count);
+            bool has_cur = (issued_pairs > 0u);
+            if (has_cur && (cur1->count == want_init || cur2->count == want_init)) {
+                try_reserve_from_first_batch(*cur1, *cur2);
+            }
+
+            while (has_cur) {
+                const bool prev_full = (cur1->count == want_init || cur2->count == want_init);
+                size_t want_next = 0u;
+                if (prev_full) {
+                    if (max_pairs == 0u) {
+                        want_next = BATCH_READS;
+                    } else if (issued_pairs < max_pairs) {
+                        want_next = std::min(BATCH_READS, max_pairs - issued_pairs);
+                    }
+                }
+                if (want_next == 0u) {
+                    if (!append_batch(*cur1, *cur2)) return pool;
+                    break;
+                }
+
+                bool merge_ok = true;
+                const int sec_threads = std::min(threads, 3);
+                #pragma omp parallel sections num_threads(sec_threads)
+                {
+                    #pragma omp section
+                    { merge_ok = append_batch(*cur1, *cur2); }
+                    #pragma omp section
+                    { fill_side(f1, *nxt1, want_next); }
+                    #pragma omp section
+                    { fill_side(f2, *nxt2, want_next); }
+                }
+                if (!merge_ok) return pool;
+                want_init = want_next;
+                const size_t n_nxt = std::max(nxt1->count, nxt2->count);
+                issued_pairs += n_nxt;
+                has_cur = (n_nxt > 0u);
+                std::swap(cur1, nxt1);
+                std::swap(cur2, nxt2);
             }
             pool.loaded = true;
             return pool;
@@ -1856,8 +2030,8 @@ public:
         // from bloom_bytes_total (which scales with total read bases, not unique solid k-mers).
         size_t effective_init = std::max<size_t>(16u, init_per_part);
         if (est_unique_hint > 0u) {
-            // Add 10% headroom above measured prior tier unique k-mers to avoid a late power-of-two rehash
-            size_t raw_per_part = (static_cast<size_t>(static_cast<double>(est_unique_hint) * 1.10) + static_cast<size_t>(NUM_PARTS) - 1u) / static_cast<size_t>(NUM_PARTS);
+            // FlatRobinHoodMap::reserve already divides by max_load_factor_; avoid extra 1.10x that tips power-of-2 boundaries.
+            size_t raw_per_part = (est_unique_hint + static_cast<size_t>(NUM_PARTS) - 1u) / static_cast<size_t>(NUM_PARTS);
             effective_init = std::clamp<size_t>(raw_per_part, 256u, 262144u);
         }
         #pragma omp parallel for num_threads(threads) schedule(static)
@@ -1926,16 +2100,31 @@ public:
         return (1ULL << b1) | (1ULL << b2) | (1ULL << b3);
     }
 
+    // Release Bloom filter memory once ingestion/projection stages no longer need it.
+    void release_bloom() {
+        for (int i = 0; i < NUM_PARTS; ++i) {
+            bloom_parts[static_cast<size_t>(i)].reset();
+        }
+        bloom_words_per_part = 0;
+        bloom_word_mask = 0;
+        bloom_enabled = false;
+    }
+
+    // Single-word 3-bit blocked atomic Bloom Filter test-and-test-and-set (precomputed widx/mask).
+    inline bool bloom_seen_before_pre(int p, size_t widx, uint64_t mask) noexcept {
+        auto& cell = bloom_parts[static_cast<size_t>(p)][widx];
+        if ((cell.load(std::memory_order_relaxed) & mask) == mask) return true;
+        const uint64_t old = cell.fetch_or(mask, std::memory_order_relaxed);
+        return (old & mask) == mask;
+    }
+
     // Single-word 3-bit blocked atomic Bloom Filter test-and-test-and-set.
     // Relaxed read fast path avoids RMW cache-line ping-pong on already-seen k-mers.
     inline bool bloom_seen_before(int p, uint64_t h) noexcept {
         if (!bloom_enabled) return true;
         size_t widx = 0;
         const uint64_t mask = bloom_word_mask_of(h, widx);
-        auto& cell = bloom_parts[static_cast<size_t>(p)][widx];
-        if ((cell.load(std::memory_order_relaxed) & mask) == mask) return true;
-        const uint64_t old = cell.fetch_or(mask, std::memory_order_relaxed);
-        return (old & mask) == mask;
+        return bloom_seen_before_pre(p, widx, mask);
     }
 
     inline bool bloom_test_only(int p, uint64_t h) const noexcept {
@@ -1975,7 +2164,7 @@ public:
         if (bloom_enabled) {
             for (size_t i = 0; i < n; ++i) {
                 if (i + 4u < n) {
-                    const size_t pf_idx = static_cast<size_t>(bucket[i + 4u].h) & mp.mask();
+                    const size_t pf_idx = mp.index_of_hash(bucket[i + 4u].h);
                     prefetch_write_t1(&mp.slot_at(pf_idx));
                 }
                 const auto& item = bucket[i];
@@ -1985,7 +2174,7 @@ public:
         } else {
             for (size_t i = 0; i < n; ++i) {
                 if (i + 4u < n) {
-                    const size_t pf_idx = static_cast<size_t>(bucket[i + 4u].h) & mp.mask();
+                    const size_t pf_idx = mp.index_of_hash(bucket[i + 4u].h);
                     prefetch_write_t1(&mp.slot_at(pf_idx));
                 }
                 const auto& item = bucket[i];
@@ -2106,18 +2295,28 @@ public:
     }
 
     // Zero-I/O, zero-copy ingestion directly from packed ReadPairPool with
-    // branchless N-free fast path, direct-mapped write-combining cache, and pre-hashed shard flush.
+    // branchless N-free fast path, 8-ahead Bloom read prefetching, L1/L2 write-combining cache,
+    // and pre-hashed shard flush.
     size_t ingest_pool(const ReadPairPool& pool) {
         const size_t nslots = pool.slot_count();
         if (!pool.loaded || nslots == 0) return 0;
         constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
-        constexpr size_t LC_SIZE = 4096u;
+        constexpr size_t LC_SIZE = 1024u;
         constexpr size_t LC_MASK = LC_SIZE - 1u;
         constexpr size_t LC_PROBE_WINDOW = 8192u;
+        constexpr size_t KMER_BATCH = 128u;
+        constexpr size_t PF_AHEAD = 8u;
         struct LcSlot {
             IntType key{};
             uint64_t h = 0ULL;
             uint32_t cnt = 0u;
+        };
+        struct PendingKmer {
+            IntType ck{};
+            uint64_t h = 0ULL;
+            uint64_t bmask = 0ULL;
+            size_t widx = 0u;
+            int p = 0;
         };
 
         #pragma omp parallel num_threads(threads)
@@ -2126,12 +2325,13 @@ public:
             std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
             std::vector<LcSlot> lc(LC_SIZE);
+            std::vector<PendingKmer> pending;
+            pending.reserve(KMER_BATCH);
             size_t lc_probes = 0u;
             size_t lc_hits = 0u;
             bool lc_active = true;
 
-            auto push_to_bucket = [&](const IntType& key, uint64_t h, uint32_t delta) {
-                const int p = part_of_hash(h);
+            auto push_to_bucket = [&](const IntType& key, uint64_t h, int p, uint32_t delta) {
                 auto& bkt = local[static_cast<size_t>(p)];
                 bkt.push_back(HashedKmer{key, h, delta});
                 if (bkt.size() >= BUCKET_FLUSH) {
@@ -2143,21 +2343,15 @@ public:
             auto flush_lc = [&]() {
                 for (auto& s : lc) {
                     if (s.cnt > 0u) {
-                        push_to_bucket(s.key, s.h, s.cnt);
+                        push_to_bucket(s.key, s.h, part_of_hash(s.h), s.cnt);
                         s.cnt = 0u;
                     }
                 }
             };
 
-            auto emit_kmer = [&](const IntType& ck) {
-                const uint64_t h = KmerHasher<IntType>{}(ck);
-                const int p = part_of_hash(h);
-                if (!bloom_seen_before(p, h)) {
-                    local_1x[static_cast<size_t>(p)]++;
-                    return;
-                }
+            auto emit_after_bloom = [&](const IntType& ck, uint64_t h, int p) {
                 if (!lc_active) {
-                    push_to_bucket(ck, h, 1u);
+                    push_to_bucket(ck, h, p, 1u);
                     return;
                 }
                 auto& sl = lc[static_cast<size_t>(h) & LC_MASK];
@@ -2166,28 +2360,72 @@ public:
                         if (sl.cnt < COUNT_MASK) {
                             sl.cnt++;
                         } else {
-                            push_to_bucket(sl.key, sl.h, sl.cnt);
+                            push_to_bucket(sl.key, sl.h, part_of_hash(sl.h), sl.cnt);
                             sl.cnt = 1u;
                         }
                         if (lc_probes < LC_PROBE_WINDOW) {
                             lc_hits++;
-                            if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                            if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 15u) {
                                 flush_lc();
                                 lc_active = false;
                             }
                         }
                         return;
                     }
-                    push_to_bucket(sl.key, sl.h, sl.cnt);
+                    push_to_bucket(sl.key, sl.h, part_of_hash(sl.h), sl.cnt);
                 }
                 sl.key = ck;
                 sl.h = h;
                 sl.cnt = 1u;
                 if (lc_probes < LC_PROBE_WINDOW) {
-                    if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                    if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 15u) {
                         flush_lc();
                         lc_active = false;
                     }
+                }
+            };
+
+            auto flush_pending = [&]() {
+                const size_t n = pending.size();
+                if (n == 0u) return;
+                if (bloom_enabled) {
+                    for (size_t i = 0u; i < n && i < PF_AHEAD; ++i) {
+                        prefetch_read_t0(&bloom_parts[static_cast<size_t>(pending[i].p)][pending[i].widx]);
+                    }
+                    for (size_t i = 0u; i < n; ++i) {
+                        if (i + PF_AHEAD < n) {
+                            const auto& pf = pending[i + PF_AHEAD];
+                            prefetch_read_t0(&bloom_parts[static_cast<size_t>(pf.p)][pf.widx]);
+                        }
+                        const auto& it = pending[i];
+                        if (!bloom_seen_before_pre(it.p, it.widx, it.bmask)) {
+                            local_1x[static_cast<size_t>(it.p)]++;
+                            continue;
+                        }
+                        emit_after_bloom(it.ck, it.h, it.p);
+                    }
+                } else {
+                    for (size_t i = 0u; i < n; ++i) {
+                        const auto& it = pending[i];
+                        emit_after_bloom(it.ck, it.h, it.p);
+                    }
+                }
+                pending.clear();
+            };
+
+            auto emit_kmer = [&](const IntType& ck) {
+                const uint64_t h = KmerHasher<IntType>{}(ck);
+                const int p = part_of_hash(h);
+                PendingKmer pk;
+                pk.ck = ck;
+                pk.h = h;
+                pk.p = p;
+                if (bloom_enabled) {
+                    pk.bmask = bloom_word_mask_of(h, pk.widx);
+                }
+                pending.push_back(pk);
+                if (pending.size() == KMER_BATCH) {
+                    flush_pending();
                 }
             };
 
@@ -2303,6 +2541,7 @@ public:
                     );
                 }
             }
+            flush_pending();
             if (lc_active) flush_lc();
             for (int p = 0; p < NUM_PARTS; ++p) {
                 if (local_1x[static_cast<size_t>(p)] > 0) {
@@ -2324,13 +2563,22 @@ public:
         const size_t nslots = mp.size();
         if (nslots == 0u || mp.base_offsets.size() < nslots + 1u) return 0u;
         constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
-        constexpr size_t LC_SIZE = 4096u;
+        constexpr size_t LC_SIZE = 1024u;
         constexpr size_t LC_MASK = LC_SIZE - 1u;
         constexpr size_t LC_PROBE_WINDOW = 8192u;
+        constexpr size_t KMER_BATCH = 128u;
+        constexpr size_t PF_AHEAD = 8u;
         struct LcSlot {
             IntType key{};
             uint64_t h = 0;
             uint32_t cnt = 0;
+        };
+        struct PendingKmer {
+            IntType ck{};
+            uint64_t h = 0ULL;
+            uint64_t bmask = 0ULL;
+            size_t widx = 0u;
+            int p = 0;
         };
 
         #pragma omp parallel num_threads(threads)
@@ -2339,12 +2587,13 @@ public:
             std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
             std::vector<LcSlot> lc(LC_SIZE);
+            std::vector<PendingKmer> pending;
+            pending.reserve(KMER_BATCH);
             size_t lc_probes = 0u;
             size_t lc_hits = 0u;
             bool lc_active = true;
 
-            auto push_to_bucket = [&](const IntType& key, uint64_t h, uint32_t delta) {
-                const int p = part_of_hash(h);
+            auto push_to_bucket = [&](const IntType& key, uint64_t h, int p, uint32_t delta) {
                 auto& bkt = local[static_cast<size_t>(p)];
                 bkt.push_back(HashedKmer{key, h, delta});
                 if (bkt.size() >= BUCKET_FLUSH) {
@@ -2356,21 +2605,15 @@ public:
             auto flush_lc = [&]() {
                 for (auto& s : lc) {
                     if (s.cnt > 0u) {
-                        push_to_bucket(s.key, s.h, s.cnt);
+                        push_to_bucket(s.key, s.h, part_of_hash(s.h), s.cnt);
                         s.cnt = 0u;
                     }
                 }
             };
 
-            auto emit_kmer = [&](const IntType& ck) {
-                const uint64_t h = KmerHasher<IntType>{}(ck);
-                const int p = part_of_hash(h);
-                if (!bloom_seen_before(p, h)) {
-                    local_1x[static_cast<size_t>(p)]++;
-                    return;
-                }
+            auto emit_after_bloom = [&](const IntType& ck, uint64_t h, int p) {
                 if (!lc_active) {
-                    push_to_bucket(ck, h, 1u);
+                    push_to_bucket(ck, h, p, 1u);
                     return;
                 }
                 auto& sl = lc[static_cast<size_t>(h) & LC_MASK];
@@ -2379,28 +2622,72 @@ public:
                         if (sl.cnt < COUNT_MASK) {
                             sl.cnt++;
                         } else {
-                            push_to_bucket(sl.key, sl.h, sl.cnt);
+                            push_to_bucket(sl.key, sl.h, part_of_hash(sl.h), sl.cnt);
                             sl.cnt = 1u;
                         }
                         if (lc_probes < LC_PROBE_WINDOW) {
                             lc_hits++;
-                            if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                            if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 15u) {
                                 flush_lc();
                                 lc_active = false;
                             }
                         }
                         return;
                     }
-                    push_to_bucket(sl.key, sl.h, sl.cnt);
+                    push_to_bucket(sl.key, sl.h, part_of_hash(sl.h), sl.cnt);
                 }
                 sl.key = ck;
                 sl.h = h;
                 sl.cnt = 1u;
                 if (lc_probes < LC_PROBE_WINDOW) {
-                    if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                    if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 15u) {
                         flush_lc();
                         lc_active = false;
                     }
+                }
+            };
+
+            auto flush_pending = [&]() {
+                const size_t n = pending.size();
+                if (n == 0u) return;
+                if (bloom_enabled) {
+                    for (size_t i = 0u; i < n && i < PF_AHEAD; ++i) {
+                        prefetch_read_t0(&bloom_parts[static_cast<size_t>(pending[i].p)][pending[i].widx]);
+                    }
+                    for (size_t i = 0u; i < n; ++i) {
+                        if (i + PF_AHEAD < n) {
+                            const auto& pf = pending[i + PF_AHEAD];
+                            prefetch_read_t0(&bloom_parts[static_cast<size_t>(pf.p)][pf.widx]);
+                        }
+                        const auto& it = pending[i];
+                        if (!bloom_seen_before_pre(it.p, it.widx, it.bmask)) {
+                            local_1x[static_cast<size_t>(it.p)]++;
+                            continue;
+                        }
+                        emit_after_bloom(it.ck, it.h, it.p);
+                    }
+                } else {
+                    for (size_t i = 0u; i < n; ++i) {
+                        const auto& it = pending[i];
+                        emit_after_bloom(it.ck, it.h, it.p);
+                    }
+                }
+                pending.clear();
+            };
+
+            auto emit_kmer = [&](const IntType& ck) {
+                const uint64_t h = KmerHasher<IntType>{}(ck);
+                const int p = part_of_hash(h);
+                PendingKmer pk;
+                pk.ck = ck;
+                pk.h = h;
+                pk.p = p;
+                if (bloom_enabled) {
+                    pk.bmask = bloom_word_mask_of(h, pk.widx);
+                }
+                pending.push_back(pk);
+                if (pending.size() == KMER_BATCH) {
+                    flush_pending();
                 }
             };
 
@@ -2431,6 +2718,7 @@ public:
                     emit_kmer((fwd < rc) ? fwd : rc);
                 }
             }
+            flush_pending();
             if (lc_active) flush_lc();
             for (int p = 0; p < NUM_PARTS; ++p) {
                 if (local_1x[static_cast<size_t>(p)] > 0) {
@@ -2818,7 +3106,8 @@ public:
 
     // Dead-end-guided 1x Mercy k-mer gap rescue (k >= 31, works even when Bloom filters 1x).
     // Only bridges pairs of solid dead-end k-mers connected by a read with majority-consensus gap (<= max(k + 20, 150) bp).
-    // When snr_ptr supplies a clear valley strictly above min_cov, filters error-valley dead ends by distribution instead of peak ratios.
+    // Uses a compact L1/L2 dead-end anchor Bloom filter (256 KB-2 MB) to skip >99% reads with zero false negatives.
+    // When snr_ptr supplies a clear valley strictly above min_cov, filters error-valley dead ends by distribution.
     size_t rescue_deadend_1x_mercy_kmers(
         const std::string& fq1,
         const std::string& fq2,
@@ -2828,7 +3117,8 @@ public:
         const ReadPairPool* pool = nullptr,
         int main_peak = 0,
         double mean_read_len = 0.0,
-        const SnrEstimate* snr_ptr = nullptr
+        const SnrEstimate* snr_ptr = nullptr,
+        const MergeReport* merged_pool = nullptr
     ) {
         if (k < 31 || min_cov < 2u) return 0;
         const bool is_meta = (mode == "metagenome" || mode == "meta");
@@ -2846,21 +3136,26 @@ public:
             const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(ck, h);
             return ptr != nullptr && (*ptr & COUNT_MASK) >= target_cov;
         };
-        auto is_solid_orient = [&](const IntType& km) -> bool {
-            return is_solid_ck(codec.canonical(km));
+        auto is_solid_pair = [&](const IntType& fwd_n, const IntType& rc_n) -> bool {
+            return is_solid_ck((fwd_n < rc_n) ? fwd_n : rc_n);
         };
 
         // 1. Collect solid dead-end k-mers (bit0: fwd right-dead, bit1: fwd left-dead, bit2: rc right-dead, bit3: rc left-dead)
+        // Precompute ck_rc once per k-mer to eliminate 15/16 redundant rev_comp calls.
         FlatRobinHoodMap<IntType, uint8_t> dead_ends(4096, 0.72f);
-        auto check_right_dead = [&](const IntType& km) -> bool {
+        auto check_right_dead_pair = [&](const IntType& km, const IntType& km_rc) -> bool {
             for (uint8_t b = 0; b < 4; ++b) {
-                if (is_solid_orient(codec.shift_left(km, b))) return false;
+                const IntType nf = codec.shift_left(km, b);
+                const IntType nr = codec.shift_right(km_rc, static_cast<uint8_t>(b ^ 3u));
+                if (is_solid_pair(nf, nr)) return false;
             }
             return true;
         };
-        auto check_left_dead = [&](const IntType& km) -> bool {
+        auto check_left_dead_pair = [&](const IntType& km, const IntType& km_rc) -> bool {
             for (uint8_t b = 0; b < 4; ++b) {
-                if (is_solid_orient(codec.shift_right(km, b))) return false;
+                const IntType nf = codec.shift_right(km, b);
+                const IntType nr = codec.shift_left(km_rc, static_cast<uint8_t>(b ^ 3u));
+                if (is_solid_pair(nf, nr)) return false;
             }
             return true;
         };
@@ -2876,13 +3171,13 @@ public:
                     uint32_t cv = raw_val & COUNT_MASK;
                     if (cv < target_cov) return;
                     if (has_valley_guard && !is_meta && cv < valley_cov) return;
+                    const IntType rc = codec.rev_comp(ck);
                     uint8_t mask = 0u;
-                    if (check_right_dead(ck)) mask |= 1u;
-                    if (check_left_dead(ck)) mask |= 2u;
-                    IntType rc = codec.rev_comp(ck);
+                    if (check_right_dead_pair(ck, rc)) mask |= 1u;
+                    if (check_left_dead_pair(ck, rc)) mask |= 2u;
                     if (rc != ck) {
-                        if (check_right_dead(rc)) mask |= 4u;
-                        if (check_left_dead(rc)) mask |= 8u;
+                        if (check_right_dead_pair(rc, ck)) mask |= 4u;
+                        if (check_left_dead_pair(rc, ck)) mask |= 8u;
                     }
                     if (mask != 0u) local_dead.emplace_back(ck, mask);
                 });
@@ -2891,9 +3186,41 @@ public:
         size_t tot_dead = 0;
         for (const auto& v : t_dead) tot_dead += v.size();
         if (tot_dead == 0 || tot_dead > 500000u) return 0;
+
+        // Build compact L1/L2 3-bit dead-end anchor Bloom filter (256 KB..2 MB)
+        const size_t dead_bloom_words = next_pow2_size(
+            std::clamp<size_t>((tot_dead * 16u + 63u) / 64u, 32768u, 262144u)
+        );
+        const size_t dead_bloom_mask = dead_bloom_words - 1u;
+        std::vector<uint64_t> dead_bloom(dead_bloom_words, 0ULL);
+        auto dead_bloom_bits = [&](uint64_t h, size_t& widx_out) noexcept -> uint64_t {
+            const uint64_t bh = splitmix64(h ^ 0x9E3779B97F4A7C15ULL);
+            widx_out = static_cast<size_t>(bh >> 6) & dead_bloom_mask;
+            const uint32_t b1 = static_cast<uint32_t>(bh & 63u);
+            const uint32_t d1 = 1u + static_cast<uint32_t>((((bh >> 26) & 0xFFFFu) * 63u) >> 16);
+            const uint32_t d2 = 1u + static_cast<uint32_t>((((bh >> 42) & 0xFFFFu) * 62u) >> 16);
+            const uint32_t off3 = d2 + static_cast<uint32_t>(d2 >= d1);
+            const uint32_t b2 = (b1 + d1) & 63u;
+            const uint32_t b3 = (b1 + off3) & 63u;
+            return (1ULL << b1) | (1ULL << b2) | (1ULL << b3);
+        };
+        auto dead_bloom_add = [&](uint64_t h) noexcept {
+            size_t wi = 0u;
+            const uint64_t bm = dead_bloom_bits(h, wi);
+            dead_bloom[wi] |= bm;
+        };
+        auto dead_bloom_may_contain = [&](uint64_t h) noexcept -> bool {
+            size_t wi = 0u;
+            const uint64_t bm = dead_bloom_bits(h, wi);
+            return (dead_bloom[wi] & bm) == bm;
+        };
+
         dead_ends.reserve(tot_dead + 64u);
         for (auto& v : t_dead) {
-            for (const auto& kv : v) dead_ends.set(kv.first, kv.second);
+            for (const auto& kv : v) {
+                dead_ends.set(kv.first, kv.second);
+                dead_bloom_add(KmerHasher<IntType>{}(kv.first));
+            }
             v.clear();
             v.shrink_to_fit();
         }
@@ -2997,6 +3324,33 @@ public:
         auto scan_read = [&](std::string_view sv, CandMap& local_map) {
             const size_t L = sv.size();
             if (L < static_cast<size_t>(k) + 3u) return;
+
+            // Fast pre-screen: skip entire read if zero k-mers hit the compact dead-end Bloom filter
+            bool maybe_hits = false;
+            {
+                IntType pf = codec.zero();
+                IntType pr = codec.zero();
+                int pv = 0;
+                for (size_t i = 0; i < L; ++i) {
+                    uint8_t b = char_to_2bit(sv[i]);
+                    if (b == 0xFF) { pf = codec.zero(); pr = codec.zero(); pv = 0; continue; }
+                    if (pv < k) {
+                        pf = codec.shift_left(pf, b);
+                        pv++;
+                        if (pv < k) continue;
+                        pr = codec.rev_comp(pf);
+                    } else {
+                        codec.shift_left_pair(pf, pr, b);
+                    }
+                    const IntType ck = (pf < pr) ? pf : pr;
+                    if (dead_bloom_may_contain(KmerHasher<IntType>{}(ck))) {
+                        maybe_hits = true;
+                        break;
+                    }
+                }
+            }
+            if (!maybe_hits) return;
+
             struct PosKm { IntType km; uint32_t solid; size_t pos; };
             std::vector<PosKm> seg;
             seg.reserve(L);
@@ -3038,24 +3392,30 @@ public:
                 seg.clear();
             };
 
-            IntType curr = codec.zero();
+            IntType fwd = codec.zero();
+            IntType rc = codec.zero();
             int valid = 0;
             for (size_t i = 0; i < L; ++i) {
                 uint8_t b = char_to_2bit(sv[i]);
-                if (b == 0xFF) { flush(); curr = codec.zero(); valid = 0; continue; }
-                curr = codec.shift_left(curr, b);
-                valid++;
-                if (valid >= k) {
-                    seg.push_back({curr, is_solid_orient(curr) ? 1u : 0u, i + 1 - static_cast<size_t>(k)});
+                if (b == 0xFF) { flush(); fwd = codec.zero(); rc = codec.zero(); valid = 0; continue; }
+                if (valid < k) {
+                    fwd = codec.shift_left(fwd, b);
+                    valid++;
+                    if (valid < k) continue;
+                    rc = codec.rev_comp(fwd);
+                } else {
+                    codec.shift_left_pair(fwd, rc, b);
                 }
+                const IntType ck = (fwd < rc) ? fwd : rc;
+                seg.push_back({fwd, is_solid_ck(ck) ? 1u : 0u, i + 1 - static_cast<size_t>(k)});
             }
             flush();
         };
 
-        std::vector<CandMap> t_maps(static_cast<size_t>(threads));
+        std::vector<CandMap> t_maps(static_cast<size_t>(std::max(1, threads)));
         if (pool && pool->loaded) {
             const size_t nslots = pool->slot_count();
-            #pragma omp parallel num_threads(threads)
+            #pragma omp parallel num_threads(std::max(1, threads))
             {
                 int tid = omp_get_thread_num();
                 auto& lm = t_maps[static_cast<size_t>(tid)];
@@ -3067,6 +3427,39 @@ public:
                 for (size_t slot = 0; slot < nslots; ++slot) {
                     const size_t L = pool->seq_len(slot);
                     if (L < static_cast<size_t>(k) + 3u) continue;
+
+                    // Pre-screen with compact dead-end Bloom filter (zero false negatives)
+                    bool maybe_hits = false;
+                    {
+                        IntType pf = codec.zero();
+                        IntType pr = codec.zero();
+                        int pv = 0;
+                        pool->for_each_base_in_slot(
+                            slot,
+                            [&](uint8_t b) {
+                                if (maybe_hits) return;
+                                if (pv < k) {
+                                    pf = codec.shift_left(pf, b);
+                                    pv++;
+                                    if (pv < k) return;
+                                    pr = codec.rev_comp(pf);
+                                } else {
+                                    codec.shift_left_pair(pf, pr, b);
+                                }
+                                const IntType ck = (pf < pr) ? pf : pr;
+                                if (dead_bloom_may_contain(KmerHasher<IntType>{}(ck))) {
+                                    maybe_hits = true;
+                                }
+                            },
+                            [&]() {
+                                pf = codec.zero();
+                                pr = codec.zero();
+                                pv = 0;
+                            }
+                        );
+                    }
+                    if (!maybe_hits) continue;
+
                     seg.clear();
                     bool decoded = false;
                     auto flush_slot = [&]() {
@@ -3174,6 +3567,53 @@ public:
                 if (batch.size() >= BS) { flush_b(); batch.clear(); }
             }
             if (!batch.empty()) { flush_b(); batch.clear(); }
+        }
+
+        // Also scan non-ambiguous merged pseudo-long reads with the same dead-end Bloom pre-screen
+        // to extend 1x gap rescue across longer merged spans (~146 bp).
+        if (merged_pool && merged_pool->size() > 0u) {
+            const size_t mn = merged_pool->size();
+            #pragma omp parallel num_threads(std::max(1, threads))
+            {
+                int tid = omp_get_thread_num();
+                auto& lm = t_maps[static_cast<size_t>(tid)];
+                std::string mseq;
+                #pragma omp for schedule(static, 2048)
+                for (size_t midx = 0; midx < mn; ++midx) {
+                    if (merged_pool->is_periodic_or_indel(midx)) continue;
+                    const size_t L = merged_pool->seq_len(midx);
+                    if (L < static_cast<size_t>(k) + 3u) continue;
+                    const uint64_t b0 = merged_pool->base_offsets[midx];
+                    const uint64_t b1 = merged_pool->base_offsets[midx + 1u];
+
+                    bool maybe_hits = false;
+                    {
+                        IntType pf = codec.zero();
+                        IntType pr = codec.zero();
+                        int pv = 0;
+                        for (uint64_t i = b0; i < b1; ++i) {
+                            const uint8_t b = merged_pool->base_2bit_at(i);
+                            if (b == 0xFFu) { pf = codec.zero(); pr = codec.zero(); pv = 0; continue; }
+                            if (pv < k) {
+                                pf = codec.shift_left(pf, b);
+                                pv++;
+                                if (pv < k) continue;
+                                pr = codec.rev_comp(pf);
+                            } else {
+                                codec.shift_left_pair(pf, pr, b);
+                            }
+                            const IntType ck = (pf < pr) ? pf : pr;
+                            if (dead_bloom_may_contain(KmerHasher<IntType>{}(ck))) {
+                                maybe_hits = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!maybe_hits) continue;
+                    merged_pool->decode_into(midx, mseq);
+                    scan_read(mseq, lm);
+                }
+            }
         }
 
         CandMap global_cands;
@@ -6411,64 +6851,109 @@ inline size_t inject_prior_graph(
         total_km = 0u;
         hit_km = 0u;
         if (sv.size() < static_cast<size_t>(k)) return;
-        IntType curr = table.codec.zero();
+        IntType fwd = table.codec.zero();
+        IntType rc = table.codec.zero();
         int valid = 0;
         for (size_t i = 0; i < sv.size(); ++i) {
             uint8_t b = char_to_2bit(sv[i]);
-            if (b == 0xFF) { curr = table.codec.zero(); valid = 0; continue; }
-            curr = table.codec.shift_left(curr, b);
-            valid++;
-            if (valid >= k) {
-                total_km++;
-                IntType ck = table.codec.canonical(curr);
-                uint64_t h = KmerHasher<IntType>{}(ck);
-                int p = CanonicalKmerTable<IntType>::part_of_hash(h);
-                const uint32_t* existing = table.parts[static_cast<size_t>(p)].find_by_hash(ck, h);
-                if ((existing && (*existing & max_mask) >= 1u) || table.bloom_test_only(p, h)) {
-                    hit_km++;
-                }
+            if (b == 0xFF) { fwd = table.codec.zero(); rc = table.codec.zero(); valid = 0; continue; }
+            if (valid < k) {
+                fwd = table.codec.shift_left(fwd, b);
+                valid++;
+                if (valid < k) continue;
+                rc = table.codec.rev_comp(fwd);
+            } else {
+                table.codec.shift_left_pair(fwd, rc, b);
+            }
+            total_km++;
+            const IntType ck = (fwd < rc) ? fwd : rc;
+            const uint64_t h = KmerHasher<IntType>{}(ck);
+            const int p = CanonicalKmerTable<IntType>::part_of_hash(h);
+            const uint32_t* existing = table.parts[static_cast<size_t>(p)].find_by_hash(ck, h);
+            if ((existing && (*existing & max_mask) >= 1u) || table.bloom_test_only(p, h)) {
+                hit_km++;
             }
         }
     };
 
-    auto raise_seq_kmers = [&](std::string_view sv, uint32_t eff_cov, bool require_bloom_or_hit) {
-        if (sv.size() < static_cast<size_t>(k)) return;
-        IntType curr = table.codec.zero();
+    auto raise_seq_kmers = [&](std::string_view sv, uint32_t eff_cov, bool require_bloom_or_hit, bool lock_shards) -> size_t {
+        if (sv.size() < static_cast<size_t>(k)) return 0u;
+        size_t local_raised = 0u;
+        IntType fwd = table.codec.zero();
+        IntType rc = table.codec.zero();
         int valid = 0;
         for (size_t i = 0; i < sv.size(); ++i) {
             uint8_t b = char_to_2bit(sv[i]);
-            if (b == 0xFF) { curr = table.codec.zero(); valid = 0; continue; }
-            curr = table.codec.shift_left(curr, b);
-            valid++;
-            if (valid >= k) {
-                IntType ck = table.codec.canonical(curr);
-                uint64_t h = KmerHasher<IntType>{}(ck);
-                int p = CanonicalKmerTable<IntType>::part_of_hash(h);
-                auto& mp = table.parts[static_cast<size_t>(p)];
+            if (b == 0xFF) { fwd = table.codec.zero(); rc = table.codec.zero(); valid = 0; continue; }
+            if (valid < k) {
+                fwd = table.codec.shift_left(fwd, b);
+                valid++;
+                if (valid < k) continue;
+                rc = table.codec.rev_comp(fwd);
+            } else {
+                table.codec.shift_left_pair(fwd, rc, b);
+            }
+            const IntType ck = (fwd < rc) ? fwd : rc;
+            const uint64_t h = KmerHasher<IntType>{}(ck);
+            const int p = CanonicalKmerTable<IntType>::part_of_hash(h);
+            auto& mp = table.parts[static_cast<size_t>(p)];
+            if (lock_shards) {
+                SpinLockGuard g(table.locks[static_cast<size_t>(p)]);
                 uint32_t* existing = mp.find_by_hash(ck, h);
                 uint32_t cur_c = existing ? (*existing & max_mask) : 0u;
                 if (cur_c < min_cov) {
                     if (require_bloom_or_hit && cur_c == 0u && !table.bloom_test_only(p, h)) {
                         continue;
                     }
-                    mp.raise_min(ck, eff_cov);
-                    raised++;
+                    mp.raise_min_with_hash(ck, h, eff_cov);
+                    local_raised++;
+                }
+            } else {
+                uint32_t* existing = mp.find_by_hash(ck, h);
+                uint32_t cur_c = existing ? (*existing & max_mask) : 0u;
+                if (cur_c < min_cov) {
+                    if (require_bloom_or_hit && cur_c == 0u && !table.bloom_test_only(p, h)) {
+                        continue;
+                    }
+                    mp.raise_min_with_hash(ck, h, eff_cov);
+                    local_raised++;
                 }
             }
         }
+        return local_raised;
     };
 
-    // 1. Interior unitig continuity floor
-    for (uint32_t u = 0; u < static_cast<uint32_t>(prev_graph.nodes.size()); ++u) {
-        if (!node_ok(u, false)) continue;
-        const auto& nd = prev_graph.nodes[u];
-        uint32_t eff_cov = compute_eff_cov(nd.cov);
-        if (nd.is_circular && static_cast<int>(nd.seq.size()) >= k) {
-            std::string work = nd.seq;
-            work.append(nd.seq.data(), static_cast<size_t>(k - 1));
-            raise_seq_kmers(work, eff_cov, false);
-        } else {
-            raise_seq_kmers(nd.seq, eff_cov, false);
+    // 1. Interior unitig continuity floor (parallelized across large prior graphs)
+    const size_t n_nodes = prev_graph.nodes.size();
+    if (n_nodes >= 64u && table.threads >= 2) {
+        size_t par_raised = 0u;
+        #pragma omp parallel for num_threads(table.threads) schedule(dynamic, 16) reduction(+:par_raised)
+        for (int64_t ui = 0; ui < static_cast<int64_t>(n_nodes); ++ui) {
+            const uint32_t u = static_cast<uint32_t>(ui);
+            if (!node_ok(u, false)) continue;
+            const auto& nd = prev_graph.nodes[u];
+            const uint32_t eff_cov = compute_eff_cov(nd.cov);
+            if (nd.is_circular && static_cast<int>(nd.seq.size()) >= k) {
+                std::string work = nd.seq;
+                work.append(nd.seq.data(), static_cast<size_t>(k - 1));
+                par_raised += raise_seq_kmers(work, eff_cov, false, true);
+            } else {
+                par_raised += raise_seq_kmers(nd.seq, eff_cov, false, true);
+            }
+        }
+        raised += par_raised;
+    } else {
+        for (uint32_t u = 0; u < static_cast<uint32_t>(n_nodes); ++u) {
+            if (!node_ok(u, false)) continue;
+            const auto& nd = prev_graph.nodes[u];
+            const uint32_t eff_cov = compute_eff_cov(nd.cov);
+            if (nd.is_circular && static_cast<int>(nd.seq.size()) >= k) {
+                std::string work = nd.seq;
+                work.append(nd.seq.data(), static_cast<size_t>(k - 1));
+                raised += raise_seq_kmers(work, eff_cov, false, false);
+            } else {
+                raised += raise_seq_kmers(nd.seq, eff_cov, false, false);
+            }
         }
     }
 
@@ -6523,7 +7008,7 @@ inline size_t inject_prior_graph(
                                 return;
                             }
                         }
-                        raise_seq_kmers(seam, compute_eff_cov(path_min_cov), true);
+                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), true, false);
                     };
 
                     std::function<void(OrientNode, int, size_t, double)> dfs =
@@ -6755,46 +7240,82 @@ inline size_t supplement_uncovered_prior(
     double cov_floor = std::max(2.0, prior_min_cov);
     size_t len_floor = std::max<size_t>(150, min_len);
 
+    auto mark_covered = [&](const Unitig& u) {
+        std::string work;
+        std::string_view sv = u.seq;
+        if (u.is_circular && static_cast<int>(u.seq.size()) >= probe_k) {
+            work = u.seq;
+            work.append(u.seq.data(), static_cast<size_t>(probe_k - 1));
+            sv = work;
+        }
+        uint64_t c2 = 0;
+        int v2 = 0;
+        for (size_t i = 0; i < sv.size(); ++i) {
+            uint8_t b = char_to_2bit(sv[i]);
+            if (b == 0xFF) { c2 = 0; v2 = 0; continue; }
+            c2 = codec.shift_left(c2, b);
+            v2++;
+            if (v2 >= probe_k) covered.set(codec.canonical(c2), 1u);
+        }
+    };
+
+    std::vector<uint8_t> km_uncov;
     for (const auto& pu : prior) {
         if (!pu.active) continue;
         if (pu.seq.size() < len_floor) continue;
         if (pu.cov < cov_floor) continue;
 
+        const size_t slen = pu.seq.size();
+        if (slen < static_cast<size_t>(probe_k)) continue;
+        km_uncov.assign(slen - static_cast<size_t>(probe_k) + 1u, 0u);
+
         uint64_t curr = 0;
         int valid = 0;
         size_t total_km = 0, uncov_km = 0;
-        for (size_t i = 0; i < pu.seq.size(); ++i) {
+        for (size_t i = 0; i < slen; ++i) {
             uint8_t b = char_to_2bit(pu.seq[i]);
             if (b == 0xFF) { curr = 0; valid = 0; continue; }
             curr = codec.shift_left(curr, b);
             valid++;
             if (valid >= probe_k) {
                 total_km++;
-                if (covered.find(codec.canonical(curr)) == nullptr) uncov_km++;
+                if (covered.find(codec.canonical(curr)) == nullptr) {
+                    uncov_km++;
+                    km_uncov[i + 1u - static_cast<size_t>(probe_k)] = 1u;
+                }
             }
         }
         if (total_km == 0) continue;
         double uncov_ratio = static_cast<double>(uncov_km) / static_cast<double>(total_km);
         if (uncov_ratio >= 0.85) {
             current.push_back(pu);
-            // Update covered k-mer set immediately to avoid duplicate appends across tiers
-            std::string work;
-            std::string_view sv = pu.seq;
-            if (pu.is_circular && static_cast<int>(pu.seq.size()) >= probe_k) {
-                work = pu.seq;
-                work.append(pu.seq.data(), static_cast<size_t>(probe_k - 1));
-                sv = work;
-            }
-            uint64_t c2 = 0;
-            int v2 = 0;
-            for (size_t i = 0; i < sv.size(); ++i) {
-                uint8_t b = char_to_2bit(sv[i]);
-                if (b == 0xFF) { c2 = 0; v2 = 0; continue; }
-                c2 = codec.shift_left(c2, b);
-                v2++;
-                if (v2 >= probe_k) covered.set(codec.canonical(c2), 1u);
-            }
+            mark_covered(pu);
             added++;
+            continue;
+        }
+        // Extract contiguous uncovered spans >= len_floor from partially covered prior unitigs
+        const size_t nk = km_uncov.size();
+        size_t i = 0u;
+        while (i < nk) {
+            if (!km_uncov[i]) {
+                ++i;
+                continue;
+            }
+            const size_t run_start = i;
+            while (i < nk && km_uncov[i]) ++i;
+            const size_t run_last = i - 1u;
+            const size_t seg_end = run_last + static_cast<size_t>(probe_k);
+            if (seg_end > run_start && (seg_end - run_start) >= len_floor && seg_end <= slen) {
+                Unitig seg;
+                seg.id = static_cast<uint32_t>(current.size());
+                seg.seq = pu.seq.substr(run_start, seg_end - run_start);
+                seg.cov = pu.cov;
+                seg.is_circular = false;
+                seg.active = true;
+                mark_covered(seg);
+                current.push_back(std::move(seg));
+                added++;
+            }
         }
     }
     return added;

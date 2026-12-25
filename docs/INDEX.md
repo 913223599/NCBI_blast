@@ -110,6 +110,7 @@ docs/
 - [records/engineering/ngcs_v4_wave6_sr_report.md](records/engineering/ngcs_v4_wave6_sr_report.md) — NGCS v4 短读长核心引擎 7 项优先优化与实测验收报告（Wave 6：Mate-Pair 自适应插入分布/16 postings、`ContigPolisher` 双链加固与短 Indel、EC 双错/系统错与 1-bp Indel 合并、全局整数拷贝数流、`build_from_unitigs` `uint512_kmer` 修复、动态 `k=127/141`、可选 `--scaffold-gaps` 与 `--polypolish`，50 套单测与 8 样本实测验收）
 - [records/engineering/ngcs_v4_wave7_full_report.md](records/engineering/ngcs_v4_wave7_full_report.md) — NGCS v4 全线根因修复、内存瘦身与跨模态验收报告（Wave 7：根治 `67M` 槽位预分配/2-bit 读池瘦身、`EC` Bloom+SoA+XOR、`PeOverlapMerger` LLR、`ContigPolisher` LCP/LCS 1–10 bp Indel、`GraphSeedIndex` step=1、`resolve_tandem_self_loops` ML 串联展开、`PolypolishLite` 提速与自举悖论修复、SE/Hybrid/ONT 正确性修复，52 套单测与全模态实测验收）
 - [records/engineering/ngcs_v4_wave8a_sr_perf_and_subgraph_report.md](records/engineering/ngcs_v4_wave8a_sr_perf_and_subgraph_report.md) — NGCS v4 短读长性能反超、复合重复图论与统计检验升级报告（Wave 8A：根治 2-bit N 二分查找、64 分片并行 `GraphSeedIndex`、`ReadPathStore` 增量重映射、2-节点串联环与有界复合重复子图 ML 展开、`InsertDist` 二次积分条件二项检验、全基因组支架重复掩蔽修复与并行读池 I/O，58 套单测与 8 样本 12 线程实测验收）
+- [records/engineering/ngcs_v4_wave8bc_and_wave9_full_report.md](records/engineering/ngcs_v4_wave8bc_and_wave9_full_report.md) — NGCS v4 Wave 8B+8C+9 全模态算法升级、实测验收与根因修复报告（`uint192_kmer`/EC 鸽巢跳过/真实 4 样本全部 `<100s`、合并伪长读假缩并贝叶斯回退、`HaplotypeBubblePhaser` 严格边界、`PolypolishLite` C++20 管道提速 44%、Hybrid 自适应双路与小质粒补救、噬菌体 `-c` 5' 峰修复与 ITR 保护，65 套 C++ 单测与全模态 12 线程验收）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

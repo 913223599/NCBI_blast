@@ -249,6 +249,7 @@ store_*.png
 !/scripts/maintenance/
 !/scripts/maintenance/*.py
 .lingma/rules/
+/docs/specs/dev_standards/
 
 # ------------------------------------------------------------------------------
 # 10. 编辑器配置与操作系统临时文件

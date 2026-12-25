@@ -23,6 +23,7 @@
 #include "read_path_index.hpp"
 #include "path_expander_phasing.hpp"
 #include "contig_polisher.hpp"
+#include "polypolish_engine.hpp"
 
 using namespace ngcs_v2;
 
@@ -115,6 +116,12 @@ inline double kmer_cov_to_phys_depth(double kmer_cov, double mean_read_len, int 
     if (mean_read_len <= 0.0) return kmer_cov;
     double denom = std::max(1.0, mean_read_len - static_cast<double>(final_k) + 1.0);
     return kmer_cov * mean_read_len / denom;
+}
+
+inline double phys_depth_to_kmer_cov(double phys_depth, double mean_read_len, int target_k) noexcept {
+    if (mean_read_len <= 0.0) return phys_depth;
+    double num = std::max(1.0, mean_read_len - static_cast<double>(target_k) + 1.0);
+    return phys_depth * num / mean_read_len;
 }
 
 // Poisson lower-tail P(X < c_min) for X ~ Poisson(lambda), computed stably in log space when lambda is large.
@@ -234,7 +241,8 @@ BidirectedUnitigGraph run_single_tier(
     std::vector<Unitig> raw_unitigs;
     {
         size_t bloom_bytes = 256ULL * 1024 * 1024;
-        if (prev_distinct_kmers == 0u || prev_k <= 0) {
+        const int bloom_prev_k = (prev_k > 0) ? prev_k : ((prev_distinct_kmers > 0u) ? 25 : 0);
+        if (prev_distinct_kmers == 0u || bloom_prev_k <= 0) {
             if (pool && pool->loaded) {
                 bloom_bytes = std::clamp<size_t>(
                     pool->total_bases / 2u,
@@ -243,9 +251,9 @@ BidirectedUnitigGraph run_single_tier(
                 );
             }
         } else {
-            const double k_ratio = static_cast<double>(k) / static_cast<double>(prev_k);
+            const double k_ratio = static_cast<double>(k) / static_cast<double>(bloom_prev_k);
             const double win_num = std::max(1.0, mean_read_len - static_cast<double>(k) + 1.0);
-            const double win_den = std::max(1.0, mean_read_len - static_cast<double>(prev_k) + 1.0);
+            const double win_den = std::max(1.0, mean_read_len - static_cast<double>(bloom_prev_k) + 1.0);
             const double gamma = std::max(1.0, k_ratio * win_num / win_den);
             double n_est = std::ceil(static_cast<double>(prev_distinct_kmers) * gamma);
             if (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u) {
@@ -299,6 +307,8 @@ BidirectedUnitigGraph run_single_tier(
                 table, *prev_graph, prev_k, stats.snr.min_cov, prior_min_cov, mean_read_len, stats.snr.main_peak, mode
             );
         }
+        // Release main Bloom filter immediately after ingest + histogram + prior injection
+        table.release_bloom();
 
         // Mercy k-mer rescue: classic mercy for low-peak non-meta; dead-end-guided 1x gap rescue with explosion guard
         if (k >= 77 && stats.snr.main_peak < 500 && mode != "metagenome" && mode != "meta") {
@@ -307,8 +317,11 @@ BidirectedUnitigGraph run_single_tier(
             );
         }
         if (k >= 77 || (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u)) {
+            const MergeReport* mercy_merged = (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u)
+                ? merged_pool
+                : nullptr;
             stats.mercy_rescued_kmers += table.rescue_deadend_1x_mercy_kmers(
-                fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak, mean_read_len, &stats.snr
+                fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak, mean_read_len, &stats.snr, mercy_merged
             );
         }
 
@@ -364,6 +377,10 @@ BidirectedUnitigGraph dispatch_tier(
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats
+        );
+    } else if (k <= 96) {
+        return run_single_tier<uint192_kmer>(
             k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats
         );
     } else if (k <= 128) {
@@ -581,6 +598,9 @@ void write_manifest_json(
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "--polypolish-sam") {
+        return ngcs_v2::run_polypolish_sam_cli(argc, argv);
+    }
     bool scaffold_gaps = false;
     std::string out_scaffolds;
     std::vector<std::string> pos_args;
@@ -638,6 +658,8 @@ int main(int argc, char** argv) {
 
     // Wave 5B: Lightweight quality-aware read error correction + non-destructive FR PE overlap merging
     size_t ec_bases_corrected = 0;
+    size_t ec_distinct_k25 = 0;
+    size_t ec_unique_k25 = 0;
     size_t pe_pairs_merged = 0;
     double merged_frac = 0.0;
     int p75_merged_len = 0;
@@ -647,8 +669,11 @@ int main(int argc, char** argv) {
         std::cout << "[Stage] Quality-aware read error correction...\n" << std::flush;
         auto ec_rep = LightweightReadCorrector::correct_pool(pool, threads, 1024ULL * 1024 * 1024, mode);
         ec_bases_corrected = ec_rep.bases_corrected;
+        ec_distinct_k25 = ec_rep.distinct_k25;
+        ec_unique_k25 = ec_rep.unique_k25;
         std::cout << "[Stage] Read EC done: fixed_bases=" << ec_rep.bases_corrected
                   << " fixed_reads=" << ec_rep.reads_corrected
+                  << " distinct_k25=" << ec_rep.distinct_k25
                   << " skipped=" << (ec_rep.skipped ? 1 : 0)
                   << " time=" << std::fixed << std::setprecision(2) << ec_rep.elapsed_sec << "s\n" << std::flush;
 
@@ -697,10 +722,14 @@ int main(int argc, char** argv) {
               << " pool=" << (pool.loaded ? "memory" : "streaming")
               << " tiers=" << ks.size() << "\n" << std::flush;
 
+    struct PriorUnitig {
+        Unitig u;
+        int src_k = 0;
+    };
     std::vector<TierStats> all_stats;
     std::vector<Unitig> prev_unitigs;
     std::vector<Unitig> prior_to_final_unitigs;
-    std::vector<Unitig> historical_long_priors;
+    std::vector<PriorUnitig> historical_long_priors;
     int prev_k = 0;
     int prev_main_peak = 0;
     int prior_to_final_k = 0;
@@ -738,9 +767,9 @@ int main(int argc, char** argv) {
         std::cout << "[Stage] K-mer tier " << (ti + 1) << "/" << ks.size()
                   << " (k=" << k << ") start...\n" << std::flush;
         TierStats ts;
-        // Pass measured unique k-mer count from previous tier (capped inside CanonicalKmerTable) to avoid repeated rehashes
-        size_t est_unique_hint = all_stats.empty() ? 0u : all_stats.back().unique_canon_kmers;
-        size_t prev_distinct_kmers = all_stats.empty() ? 0u : all_stats.back().distinct_kmers;
+        // Pass measured unique k-mer count from previous tier (or EC k=25 stats for Tier 0) to avoid repeated rehashes
+        size_t est_unique_hint = all_stats.empty() ? ec_unique_k25 : all_stats.back().unique_canon_kmers;
+        size_t prev_distinct_kmers = all_stats.empty() ? ec_distinct_k25 : all_stats.back().distinct_kmers;
         BidirectedUnitigGraph g = dispatch_tier(
             k, fq1, fq2, max_pairs, threads, mode,
             has_prev_graph ? &prev_graph : nullptr, prev_k, prev_min_cov, rstats.mean_len, expected_peak, is_final_tier,
@@ -753,8 +782,12 @@ int main(int argc, char** argv) {
         // Metagenome mid-tier phasing (k=77) before projecting longer haplotype priors into k=99/119
         const bool is_meta_tier = (mode == "metagenome" || mode == "meta");
         if (is_meta_tier && k == 77 && !is_final_tier && g.nodes.size() <= 200000u) {
+            const MergeReport* mid_merged = (
+                pool.loaded && merged_pool.size() > 0u &&
+                merged_pool.pair_to_merged.size() == pool.pair_count()
+            ) ? &merged_pool : nullptr;
             ReadPathStore mid_rps;
-            mid_rps.build(g, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+            mid_rps.build(g, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, mid_merged);
             size_t mid_phased = HaplotypeBubblePhaser::phase_at_mid_tier(g, mid_rps, mode);
             if (mid_phased > 0u) {
                 g.contract_linear_paths();
@@ -810,7 +843,7 @@ int main(int argc, char** argv) {
             // Retain high-confidence long unitigs across all prior tiers (len >= 500, cov >= 5.0)
             for (const auto& u : prev_unitigs) {
                 if (u.active && u.seq.size() >= 500 && u.cov >= 5.0) {
-                    historical_long_priors.push_back(u);
+                    historical_long_priors.push_back(PriorUnitig{u, k});
                 }
             }
             prev_graph = std::move(g);
@@ -820,12 +853,16 @@ int main(int argc, char** argv) {
         }
     }
     prev_graph = BidirectedUnitigGraph(1); // release prior graph memory before PE resolution
-    merged_pool.packed_bases.clear();
-    merged_pool.packed_bases.shrink_to_fit();
-    merged_pool.base_offsets.clear();
-    merged_pool.base_offsets.shrink_to_fit();
 
-    // NGCS v3: Full Read-to-Graph Path Store -> Local Dead-End Bridge -> Multi-Bubble Phasing -> exSPAnder
+    // Keep merged_pool alive through ReadPathStore / ExSpander for zero double-count slot replacement
+    const MergeReport* active_merged_ptr = (
+        pool.loaded &&
+        merged_pool.size() > 0u &&
+        merged_pool.pair_to_merged.size() == pool.pair_count()
+    ) ? &merged_pool : nullptr;
+
+    // NGCS v3: Full Read-to-Graph Path Store -> Local Dead-End Bridge -> Pre-Phasing Superbubble Pop
+    //          -> Multi-Bubble Phasing -> Post-Phasing Superbubble Pop + Re-Phase -> exSPAnder
     size_t deadend_bridges = 0;
     size_t phased_bubble_sites = 0;
     size_t pe_circularized = 0;
@@ -835,7 +872,7 @@ int main(int argc, char** argv) {
     {
         std::cout << "[Stage] Read path mapping (ReadPathStore) start...\n" << std::flush;
         ReadPathStore rps;
-        rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+        rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr);
         final_ins = rps.ins;
 
         std::cout << "[Stage] Dead-end local gap bridging...\n" << std::flush;
@@ -846,7 +883,22 @@ int main(int argc, char** argv) {
             );
             if (deadend_bridges > 0) {
                 final_graph.contract_linear_paths();
-                rps.incremental_rebuild(final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+                rps.incremental_rebuild(
+                    final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
+                final_ins = rps.ins;
+            }
+        }
+
+        // Pre-phasing low-depth error micro-bubble cleanup clears noise before haplotype phasing
+        {
+            GraphSnapshot snap = GraphSnapshot::capture(final_graph);
+            size_t pre_sb = final_graph.pop_superbubbles(mode, /*post_pe=*/false, rstats.mean_len);
+            if (pre_sb > 0u) {
+                final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, rstats.mean_len);
+                rps.incremental_rebuild(
+                    final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
                 final_ins = rps.ins;
             }
         }
@@ -859,19 +911,36 @@ int main(int argc, char** argv) {
             );
             if (phased_bubble_sites > 0) {
                 final_graph.contract_linear_paths();
-                rps.incremental_rebuild(final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+                rps.incremental_rebuild(
+                    final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
                 final_ins = rps.ins;
             }
         }
 
-        // Post-phasing bounded superbubble cleanup (preserves >=0.55 paralog anchors & physical-depth substrains)
+        // Post-phasing bounded superbubble cleanup + second phasing round to resolve newly exposed chains
         {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t sb_popped = final_graph.pop_superbubbles(mode, /*post_pe=*/true, rstats.mean_len);
             if (sb_popped > 0u) {
                 final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, rstats.mean_len);
-                rps.incremental_rebuild(final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+                rps.incremental_rebuild(
+                    final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
                 final_ins = rps.ins;
+
+                GraphSnapshot snap2 = GraphSnapshot::capture(final_graph);
+                size_t phased_round2 = HaplotypeBubblePhaser::phase_bubble_chains(
+                    final_graph, rps, mode
+                );
+                if (phased_round2 > 0u) {
+                    phased_bubble_sites += phased_round2;
+                    final_graph.contract_linear_paths();
+                    rps.incremental_rebuild(
+                        final_graph, snap2, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                    );
+                    final_ins = rps.ins;
+                }
             }
         }
 
@@ -884,33 +953,43 @@ int main(int argc, char** argv) {
         rep = ExSpanderPathResolver::resolve(final_graph, rps, mode, threads);
     } // release ReadPathStore before post-PE dedup
 
-    std::cout << "[Stage] Circularization & cross-tier rescue...\n" << std::flush;
-    auto final_unitigs = final_graph.collect_active_unitigs();
+    // Release merged_pool after ReadPathStore / ExSpander finishes
+    merged_pool.packed_bases.clear();
+    merged_pool.packed_bases.shrink_to_fit();
+    merged_pool.base_offsets.clear();
+    merged_pool.base_offsets.shrink_to_fit();
+    merged_pool.pair_to_merged.clear();
+    merged_pool.pair_to_merged.shrink_to_fit();
+    merged_pool.periodic_ambig.clear();
+    merged_pool.periodic_ambig.shrink_to_fit();
 
-    // Post-assembly self-overlap + outward FR PE circularization verifier
-    pe_circularized = verify_and_close_circular_contigs(
-        final_unitigs, last_executed_k, pool.loaded ? &pool : nullptr, fq1, fq2, max_pairs, threads, final_ins
-    );
+    std::cout << "[Stage] Cross-tier rescue & circularization...\n" << std::flush;
+    auto final_unitigs = final_graph.collect_active_unitigs();
 
     // Preserve 237 bp single-SNP substrain branches: only deduplicate near-exact containment on main graph
     final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
 
-    // Conservative cross-tier rescue derived from measured spectral valley & min_cov (no fixed peak jump)
+    // Conservative cross-tier rescue using unified physical-depth thresholds (avoids high-k valley skew on low-k priors)
     bool is_meta_mode = (mode == "metagenome" || mode == "meta");
-    double hist_min_cov = 5.0;
+    double hist_min_phys = 5.0;
     double ptf_min_cov = prior_to_final_min_cov;
     if (!all_stats.empty()) {
         const SnrEstimate& last_snr = all_stats.back().snr;
         if (!is_meta_mode) {
-            double stat_floor = last_snr.has_clear_valley
+            double stat_floor_k = last_snr.has_clear_valley
                 ? static_cast<double>(std::max<int>(static_cast<int>(last_snr.min_cov), last_snr.valley))
                 : static_cast<double>(last_snr.min_cov);
-            hist_min_cov = std::max(5.0, stat_floor);
-            ptf_min_cov = std::max(prior_to_final_min_cov, stat_floor);
+            double stat_floor_phys = kmer_cov_to_phys_depth(stat_floor_k, rstats.mean_len, last_executed_k);
+            hist_min_phys = std::max(5.0, stat_floor_phys);
+            if (prior_to_final_k > 0) {
+                ptf_min_cov = std::max(prior_to_final_min_cov, phys_depth_to_kmer_cov(stat_floor_phys, rstats.mean_len, prior_to_final_k));
+            }
         } else if (last_snr.has_clear_valley && last_snr.valley > 20) {
-            double meta_floor = static_cast<double>(last_snr.min_cov);
-            hist_min_cov = std::max(5.0, meta_floor);
-            ptf_min_cov = std::max(prior_to_final_min_cov, meta_floor);
+            double meta_floor_phys = kmer_cov_to_phys_depth(static_cast<double>(last_snr.min_cov), rstats.mean_len, last_executed_k);
+            hist_min_phys = std::max(5.0, meta_floor_phys);
+            if (prior_to_final_k > 0) {
+                ptf_min_cov = std::max(prior_to_final_min_cov, phys_depth_to_kmer_cov(meta_floor_phys, rstats.mean_len, prior_to_final_k));
+            }
         }
     }
 
@@ -919,18 +998,33 @@ int main(int argc, char** argv) {
         rescued_count += supplement_uncovered_prior(final_unitigs, prior_to_final_unitigs, prior_to_final_k, ptf_min_cov, 150);
     }
     if (!historical_long_priors.empty()) {
+        std::vector<Unitig> hist_filtered;
+        hist_filtered.reserve(historical_long_priors.size());
+        for (const auto& pu : historical_long_priors) {
+            const double phys_d = kmer_cov_to_phys_depth(pu.u.cov, rstats.mean_len, pu.src_k);
+            if (phys_d >= hist_min_phys) {
+                hist_filtered.push_back(pu.u);
+            }
+        }
         // Prefer longer and higher-coverage historical unitigs first; deduplicated by k-mer coverage check
-        std::sort(historical_long_priors.begin(), historical_long_priors.end(), [](const Unitig& a, const Unitig& b) {
+        std::sort(hist_filtered.begin(), hist_filtered.end(), [](const Unitig& a, const Unitig& b) {
             if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
             return a.cov > b.cov;
         });
-        rescued_count += supplement_uncovered_prior(final_unitigs, historical_long_priors, 25, hist_min_cov, 500);
+        if (!hist_filtered.empty()) {
+            rescued_count += supplement_uncovered_prior(final_unitigs, hist_filtered, 25, 2.0, 500);
+        }
     }
 
     // Only apply 0.9995 dedup if cross-tier rescued priors were appended
     if (rescued_count > 0) {
         final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
     }
+
+    // Post-assembly self-overlap + outward FR PE circularization verifier (also closes rescued priors)
+    pe_circularized = verify_and_close_circular_contigs(
+        final_unitigs, last_executed_k, pool.loaded ? &pool : nullptr, fq1, fq2, max_pairs, threads, final_ins
+    );
 
     // Wave 5B/6A: Lightweight double-strand unique pileup SNP + short Indel polishing
     size_t snps_polished = 0;

@@ -291,3 +291,52 @@ def test_polisher_medaka_unavailable_silent_skip():
     with patch("src.assembly.ngcs.consensus.hierarchical_polisher.resolve_tool_runner", return_value=(None, False)):
         seq = _rand_seq(600, seed=55)
         assert pol._run_medaka_if_available(seq, "reads.fq", "/tmp/x", 2, None, "c1") == seq
+
+
+def test_polisher_hp_mask_does_not_block_2bp_hp_snp():
+    """Wave 9: min_hp_len=2 不得屏蔽 2-bp 同聚物 (AA->AG) 处的真实 SNP 校准。"""
+    ref = list(_rand_seq(700, seed=321))
+    ref[248:254] = list("GCAATG")  # pos 250..251 为 2-bp AA 同聚物
+    ref_s = "".join(ref)
+    alt_read = ref_s[:250] + "G" + ref_s[251:]
+    cigar_alt = f"250=1X{len(ref_s) - 251}="
+    qual = "I" * len(ref_s)
+    sam_rows = []
+    for i in range(5):
+        sam_rows.append(f"f{i}\t0\tctg\t1\t60\t{cigar_alt}\t*\t0\t0\t{alt_read}\t{qual}\n")
+        sam_rows.append(f"r{i}\t16\tctg\t1\t60\t{cigar_alt}\t*\t0\t0\t{alt_read}\t{qual}\n")
+    cal, n_fixed = _calibrate_homopolymers_from_sam_stream(
+        ref_s, io.StringIO("".join(sam_rows)),
+        min_hp_len=2, enable_snp=True, enable_short_indel=True,
+    )
+    assert n_fixed >= 1
+    assert cal[250] == "G"
+
+
+def test_polisher_left_aligns_strand_shifted_indel():
+    """Wave 9: 正负链坐标相差 1 bp 的等价短 Indel 经最左对齐后必须成功交集修复。"""
+    ref = list(_rand_seq(700, seed=444))
+    ref[248:256] = list("CGATATGC")  # 250..253 为 ATAT，插入 AT 存在多个等价坐标
+    ref_s = "".join(ref)
+    alt_seq = ref_s[:250] + "AT" + ref_s[250:]
+    qual = "I" * len(alt_seq)
+    sam_rows = []
+    for i in range(5):
+        # 正链报在 pos 250（250=2I450=），负链错位 2 bp 报在 pos 252（252=2I448=）
+        sam_rows.append(f"if{i}\t0\tctg\t1\t60\t250=2I450=\t*\t0\t0\t{alt_seq}\t{qual}\n")
+        sam_rows.append(f"ir{i}\t16\tctg\t1\t60\t252=2I448=\t*\t0\t0\t{alt_seq}\t{qual}\n")
+    cal, n_fixed = _calibrate_homopolymers_from_sam_stream(
+        ref_s, io.StringIO("".join(sam_rows)),
+        min_hp_len=2, enable_snp=True, enable_short_indel=True,
+    )
+    assert n_fixed >= 1
+    assert len(cal) == len(alt_seq)
+
+
+def test_filter_local_homopolymer_does_not_drop_long_read():
+    """Wave 9: 10 kb 正常长读中夹带一处 35 bp 单聚物不得被整条丢弃。"""
+    from src.assembly.ngcs.graph.filter import clean_read_sequence_with_reason
+
+    long_read = _rand_seq(5000, seed=77) + ("A" * 35) + _rand_seq(5000, seed=88)
+    cleaned, reason = clean_read_sequence_with_reason(long_read)
+    assert cleaned is not None and len(cleaned) >= 9900, f"unexpected drop: {reason}"

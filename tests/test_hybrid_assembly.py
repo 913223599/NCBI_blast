@@ -189,6 +189,53 @@ class TestHybridGfaAndPolypolish(unittest.TestCase):
             self.assertEqual(stats["engine"], "bayesian_fallback")
             self.assertEqual(len(pol), 1)
 
+    def test_polypolish_equal_weight_no_snp_starvation(self):
+        """Wave 9: 重复区纯 SNP 即使含错拷贝 NM=1 也须按 1/n 等权分摊不被饿死。"""
+        from src.assembly.ngcs.shortread.polypolish_lite import _SamHit, _compute_hit_weights
+
+        hits = [
+            _SamHit(rname="c1", pos=100, ref_end=250, is_rev=False, is_read1=True, cigar="150=", seq="A" * 150, qual="I" * 150, nm=0),
+            _SamHit(rname="c1", pos=1100, ref_end=1250, is_rev=False, is_read1=True, cigar="50=1X99=", seq="A" * 150, qual="I" * 150, nm=1),
+        ]
+        ws = _compute_hit_weights(hits, use_nm_weighting=True)
+        self.assertAlmostEqual(ws[0], 0.5, places=6)
+        self.assertAlmostEqual(ws[1], 0.5, places=6)
+
+    def test_polypolish_strict_fr_no_unpaired_leak(self):
+        """Wave 9: 双端无合法 FR 配对时不得原样放行异常多映射。"""
+        from src.assembly.ngcs.shortread.polypolish_lite import _SamHit, _filter_pair_alignments_fr
+
+        r1_hits = [
+            _SamHit(rname="c1", pos=100, ref_end=250, is_rev=False, is_read1=True, cigar="150=", seq="A" * 150, qual="I" * 150),
+        ]
+        r2_hits = [
+            _SamHit(rname="c2", pos=9000, ref_end=9150, is_rev=False, is_read1=False, cigar="150=", seq="A" * 150, qual="I" * 150),
+        ]
+        f1, f2 = _filter_pair_alignments_fr(r1_hits, r2_hits)
+        self.assertEqual(f1, [])
+        self.assertEqual(f2, [])
+
+    def test_hybrid_strategy_routing_auto(self):
+        """Wave 9: 高深度长读 isolate 路由 ont_first，低深度或 metagenome 路由 sr_first。"""
+        from src.assembly.ngcs.pipeline_hybrid import select_hybrid_strategy
+
+        self.assertEqual(
+            select_hybrid_strategy(ont_n50=12000, ont_est_cov=35.0, sr_mode="isolate", strategy="auto"),
+            "ont_first",
+        )
+        self.assertEqual(
+            select_hybrid_strategy(ont_n50=12000, ont_est_cov=10.0, sr_mode="isolate", strategy="auto"),
+            "sr_first",
+        )
+        self.assertEqual(
+            select_hybrid_strategy(ont_n50=12000, ont_est_cov=40.0, sr_mode="metagenome", strategy="auto"),
+            "sr_first",
+        )
+        self.assertEqual(
+            select_hybrid_strategy(ont_n50=2000, ont_est_cov=50.0, sr_mode="isolate", strategy="auto"),
+            "sr_first",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

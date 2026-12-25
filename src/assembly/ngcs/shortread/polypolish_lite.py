@@ -15,8 +15,8 @@ Polypolish 风格防嵌合短读抛光器（Wave 5D-2）。
 from __future__ import annotations
 
 import bisect
+import json
 import logging
-import math
 import os
 import re
 import subprocess
@@ -27,14 +27,18 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.assembly.ngcs.runtime import (
+    build_native_engine_cmd,
+    copy_from_wsl,
     copy_to_wsl,
     make_task_temp_dir,
     popen_process,
+    read_text_from_wsl,
     remove_task_temp_dir,
     resolve_tool_runner,
     to_exec_path,
     write_text_to_wsl,
 )
+from src.assembly.ngcs.utils.edlib_compat import edlib
 
 logger = logging.getLogger("Assembly.NGCS.ShortRead.PolypolishLite")
 
@@ -189,7 +193,7 @@ def _dedup_hits(hits: List[_SamHit]) -> List[_SamHit]:
 
 
 def _is_valid_fr_pair(h1: _SamHit, h2: _SamHit, max_insert_size: int) -> bool:
-    """判定两条命中是否构成合法同 scaffold 内向 FR 配对且插入片段长度 <= max_insert_size。"""
+    """判定两条命中是否构成合法同 scaffold 内向 FR 配对且插入片段长度位于合理区间。"""
     if h1.rname != h2.rname or h1.is_rev == h2.is_rev:
         return False
     fwd, rev = (h1, h2) if not h1.is_rev else (h2, h1)
@@ -198,7 +202,8 @@ def _is_valid_fr_pair(h1: _SamHit, h2: _SamHit, max_insert_size: int) -> bool:
     if rev.ref_end < fwd.pos:
         return False
     frag_len = max(fwd.ref_end, rev.ref_end) - min(fwd.pos, rev.pos)
-    return 0 < frag_len <= max_insert_size
+    min_frag = max(1, min(fwd.ref_end - fwd.pos, rev.ref_end - rev.pos) - _FR_OVERLAP_TOLERANCE)
+    return min_frag <= frag_len <= max_insert_size
 
 
 def _filter_pair_alignments_fr(
@@ -208,7 +213,8 @@ def _filter_pair_alignments_fr(
 ) -> Tuple[List[_SamHit], List[_SamHit]]:
     """
     双端 FR 插入片段方向与距离过滤：
-    若存在至少一对合法 FR 配对，则仅保留参与合法 FR 配对的命中，剔除嵌合/异常距离/错误方向记录。
+    - 若存在至少一对合法 FR 配对，仅保留参与合法 FR 配对的命中；
+    - 若双端均存在命中但无任何合法 FR 配对，返回 ([], [])，严禁原样放行异常多映射。
     """
     u1 = _dedup_hits(r1_hits)
     u2 = _dedup_hits(r2_hits)
@@ -234,7 +240,7 @@ def _filter_pair_alignments_fr(
     if kept_i and kept_j:
         return [u1[i] for i in sorted(kept_i)], [u2[j] for j in sorted(kept_j)]
 
-    return u1, u2
+    return [], []
 
 
 def _has_sufficient_qual(qual: str, start: int, end: int, min_qual: int = _MIN_BASE_QUAL) -> bool:
@@ -468,96 +474,24 @@ def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> Non
         # H 与 P 不消耗参考或 SEQ 坐标
 
 
-def _compute_hit_nm(pileup: _ScaffoldPileup, hit: _SamHit) -> int:
-    """返回命中记录缓存的 NM 编辑距离，缺失时按参考序列与 CIGAR 快速计算。"""
-    if hit.nm is not None:
-        return hit.nm
-    ops = _get_hit_ops(hit)
-    if not ops:
-        return 0
-    ref_seq = pileup.ref_seq
-    ref_len = pileup.length
-    q_seq = hit.seq if hit.seq.isupper() else hit.seq.upper()
-    q_len = len(q_seq)
-    valid_bases = _VALID_BASES
-    r_pos = hit.pos
-    q_pos = 0
-    nm = 0
-    for op_len, op in ops:
-        if op in ("M", "=", "X"):
-            r_start = r_pos
-            r_end = r_pos + op_len
-            q_start = q_pos
-            q_end = q_pos + op_len
-            if r_start >= 0 and r_end <= ref_len and q_end <= q_len:
-                q_sub = q_seq[q_start:q_end]
-                r_sub = ref_seq[r_start:r_end]
-                if q_sub != r_sub:
-                    for i in range(op_len):
-                        qb = q_sub[i]
-                        if qb != r_sub[i] and qb in valid_bases:
-                            nm += 1
-            else:
-                for i in range(op_len):
-                    rp = r_pos + i
-                    qp = q_pos + i
-                    if 0 <= rp < ref_len and qp < q_len:
-                        qb = q_seq[qp]
-                        if qb in valid_bases and qb != ref_seq[rp]:
-                            nm += 1
-            r_pos += op_len
-            q_pos += op_len
-        elif op == "I":
-            nm += max(1, op_len)
-            q_pos += op_len
-        elif op == "D":
-            nm += max(1, op_len)
-            r_pos += op_len
-        elif op == "N":
-            r_pos += op_len
-        elif op == "S":
-            q_pos += op_len
-    return nm
-
-
 def _compute_hit_weights(
-    pileups: Dict[str, _ScaffoldPileup],
-    hits: List[_SamHit],
+    hits_or_pileups: Any,
+    hits: Optional[List[_SamHit]] = None,
     *,
-    use_nm_weighting: bool,
+    use_nm_weighting: bool = False,
 ) -> List[float]:
     """
     计算多映射候选权重：
-    - 候选组含短 Indel (I/D) 时回退精确 1/n 等权分摊，防止参考偏差指数惩罚导致 Indel 自举悖论；
-    - 仅纯错配候选组（无 I/D）且开启 use_nm_weighting 时按 exp(-2 * (nm - min_nm)) 归一化；
-    - 多拷贝错配数全等时严格退化为精确 1/n 等权分摊。
+    统一使用精确 1/n 等权分摊（无论是否含 SNP/Indel），避免重复区含 1-2 个 SNP
+    的拷贝受指数衰减惩罚而被饿死（对齐原版 Polypolish 无偏机制）。
+    兼容 `_compute_hit_weights(hits, ...)` 与 `_compute_hit_weights(pileups, hits, ...)` 两种调用签名。
     """
-    n = len(hits)
+    _ = use_nm_weighting
+    target_hits: List[_SamHit] = hits_or_pileups if hits is None else hits
+    n = len(target_hits)
     if n == 0:
         return []
-    if n == 1 or not use_nm_weighting:
-        return [1.0 / float(n)] * n
-
-    # 任一候选含 I/D 操作时不使用 NM 指数衰减，避免正确 Indel 等位基因权重被压低
-    for h in hits:
-        if h.has_indel:
-            return [1.0 / float(n)] * n
-        if h.ops is None and ("I" in h.cigar or "D" in h.cigar):
-            return [1.0 / float(n)] * n
-
-    nms: List[int] = []
-    for h in hits:
-        pileup = pileups.get(h.rname)
-        nms.append(_compute_hit_nm(pileup, h) if pileup is not None else 0)
-    min_nm = min(nms)
-    if all(v == min_nm for v in nms):
-        return [1.0 / float(n)] * n
-
-    raw = [math.exp(-2.0 * float(v - min_nm)) for v in nms]
-    total = sum(raw)
-    if total <= 0.0:
-        return [1.0 / float(n)] * n
-    return [r / total for r in raw]
+    return [1.0 / float(n)] * n
 
 
 def _estimate_auto_max_insert(samples: List[int]) -> int:
@@ -604,14 +538,14 @@ def _flush_read_group(
         kept_r2 = []
 
     if kept_r1:
-        weights1 = _compute_hit_weights(pileups, kept_r1, use_nm_weighting=use_nm_weighting)
+        weights1 = _compute_hit_weights(kept_r1, use_nm_weighting=use_nm_weighting)
         for h, w1 in zip(kept_r1, weights1):
             pileup = pileups.get(h.rname)
             if pileup is not None:
                 _accumulate_hit(pileup, h, w1)
 
     if kept_r2:
-        weights2 = _compute_hit_weights(pileups, kept_r2, use_nm_weighting=use_nm_weighting)
+        weights2 = _compute_hit_weights(kept_r2, use_nm_weighting=use_nm_weighting)
         for h, w2 in zip(kept_r2, weights2):
             pileup = pileups.get(h.rname)
             if pileup is not None:
@@ -764,18 +698,81 @@ def _ingest_sam_stream(
     return groups_processed
 
 
-def _apply_pileup_edits(
+def _rotate_seq(seq: str, shift: int) -> str:
+    """将环化序列按指定偏移量向左循环旋转。"""
+    n = len(seq)
+    if n < 2:
+        return seq
+    s = shift % n
+    if s == 0:
+        return seq
+    return seq[s:] + seq[:s]
+
+
+def _unrotate_by_anchor(orig_seq: str, edited_rot_seq: str, rot_shift: int) -> str:
+    """
+    在不含逐位编辑表（如 C++20 原生引擎输出）时，利用原序列起点锚点将
+    旋转后编辑过的闭环序列精确旋回原物理起点。
+    """
+    n_orig = len(orig_seq)
+    n_new = len(edited_rot_seq)
+    if n_new < 2 or rot_shift <= 0:
+        return edited_rot_seq
+    pred_zero = (n_new - rot_shift) % n_new
+    anchor_len = min(64, max(16, n_orig // 4))
+    if n_orig < anchor_len or n_new < anchor_len:
+        return _rotate_seq(edited_rot_seq, pred_zero)
+
+    anchor = orig_seq[:anchor_len]
+    slack = max(64, abs(n_new - n_orig) + 32)
+    win_half = min(n_new // 2, slack)
+    # 构造围绕 pred_zero 的环状搜索窗口（长度 2*win_half + anchor_len）
+    start_idx = (pred_zero - win_half) % n_new
+    win_len = min(n_new, 2 * win_half + anchor_len)
+    if start_idx + win_len <= n_new:
+        window = edited_rot_seq[start_idx : start_idx + win_len]
+    else:
+        window = edited_rot_seq[start_idx:] + edited_rot_seq[: (start_idx + win_len) - n_new]
+
+    # 优先精确匹配离 pred_zero 最近的位置
+    best_offset: Optional[int] = None
+    best_dist = win_len + 1
+    search_pos = 0
+    while True:
+        hit = window.find(anchor, search_pos)
+        if hit == -1:
+            break
+        dist = abs(hit - win_half)
+        if dist < best_dist:
+            best_dist = dist
+            best_offset = hit
+        search_pos = hit + 1
+    if best_offset is not None:
+        zero_pos = (start_idx + best_offset) % n_new
+        return _rotate_seq(edited_rot_seq, zero_pos)
+
+    # 锚点本身若被抛光修改，使用 edlib 半全局定位容错找回原起点
+    max_ed = max(2, anchor_len // 8)
+    aln = edlib.align(anchor, window, mode="HW", task="locations", k=max_ed)
+    raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
+    locs = aln.get("locations") if isinstance(aln, dict) else None
+    if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
+        t_start = int(locs[0][0])
+        zero_pos = (start_idx + t_start) % n_new
+        return _rotate_seq(edited_rot_seq, zero_pos)
+
+    return _rotate_seq(edited_rot_seq, pred_zero)
+
+
+def _collect_edit_candidates(
     pileup: _ScaffoldPileup,
     *,
     min_depth: int,
     min_alt_frac: float,
-) -> Tuple[str, int, int]:
-    """根据严格门槛筛选 SNP 与 1–15 bp 短 Indel，去重防重叠并一次性重建序列。"""
-    ref_seq = pileup.ref_seq
+) -> List[Tuple[int, int, str, str, float, float]]:
+    """收集满足深度与占比门槛的 SNP 与 1-15 bp 短 Indel 候选编辑。"""
     ref_len = pileup.length
     eff_depth = pileup.eff_depth
-
-    # 候选元素: (start, end, alt_seq, kind, frac, weight)
     candidates: List[Tuple[int, int, str, str, float, float]] = []
 
     for pos, alt_map in pileup.snp_votes.items():
@@ -795,7 +792,6 @@ def _apply_pileup_edits(
         if start < 0 or end > ref_len or start > end:
             continue
         if start == end:
-            # 插入点分母取左右相邻参考碱基的保守最小深度
             left_cov = float(eff_depth[start - 1]) if start > 0 else 0.0
             right_cov = float(eff_depth[start]) if start < ref_len else 0.0
             base_cov = (
@@ -808,7 +804,6 @@ def _apply_pileup_edits(
             del_len = end - start
             avg_cov = sum(float(eff_depth[p]) for p in range(start, end)) / float(del_len)
             denom = max(avg_cov, indel_w)
-
         if denom < min_depth:
             continue
         frac = indel_w / denom
@@ -816,31 +811,31 @@ def _apply_pileup_edits(
         if frac >= min_alt_frac and indel_w > ref_w:
             candidates.append((start, end, alt_seq, "indel", frac, indel_w))
 
-    if not candidates:
-        return ref_seq, 0, 0
+    return candidates
 
-    candidates.sort(key=lambda item: (-item[4], -item[5], 0 if item[3] == "indel" else 1, item[0]))
 
+def _filter_non_overlapping_edits(
+    candidates: List[Tuple[int, int, str, str, float, float]],
+) -> List[Tuple[int, int, str, str]]:
+    """按支持度与优先级贪心选择互不重叠的编辑列表（按坐标升序返回）。"""
+    ordered = sorted(
+        candidates,
+        key=lambda item: (-item[4], -item[5], 0 if item[3] == "indel" else 1, item[0]),
+    )
     sel_starts: List[int] = []
     sel_ends: List[int] = []
     sel_edits: List[Tuple[int, int, str, str]] = []
 
-    for start, end, alt_seq, kind, _frac, _weight in candidates:
+    for start, end, alt_seq, kind, _frac, _weight in ordered:
         idx = bisect.bisect_left(sel_starts, start)
         conflict = False
         for check_idx in (idx - 1, idx):
             if 0 <= check_idx < len(sel_starts):
                 s2 = sel_starts[check_idx]
                 e2 = sel_ends[check_idx]
-                if start == end:
-                    if s2 <= start <= e2:
-                        conflict = True
-                        break
-                elif s2 == e2:
-                    if start <= s2 <= end:
-                        conflict = True
-                        break
-                elif start < e2 and s2 < end:
+                if (start == end and s2 <= start <= e2) or (s2 == e2 and start <= s2 <= end) or (
+                    start != end and s2 != e2 and start < e2 and s2 < end
+                ):
                     conflict = True
                     break
         if conflict:
@@ -849,31 +844,84 @@ def _apply_pileup_edits(
         sel_ends.insert(idx, end)
         sel_edits.insert(idx, (start, end, alt_seq, kind))
 
+    return sel_edits
+
+
+def _select_and_apply_edits(
+    pileup: _ScaffoldPileup,
+    *,
+    min_depth: int,
+    min_alt_frac: float,
+    rot_shift: int = 0,
+) -> Tuple[str, int, int]:
+    """根据严格门槛筛选 SNP 与 1–15 bp 短 Indel，防重叠重建序列，并在旋转态下精确旋回原起点。"""
+    ref_seq = pileup.ref_seq
+    ref_len = pileup.length
+    candidates = _collect_edit_candidates(pileup, min_depth=min_depth, min_alt_frac=min_alt_frac)
+    if not candidates:
+        return (_rotate_seq(ref_seq, ref_len - rot_shift) if rot_shift > 0 else ref_seq), 0, 0
+
+    sel_edits = _filter_non_overlapping_edits(candidates)
     if not sel_edits:
-        return ref_seq, 0, 0
+        return (_rotate_seq(ref_seq, ref_len - rot_shift) if rot_shift > 0 else ref_seq), 0, 0
 
     snps_fixed = 0
     indels_fixed = 0
     chunks: List[str] = []
     cursor = 0
+    orig_zero = (ref_len - rot_shift) if rot_shift > 0 else 0
+    orig_zero_new = orig_zero
     for start, end, alt_seq, kind in sel_edits:
         chunks.append(ref_seq[cursor:start])
         chunks.append(alt_seq)
         cursor = end
+        if rot_shift > 0:
+            delta = len(alt_seq) - (end - start)
+            if end <= orig_zero:
+                orig_zero_new += delta
+            elif start < orig_zero < end:
+                orig_zero_new -= (orig_zero - start)
         if kind == "snp":
             snps_fixed += 1
         else:
             indels_fixed += 1
     chunks.append(ref_seq[cursor:])
-    return "".join(chunks), snps_fixed, indels_fixed
+    rebuilt = "".join(chunks)
+    if rot_shift > 0 and len(rebuilt) >= 2:
+        rebuilt = _rotate_seq(rebuilt, orig_zero_new)
+    return rebuilt, snps_fixed, indels_fixed
 
 
-def _write_fasta(scaffolds: List[Dict[str, Any]], target_path: str, *, use_wsl: bool) -> None:
-    """将当前参考序列集合写入本地或 WSL 临时目录 FASTA。"""
+def _apply_pileup_edits(
+    pileup: _ScaffoldPileup,
+    *,
+    min_depth: int,
+    min_alt_frac: float,
+) -> Tuple[str, int, int]:
+    """根据严格门槛筛选 SNP 与 1–15 bp 短 Indel，去重防重叠并一次性重建序列。"""
+    return _select_and_apply_edits(
+        pileup,
+        min_depth=min_depth,
+        min_alt_frac=min_alt_frac,
+        rot_shift=0,
+    )
+
+
+def _write_fasta(
+    scaffolds: List[Dict[str, Any]],
+    target_path: str,
+    *,
+    use_wsl: bool,
+    rot_shifts: Optional[Dict[str, int]] = None,
+) -> None:
+    """将当前参考序列集合写入本地或 WSL 临时目录 FASTA（支持按 scaffold 旋转）。"""
     chunks: List[str] = []
     for idx, s in enumerate(scaffolds):
         name = str(s.get("name") or s.get("id") or f"scaffold_{idx + 1}")
         seq = str(s.get("sequence") or "").upper()
+        shift = rot_shifts.get(name, 0) if rot_shifts else 0
+        if shift > 0 and len(seq) >= 2:
+            seq = _rotate_seq(seq, shift)
         chunks.append(f">{name}\n{seq}\n")
     content = "".join(chunks)
     if use_wsl:
@@ -881,6 +929,147 @@ def _write_fasta(scaffolds: List[Dict[str, Any]], target_path: str, *, use_wsl: 
     else:
         with open(target_path, "w", encoding="utf-8") as fh:
             fh.write(content)
+
+
+def _parse_fasta_text(text: str) -> Dict[str, str]:
+    """解析 FASTA 文本为 {name: UPPER_SEQ} 字典。"""
+    seqs: Dict[str, str] = {}
+    cur_name = ""
+    cur_parts: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            if cur_name:
+                seqs[cur_name] = "".join(cur_parts).upper()
+            cur_name = line[1:].split()[0]
+            cur_parts = []
+        else:
+            cur_parts.append(line)
+    if cur_name:
+        seqs[cur_name] = "".join(cur_parts).upper()
+    return seqs
+
+
+def _terminate_proc(proc: subprocess.Popen, timeout: float = 5.0) -> None:
+    """安全终止并回收子进程，防止僵尸进程与阻塞。"""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            logger.debug("强制回收子进程超时 pid=%s", getattr(proc, "pid", "?"))
+    except OSError as exc:
+        logger.debug("回收子进程异常: %s", exc)
+
+
+def _run_cxx_polypolish_pipe(
+    mm2_full_cmd: List[str],
+    cxx_cmd_prefix: List[str],
+    *,
+    cxx_ref_path: str,
+    cxx_out_path: str,
+    cxx_stats_path: str,
+    cxx_use_wsl: bool,
+    is_paired: bool,
+    min_depth: int,
+    min_alt_frac: float,
+    max_insert_size: Optional[int],
+    threads: int,
+    log: Callable[[str], None],
+) -> Optional[Tuple[Dict[str, str], Dict[str, Any]]]:
+    """
+    通过无 shell=True 的双 Popen OS 匿名管道直连 minimap2 -> ngcs_cxx_engine --polypolish-sam。
+    失败、超时或输出缺失时返回 None，交由调用方无损回退 Python 路径。
+    """
+    cxx_full_cmd = [
+        *cxx_cmd_prefix,
+        "--polypolish-sam",
+        "--ref",
+        cxx_ref_path,
+        "--out",
+        cxx_out_path,
+        "--stats",
+        cxx_stats_path,
+        "--min-depth",
+        str(min_depth),
+        "--min-alt-frac",
+        str(min_alt_frac),
+        "--max-insert",
+        str(0 if max_insert_size is None else max(1, int(max_insert_size))),
+        "--threads",
+        str(threads),
+    ]
+    if is_paired:
+        cxx_full_cmd.append("--paired")
+
+    mm2_proc: Optional[subprocess.Popen] = None
+    cxx_proc: Optional[subprocess.Popen] = None
+    try:
+        mm2_proc = popen_process(
+            mm2_full_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=False,
+        )
+        cxx_proc = popen_process(
+            cxx_full_cmd,
+            stdin=mm2_proc.stdout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=False,
+        )
+        # 立即在父进程关闭上游 stdout 句柄，防止下游提前退出导致死锁
+        if mm2_proc.stdout is not None:
+            mm2_proc.stdout.close()
+
+        _out, cxx_err = cxx_proc.communicate(timeout=1800)
+        mm2_rc = mm2_proc.wait(timeout=120)
+        cxx_rc = cxx_proc.returncode
+
+        if cxx_rc != 0 or mm2_rc != 0:
+            err_tail = ""
+            if isinstance(cxx_err, (bytes, bytearray)):
+                err_tail = cxx_err.decode("utf-8", errors="ignore").strip()[-240:]
+            log(f"[PolypolishLite] C++20 管道异常退出 (mm2_rc={mm2_rc}, cxx_rc={cxx_rc}) {err_tail}")
+            return None
+
+        if cxx_use_wsl:
+            stats_text = read_text_from_wsl(cxx_stats_path)
+            out_text = read_text_from_wsl(cxx_out_path)
+        else:
+            if not (os.path.exists(cxx_stats_path) and os.path.exists(cxx_out_path)):
+                return None
+            with open(cxx_stats_path, "r", encoding="utf-8", errors="ignore") as f_st:
+                stats_text = f_st.read()
+            with open(cxx_out_path, "r", encoding="utf-8", errors="ignore") as f_fa:
+                out_text = f_fa.read()
+
+        if not stats_text.strip() or not out_text.strip():
+            return None
+        stats_data = json.loads(stats_text)
+        seqs = _parse_fasta_text(out_text)
+        if not isinstance(stats_data, dict) or not seqs:
+            return None
+        return seqs, stats_data
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        log(f"[PolypolishLite] C++20 管道执行失败，将回退 Python 实现: {exc}")
+        return None
+    finally:
+        if mm2_proc is not None and mm2_proc.stdout is not None and not mm2_proc.stdout.closed:
+            mm2_proc.stdout.close()
+        if cxx_proc is not None:
+            if cxx_proc.stderr is not None and not cxx_proc.stderr.closed:
+                cxx_proc.stderr.close()
+            _terminate_proc(cxx_proc)
+        if mm2_proc is not None:
+            _terminate_proc(mm2_proc)
 
 
 def _prepare_fastq_exec_path(local_path: str, work_dir: str, tag: str, *, use_wsl: bool) -> str:
@@ -978,6 +1167,172 @@ def _run_bayesian_fallback(
     }
 
 
+def _try_cxx_polypolish_round(
+    current_scaffolds: List[Dict[str, Any]],
+    mm2_full_cmd: List[str],
+    cxx_cmd_prefix: List[str],
+    *,
+    round_idx: int,
+    ref_path: str,
+    use_wsl: bool,
+    cxx_work_dir: str,
+    cxx_use_wsl: bool,
+    rot_shifts: Dict[str, int],
+    is_paired: bool,
+    min_depth: int,
+    min_alt_frac: float,
+    max_insert_size: Optional[int],
+    n_threads: int,
+    log: Callable[[str], None],
+) -> Optional[Tuple[int, int, Optional[int]]]:
+    """执行单轮 C++20 原生 Polypolish 管道并更新 scaffold；失败返回 None 供回退。"""
+    cxx_ref_path = ref_path
+    if cxx_use_wsl != use_wsl:
+        cxx_ref_path = (
+            f"{cxx_work_dir}/ref_r{round_idx}.fasta"
+            if cxx_use_wsl
+            else os.path.join(cxx_work_dir, f"ref_r{round_idx}.fasta")
+        )
+        if not cxx_use_wsl and use_wsl:
+            copy_from_wsl(ref_path, cxx_ref_path)
+        else:
+            _write_fasta(current_scaffolds, cxx_ref_path, use_wsl=cxx_use_wsl, rot_shifts=rot_shifts)
+
+    cxx_out_path = (
+        f"{cxx_work_dir}/out_r{round_idx}.fasta"
+        if cxx_use_wsl
+        else os.path.join(cxx_work_dir, f"out_r{round_idx}.fasta")
+    )
+    cxx_stats_path = (
+        f"{cxx_work_dir}/stats_r{round_idx}.json"
+        if cxx_use_wsl
+        else os.path.join(cxx_work_dir, f"stats_r{round_idx}.json")
+    )
+    cxx_res = _run_cxx_polypolish_pipe(
+        mm2_full_cmd,
+        cxx_cmd_prefix,
+        cxx_ref_path=cxx_ref_path,
+        cxx_out_path=cxx_out_path,
+        cxx_stats_path=cxx_stats_path,
+        cxx_use_wsl=cxx_use_wsl,
+        is_paired=is_paired,
+        min_depth=min_depth,
+        min_alt_frac=min_alt_frac,
+        max_insert_size=max_insert_size,
+        threads=n_threads,
+        log=log,
+    )
+    if cxx_res is None:
+        return None
+    new_seqs_map, cxx_stats = cxx_res
+    for s in current_scaffolds:
+        name = s["name"]
+        pol_seq = new_seqs_map.get(name)
+        if not pol_seq:
+            continue
+        shift = rot_shifts.get(name, 0)
+        if shift > 0 and len(pol_seq) >= 2:
+            pol_seq = _unrotate_by_anchor(s["sequence"], pol_seq, shift)
+        s["sequence"] = pol_seq
+        s["length"] = len(pol_seq)
+    raw_max_ins = cxx_stats.get("resolved_max_insert_size")
+    max_ins_val = int(raw_max_ins) if raw_max_ins else None
+    return int(cxx_stats.get("snps_fixed", 0)), int(cxx_stats.get("indels_fixed", 0)), max_ins_val
+
+
+def _run_python_polypolish_round(
+    current_scaffolds: List[Dict[str, Any]],
+    mm2_full_cmd: List[str],
+    *,
+    rot_shifts: Dict[str, int],
+    is_paired: bool,
+    min_depth: int,
+    min_alt_frac: float,
+    max_insert_size: Optional[int],
+    use_nm_weighting: bool,
+) -> Tuple[int, int, int, Optional[int]]:
+    """执行单轮 Python 流式 SAM 解析与抛光，返回 (rc, snps, indels, resolved_max_ins)。"""
+    pileups: Dict[str, _ScaffoldPileup] = {}
+    for s in current_scaffolds:
+        if s["length"] <= 0:
+            continue
+        shift = rot_shifts.get(s["name"], 0)
+        seq_use = _rotate_seq(s["sequence"], shift) if shift > 0 else s["sequence"]
+        pileups[s["name"]] = _ScaffoldPileup(seq_use)
+
+    proc = popen_process(
+        mm2_full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1048576,
+    )
+    rc = -1
+    stream_finished = False
+    resolved_ins: Optional[int] = None
+    try:
+        stdout_stream = proc.stdout if proc.stdout is not None else ()
+        res_meta: Dict[str, int] = {}
+        _ingest_sam_stream(
+            stdout_stream,
+            pileups,
+            is_paired=is_paired,
+            max_insert_size=max_insert_size,
+            use_nm_weighting=use_nm_weighting,
+            resolved_out=res_meta,
+        )
+        stream_finished = True
+        resolved_ins = res_meta.get("max_insert_size")
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if not stream_finished and proc.poll() is None:
+            _terminate_proc(proc, timeout=15.0)
+            rc = proc.returncode if proc.returncode is not None else -1
+        else:
+            try:
+                rc = proc.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                _terminate_proc(proc, timeout=5.0)
+                rc = proc.returncode if proc.returncode is not None else -1
+
+    if rc != 0:
+        return rc, 0, 0, resolved_ins
+
+    round_snps = 0
+    round_indels = 0
+    for s in current_scaffolds:
+        pileup = pileups.get(s["name"])
+        if pileup is None:
+            continue
+        shift = rot_shifts.get(s["name"], 0)
+        new_seq, n_snp, n_indel = _select_and_apply_edits(
+            pileup,
+            min_depth=min_depth,
+            min_alt_frac=min_alt_frac,
+            rot_shift=shift,
+        )
+        if n_snp or n_indel:
+            s["sequence"] = new_seq
+            s["length"] = len(new_seq)
+            round_snps += n_snp
+            round_indels += n_indel
+    return 0, round_snps, round_indels, resolved_ins
+
+
+def _init_polypolish_scaffolds(scaffolds: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for idx, s in enumerate(scaffolds):
+        item = dict(s)
+        name = str(item.get("name") or item.get("id") or f"scaffold_{idx + 1}")
+        seq = str(item.get("sequence") or "").upper()
+        item["name"] = name
+        item["sequence"] = seq
+        item["length"] = len(seq)
+        items.append(item)
+    return items
+
+
 def polish_scaffolds_polypolish(
     scaffolds: List[Dict[str, Any]],
     sr_r1: str,
@@ -993,17 +1348,7 @@ def polish_scaffolds_polypolish(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     使用 Polypolish 风格防嵌合短读多映射抛光算法迭代修订 scaffold 序列。
-
-    参数:
-        scaffolds: 每项含 "name" 与 "sequence" 的字典列表（输出同步更新 "length"）。
-        sr_r1: 短读 R1 FASTQ（支持 .gz）。
-        sr_r2: 可选短读 R2 FASTQ（支持 .gz），为空时按单端模式运行。
-        threads: minimap2 线程数。
-        max_secondary: minimap2 -N 次级比对上限。
-        min_depth: 修订最小有效加权深度。
-        min_alt_frac: 修订最小等位支持占比。
-        max_rounds: 最大抛光轮次（某轮编辑数为 0 时提前收敛）。
-        logger_fn: 可选日志回调。
+    优先通过 OS 匿名管道对接 C++20 原生 --polypolish-sam 引擎，不可用时回退 Python 实现。
     """
     t0 = time.time()
     log: Callable[[str], None] = logger_fn if logger_fn is not None else logger.info
@@ -1019,46 +1364,28 @@ def polish_scaffolds_polypolish(
             "elapsed_s": round(time.time() - t0, 3),
         }
 
-    current_scaffolds: List[Dict[str, Any]] = []
-    for idx, s in enumerate(scaffolds):
-        item = dict(s)
-        name = str(item.get("name") or item.get("id") or f"scaffold_{idx + 1}")
-        seq = str(item.get("sequence") or "").upper()
-        item["name"] = name
-        item["sequence"] = seq
-        item["length"] = len(seq)
-        current_scaffolds.append(item)
-
+    current_scaffolds = _init_polypolish_scaffolds(scaffolds)
     if not sr_r1 or not os.path.exists(sr_r1):
         return _run_bayesian_fallback(
-            current_scaffolds,
-            sr_r1,
-            sr_r2,
-            threads=threads,
-            min_depth=min_depth,
-            t0=t0,
-            reason="sr_r1 不存在或为空",
-            log=log,
+            current_scaffolds, sr_r1, sr_r2, threads=threads, min_depth=min_depth,
+            t0=t0, reason="sr_r1 不存在或为空", log=log,
         )
 
     mm2_cmd, use_wsl = resolve_tool_runner("minimap2")
     if not mm2_cmd:
         return _run_bayesian_fallback(
-            current_scaffolds,
-            sr_r1,
-            sr_r2,
-            threads=threads,
-            min_depth=min_depth,
-            t0=t0,
-            reason="未检测到可用 minimap2",
-            log=log,
+            current_scaffolds, sr_r1, sr_r2, threads=threads, min_depth=min_depth,
+            t0=t0, reason="未检测到可用 minimap2", log=log,
         )
 
+    cxx_cmd_prefix, _cxx_bin_path, cxx_use_wsl = build_native_engine_cmd("ngcs_cxx_engine")
+    cxx_available = bool(cxx_cmd_prefix)
     is_paired = bool(sr_r2 and os.path.exists(sr_r2))
     if sr_r2 and not is_paired:
         log(f"[PolypolishLite] 未找到 sr_r2 ({sr_r2})，切换为单端模式")
 
     work_dir = ""
+    cxx_work_dir = ""
     rounds_run = 0
     total_snps = 0
     total_indels = 0
@@ -1066,147 +1393,93 @@ def polish_scaffolds_polypolish(
     effective_rounds = max(1, int(max_rounds))
     n_threads = max(1, int(threads))
     n_secondary = max(1, int(max_secondary))
+    engine_used = "polypolish_lite"
+    has_circular = any(bool(s.get("circular")) and s["length"] >= 2 for s in current_scaffolds)
 
     try:
         work_dir = make_task_temp_dir("ngcs_polypolish", use_wsl=use_wsl)
-        fq1_exec = _prepare_fastq_exec_path(sr_r1, work_dir, "sr_r1", use_wsl=use_wsl)
-        fq2_exec = (
-            _prepare_fastq_exec_path(sr_r2, work_dir, "sr_r2", use_wsl=use_wsl)
-            if (is_paired and sr_r2)
-            else None
+        cxx_work_dir = (
+            make_task_temp_dir("ngcs_polypolish_cxx", use_wsl=cxx_use_wsl)
+            if (cxx_available and cxx_use_wsl != use_wsl)
+            else work_dir
         )
+        fq1_exec = _prepare_fastq_exec_path(sr_r1, work_dir, "sr_r1", use_wsl=use_wsl)
+        fq2_exec = _prepare_fastq_exec_path(sr_r2, work_dir, "sr_r2", use_wsl=use_wsl) if (is_paired and sr_r2) else None
 
         for round_idx in range(1, effective_rounds + 1):
+            rot_shifts = {
+                s["name"]: s["length"] // 2
+                for s in current_scaffolds
+                if round_idx % 2 == 0 and s.get("circular") and s["length"] >= 2
+            }
             ref_path = f"{work_dir}/ref_r{round_idx}.fasta" if use_wsl else os.path.join(work_dir, f"ref_r{round_idx}.fasta")
-            _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl)
+            _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts)
 
-            cmd = [
-                *mm2_cmd,
-                "-a",
-                "-x",
-                "sr",
-                "--secondary=yes",
-                "-N",
-                str(n_secondary),
-                "-t",
-                str(n_threads),
-                ref_path,
-                fq1_exec,
+            mm2_full_cmd = [
+                *mm2_cmd, "-a", "-x", "sr", "--secondary=yes", "-N", str(n_secondary),
+                "-p", "0.5", "-t", str(n_threads), ref_path, fq1_exec,
             ]
             if fq2_exec:
-                cmd.append(fq2_exec)
+                mm2_full_cmd.append(fq2_exec)
 
-            pileups: Dict[str, _ScaffoldPileup] = {
-                s["name"]: _ScaffoldPileup(s["sequence"])
-                for s in current_scaffolds
-                if s["length"] > 0
-            }
-
-            proc = popen_process(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1048576,
-            )
-            rc = -1
-            stream_finished = False
-            try:
-                stdout_stream = proc.stdout if proc.stdout is not None else ()
-                res_meta: Dict[str, int] = {}
-                _ingest_sam_stream(
-                    stdout_stream,
-                    pileups,
-                    is_paired=is_paired,
-                    max_insert_size=max_insert_size,
-                    use_nm_weighting=use_nm_weighting,
-                    resolved_out=res_meta,
+            cxx_out: Optional[Tuple[int, int, Optional[int]]] = None
+            if cxx_available and cxx_cmd_prefix:
+                cxx_out = _try_cxx_polypolish_round(
+                    current_scaffolds, mm2_full_cmd, cxx_cmd_prefix,
+                    round_idx=round_idx, ref_path=ref_path, use_wsl=use_wsl,
+                    cxx_work_dir=cxx_work_dir, cxx_use_wsl=cxx_use_wsl,
+                    rot_shifts=rot_shifts, is_paired=is_paired, min_depth=min_depth,
+                    min_alt_frac=min_alt_frac, max_insert_size=max_insert_size,
+                    n_threads=n_threads, log=log,
                 )
-                stream_finished = True
-                if "max_insert_size" in res_meta:
-                    resolved_max_ins = res_meta["max_insert_size"]
-            finally:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if not stream_finished and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        rc = proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        rc = proc.wait()
-                else:
-                    try:
-                        rc = proc.wait(timeout=300)
-                    except subprocess.TimeoutExpired:
-                        proc.terminate()
-                        try:
-                            rc = proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            rc = proc.wait()
+                if cxx_out is None:
+                    cxx_available = False
+                    log("[PolypolishLite] C++20 原生管道不可用或不支持 --polypolish-sam，回退 Python 实现")
 
-            if rc != 0:
-                if round_idx == 1 and (total_snps + total_indels) == 0:
-                    return _run_bayesian_fallback(
-                        current_scaffolds,
-                        sr_r1,
-                        sr_r2,
-                        threads=threads,
-                        min_depth=min_depth,
-                        t0=t0,
-                        reason=f"minimap2 第 1 轮异常退出 (rc={rc})",
-                        log=log,
-                    )
-                log(f"[PolypolishLite] minimap2 第 {round_idx} 轮异常退出 (rc={rc})，保留上一轮结果")
-                break
-
-            round_snps = 0
-            round_indels = 0
-            for s in current_scaffolds:
-                pileup = pileups.get(s["name"])
-                if pileup is None:
-                    continue
-                new_seq, n_snp, n_indel = _apply_pileup_edits(
-                    pileup,
-                    min_depth=min_depth,
-                    min_alt_frac=min_alt_frac,
+            if cxx_out is not None:
+                round_snps, round_indels, ins_opt = cxx_out
+                if ins_opt:
+                    resolved_max_ins = ins_opt
+                engine_used = "polypolish_cxx"
+            else:
+                rc, round_snps, round_indels, ins_opt = _run_python_polypolish_round(
+                    current_scaffolds, mm2_full_cmd, rot_shifts=rot_shifts,
+                    is_paired=is_paired, min_depth=min_depth, min_alt_frac=min_alt_frac,
+                    max_insert_size=max_insert_size, use_nm_weighting=use_nm_weighting,
                 )
-                if n_snp or n_indel:
-                    s["sequence"] = new_seq
-                    s["length"] = len(new_seq)
-                    round_snps += n_snp
-                    round_indels += n_indel
+                if ins_opt:
+                    resolved_max_ins = ins_opt
+                if rc != 0:
+                    if round_idx == 1 and (total_snps + total_indels) == 0:
+                        return _run_bayesian_fallback(
+                            current_scaffolds, sr_r1, sr_r2, threads=threads, min_depth=min_depth,
+                            t0=t0, reason=f"minimap2 第 1 轮异常退出 (rc={rc})", log=log,
+                        )
+                    log(f"[PolypolishLite] minimap2 第 {round_idx} 轮异常退出 (rc={rc})，保留上一轮结果")
+                    break
 
             rounds_run = round_idx
             total_snps += round_snps
             total_indels += round_indels
             round_edits = round_snps + round_indels
-            log(
-                f"[PolypolishLite] 第 {round_idx}/{effective_rounds} 轮: "
-                f"SNP={round_snps}, Indel={round_indels}, 合计={round_edits}"
-            )
-            if round_edits == 0:
+            log(f"[PolypolishLite] 第 {round_idx}/{effective_rounds} 轮 ({engine_used}): SNP={round_snps}, Indel={round_indels}, 合计={round_edits}")
+            if round_edits == 0 and not (has_circular and round_idx == 1 and effective_rounds >= 2):
                 break
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if rounds_run == 0:
             return _run_bayesian_fallback(
-                current_scaffolds,
-                sr_r1,
-                sr_r2,
-                threads=threads,
-                min_depth=min_depth,
-                t0=t0,
-                reason=f"执行异常: {exc}",
-                log=log,
+                current_scaffolds, sr_r1, sr_r2, threads=threads, min_depth=min_depth,
+                t0=t0, reason=f"执行异常: {exc}", log=log,
             )
         log(f"[PolypolishLite] 第 {rounds_run + 1} 轮异常，保留已有结果: {exc}")
     finally:
+        if cxx_work_dir and cxx_work_dir != work_dir:
+            remove_task_temp_dir(cxx_work_dir, use_wsl=cxx_use_wsl)
         if work_dir:
             remove_task_temp_dir(work_dir, use_wsl=use_wsl)
 
-    stats = {
-        "engine": "polypolish_lite",
+    return current_scaffolds, {
+        "engine": engine_used,
         "rounds_run": rounds_run,
         "snps_fixed": total_snps,
         "indels_fixed": total_indels,
@@ -1215,4 +1488,3 @@ def polish_scaffolds_polypolish(
         "fallback_used": False,
         "elapsed_s": round(time.time() - t0, 3),
     }
-    return current_scaffolds, stats

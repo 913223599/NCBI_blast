@@ -1,7 +1,7 @@
 // -*- coding: utf-8 -*-
 // NGCS v2 Compact 2-bit K-mer Encoding & SplitMix64 Hashing
 // Pure standard C++20, compatible with GCC / Clang / MSVC
-// Supports: uint64_t (k <= 32), uint128_kmer (k <= 64), uint256_kmer (k <= 128), uint512_kmer (k <= 256)
+// Supports: uint64_t (k <= 32), uint128_kmer (k <= 64), uint192_kmer (k <= 96), uint256_kmer (k <= 128), uint512_kmer (k <= 256)
 #ifndef NGCS_COMPACT_KMER_V2_HPP
 #define NGCS_COMPACT_KMER_V2_HPP
 
@@ -108,6 +108,32 @@ struct uint128_kmer {
     }
 };
 
+// Portable 192-bit k-mer type (little-endian: w[0] lowest, w[2] highest), supports k <= 96
+struct uint192_kmer {
+    uint64_t w[3] = {0, 0, 0};
+
+    constexpr uint192_kmer() noexcept = default;
+    constexpr uint192_kmer(uint64_t w0) noexcept : w{w0, 0, 0} {}
+    constexpr uint192_kmer(uint64_t w0, uint64_t w1, uint64_t w2) noexcept
+        : w{w0, w1, w2} {}
+
+    constexpr bool operator==(const uint192_kmer& o) const noexcept {
+        return w[0] == o.w[0] && w[1] == o.w[1] && w[2] == o.w[2];
+    }
+    constexpr bool operator!=(const uint192_kmer& o) const noexcept {
+        return !(*this == o);
+    }
+    constexpr bool operator<(const uint192_kmer& o) const noexcept {
+        if (w[2] != o.w[2]) return w[2] < o.w[2];
+        if (w[1] != o.w[1]) return w[1] < o.w[1];
+        return w[0] < o.w[0];
+    }
+    constexpr uint8_t low_base() const noexcept {
+        return static_cast<uint8_t>(w[0] & 3ULL);
+    }
+};
+static_assert(sizeof(uint192_kmer) == 24, "uint192_kmer must be 24 bytes");
+
 // Portable 256-bit k-mer type (little-endian: w[0] lowest, w[3] highest), supports k <= 128
 struct uint256_kmer {
     uint64_t w[4] = {0, 0, 0, 0};
@@ -190,6 +216,57 @@ inline uint128_kmer reverse_complement_128(const uint128_kmer& val, int k) noexc
     rev = shr_128(rev, 128 - 2 * k);
     uint128_kmer m = mask_128(k);
     return {(~rev.lo) & m.lo, (~rev.hi) & m.hi};
+}
+
+inline uint192_kmer mask_192(int k) noexcept {
+    uint192_kmer m;
+    int bits = 2 * k;
+    for (int i = 0; i < 3; ++i) {
+        if (bits <= 0) {
+            m.w[i] = 0ULL;
+        } else if (bits >= 64) {
+            m.w[i] = ~0ULL;
+            bits -= 64;
+        } else {
+            m.w[i] = (1ULL << bits) - 1ULL;
+            bits = 0;
+        }
+    }
+    return m;
+}
+
+inline uint192_kmer shr_192(const uint192_kmer& v, int shift) noexcept {
+    uint192_kmer r;
+    if (shift <= 0) return v;
+    if (shift >= 192) return r;
+    const int word_shift = shift >> 6;
+    const int bit_shift = shift & 63;
+    for (int i = 0; i < 3; ++i) {
+        const int src = i + word_shift;
+        if (src < 3) {
+            uint64_t val = v.w[src] >> bit_shift;
+            if (bit_shift > 0 && src + 1 < 3) {
+                val |= (v.w[src + 1] << (64 - bit_shift));
+            }
+            r.w[i] = val;
+        }
+    }
+    return r;
+}
+
+inline uint192_kmer reverse_complement_192(const uint192_kmer& val, int k) noexcept {
+    if (k <= 0) return uint192_kmer{};
+    uint192_kmer rev{
+        bit_reverse_2bit_64(val.w[2]),
+        bit_reverse_2bit_64(val.w[1]),
+        bit_reverse_2bit_64(val.w[0])
+    };
+    rev = shr_192(rev, 192 - 2 * k);
+    const uint192_kmer m = mask_192(k);
+    rev.w[0] = (~rev.w[0]) & m.w[0];
+    rev.w[1] = (~rev.w[1]) & m.w[1];
+    rev.w[2] = (~rev.w[2]) & m.w[2];
+    return rev;
 }
 
 inline uint256_kmer mask_256(int k) noexcept {
@@ -309,6 +386,17 @@ template <>
 struct KmerHasher<uint128_kmer> {
     inline uint64_t operator()(const uint128_kmer& k) const noexcept {
         return splitmix64(k.lo ^ (k.hi * 0x517cc1b727220a95ULL + 0x9e3779b97f4a7c15ULL));
+    }
+};
+
+template <>
+struct KmerHasher<uint192_kmer> {
+    inline uint64_t operator()(const uint192_kmer& k) const noexcept {
+        // Single splitmix64 finalizer after per-word odd-multiplier folding
+        const uint64_t folded = k.w[0]
+            ^ (k.w[1] * 0x517cc1b727220a95ULL + 0x9e3779b97f4a7c15ULL)
+            ^ (k.w[2] * 0x94d049bb133111ebULL + 0x2545f4914f6cdd1dULL);
+        return splitmix64(folded);
     }
 };
 
@@ -510,6 +598,126 @@ public:
             s[static_cast<size_t>(i)] = bit2_to_char(km.low_base());
             km.lo = (km.lo >> 2) | (km.hi << 62);
             km.hi >>= 2;
+        }
+        return s;
+    }
+};
+
+template <>
+class KmerCodec<uint192_kmer> {
+public:
+    static constexpr int MAX_K = 96;
+    int k;
+    uint192_kmer mask;
+    uint192_kmer mask_k1;
+    int top_bit_shift = 0;
+    std::array<uint64_t, 3> top_sel{};
+
+    explicit KmerCodec(int k_len) : k(k_len), mask(mask_192(k_len)), mask_k1(mask_192(k_len - 1)) {
+        if (k < 1 || k > MAX_K) throw std::invalid_argument("uint192_kmer k must be in [1, 96]");
+        const int p = 2 * (k - 1);
+        top_bit_shift = p & 63;
+        top_sel[static_cast<size_t>(p >> 6)] = ~0ULL;
+    }
+
+    inline uint192_kmer zero() const noexcept { return uint192_kmer{}; }
+
+    inline uint192_kmer shift_left(const uint192_kmer& km, uint8_t next_base) const noexcept {
+        uint192_kmer r;
+        r.w[2] = ((km.w[2] << 2) | (km.w[1] >> 62)) & mask.w[2];
+        r.w[1] = ((km.w[1] << 2) | (km.w[0] >> 62)) & mask.w[1];
+        r.w[0] = ((km.w[0] << 2) | (next_base & 3ULL)) & mask.w[0];
+        return r;
+    }
+
+    inline uint192_kmer shift_right(const uint192_kmer& km, uint8_t prev_base) const noexcept {
+        const uint64_t ins = static_cast<uint64_t>(prev_base & 3u) << top_bit_shift;
+        uint192_kmer r;
+        r.w[0] = (((km.w[0] >> 2) | (km.w[1] << 62)) | (ins & top_sel[0])) & mask.w[0];
+        r.w[1] = (((km.w[1] >> 2) | (km.w[2] << 62)) | (ins & top_sel[1])) & mask.w[1];
+        r.w[2] = ((km.w[2] >> 2) | (ins & top_sel[2])) & mask.w[2];
+        return r;
+    }
+
+    inline void shift_left_pair(uint192_kmer& fwd, uint192_kmer& rc, uint8_t next_base) const noexcept {
+        fwd = shift_left(fwd, next_base);
+        rc = shift_right(rc, static_cast<uint8_t>((next_base & 3u) ^ 3u));
+    }
+
+    inline uint192_kmer prefix_k1(const uint192_kmer& km) const noexcept {
+        return {
+            (km.w[0] >> 2) | (km.w[1] << 62),
+            (km.w[1] >> 2) | (km.w[2] << 62),
+            (km.w[2] >> 2)
+        };
+    }
+
+    inline uint192_kmer suffix_k1(const uint192_kmer& km) const noexcept {
+        return {
+            km.w[0] & mask_k1.w[0],
+            km.w[1] & mask_k1.w[1],
+            km.w[2] & mask_k1.w[2]
+        };
+    }
+
+    inline uint8_t first_base(const uint192_kmer& km) const noexcept {
+        const int p = 2 * (k - 1);
+        const int wi = p >> 6;
+        const int bs = p & 63;
+        const uint64_t word = (wi == 0) ? km.w[0] : ((wi == 1) ? km.w[1] : km.w[2]);
+        return static_cast<uint8_t>((word >> bs) & 3ULL);
+    }
+
+    inline uint8_t first_base_k1(const uint192_kmer& k1) const noexcept {
+        if (k < 2) return 0u;
+        const int p = 2 * (k - 2);
+        const int wi = p >> 6;
+        const int bs = p & 63;
+        const uint64_t word = (wi == 0) ? k1.w[0] : ((wi == 1) ? k1.w[1] : k1.w[2]);
+        return static_cast<uint8_t>((word >> bs) & 3ULL);
+    }
+
+    inline uint8_t last_base(const uint192_kmer& km) const noexcept {
+        return km.low_base();
+    }
+
+    inline uint192_kmer rev_comp(const uint192_kmer& km) const noexcept {
+        return reverse_complement_192(km, k);
+    }
+
+    inline uint192_kmer rev_comp_k1(const uint192_kmer& k1) const noexcept {
+        return reverse_complement_192(k1, k - 1);
+    }
+
+    inline uint192_kmer canonical(const uint192_kmer& km) const noexcept {
+        const uint192_kmer rc = rev_comp(km);
+        return (km < rc) ? km : rc;
+    }
+
+    inline uint192_kmer canonical_k1(const uint192_kmer& k1) const noexcept {
+        const uint192_kmer rc = rev_comp_k1(k1);
+        return (k1 < rc) ? k1 : rc;
+    }
+
+    inline bool encode(std::string_view s, size_t start, uint192_kmer& out) const noexcept {
+        if (start + static_cast<size_t>(k) > s.size()) return false;
+        uint192_kmer v;
+        for (int i = 0; i < k; ++i) {
+            const uint8_t b = char_to_2bit(s[start + static_cast<size_t>(i)]);
+            if (b == 0xFF) return false;
+            v = shift_left(v, b);
+        }
+        out = v;
+        return true;
+    }
+
+    std::string decode(uint192_kmer km) const {
+        std::string s(static_cast<size_t>(k), 'A');
+        for (int i = k - 1; i >= 0; --i) {
+            s[static_cast<size_t>(i)] = bit2_to_char(km.low_base());
+            km.w[0] = (km.w[0] >> 2) | (km.w[1] << 62);
+            km.w[1] = (km.w[1] >> 2) | (km.w[2] << 62);
+            km.w[2] = (km.w[2] >> 2);
         }
         return s;
     }

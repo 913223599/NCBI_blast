@@ -375,6 +375,29 @@ def _count_hp_bases_in_cigar(
     return active_counts
 
 
+def _left_align_indel(ref_seq: str, pos: int, seq: str, is_del: bool) -> Tuple[int, str]:
+    """
+    将插入或缺失左移至最左等价参考坐标，使正负链错位报告的等价短 Indel 精确合并。
+    - 插入 (is_del=False)：当待插序列末碱基等于参考前一位碱基时，循环右旋并左移坐标。
+    - 缺失 (is_del=True)：当待删参考区末碱基等于其前一位碱基时，左移坐标并同步更新缺失序列。
+    """
+    n_ref = len(ref_seq)
+    if not seq or n_ref == 0:
+        return pos, seq
+    if not is_del:
+        cur_pos = pos
+        cur_seq = seq
+        while cur_pos > 0 and cur_pos <= n_ref and cur_seq[-1] == ref_seq[cur_pos - 1]:
+            cur_seq = cur_seq[-1] + cur_seq[:-1]
+            cur_pos -= 1
+        return cur_pos, cur_seq
+    del_len = len(seq)
+    cur_pos = pos
+    while cur_pos > 0 and cur_pos + del_len - 1 < n_ref and ref_seq[cur_pos + del_len - 1] == ref_seq[cur_pos - 1]:
+        cur_pos -= 1
+    return cur_pos, ref_seq[cur_pos:cur_pos + del_len]
+
+
 def _record_hp_in_match_op(
     runs: List[Tuple[int, int, str, int]],
     r_ptr: int,
@@ -390,6 +413,7 @@ def _record_hp_in_match_op(
     active_counts: Dict[int, int],
     active_w_sum: Dict[int, float],
     active_w_n: Dict[int, int],
+    active_has_sub: Optional[Set[int]] = None,
 ) -> None:
     k = r_ptr
     while k < hi_idx and runs[k][0] < op_ref_end:
@@ -399,11 +423,17 @@ def _record_hp_in_match_op(
             qe = cur_q + (min(re_pos, op_ref_end) - cur_ref)
             seg = q_upper[qs:qe]
             if seg:
-                active_counts[k] = active_counts.get(k, 0) + seg.count(rbase)
-                if has_qual:
-                    qw = _mean_qual_weight(q_qual, qs, qe)
-                    active_w_sum[k] = active_w_sum.get(k, 0.0) + qw
-                    active_w_n[k] = active_w_n.get(k, 0) + 1
+                rbase_cnt = seg.count(rbase)
+                if rbase_cnt < len(seg):
+                    # 比对段内出现非目标碱基属于替换（SNP），不得误计为同聚物缩短
+                    if active_has_sub is not None:
+                        active_has_sub.add(k)
+                else:
+                    active_counts[k] = active_counts.get(k, 0) + rbase_cnt
+                    if has_qual:
+                        qw = _mean_qual_weight(q_qual, qs, qe)
+                        active_w_sum[k] = active_w_sum.get(k, 0.0) + qw
+                        active_w_n[k] = active_w_n.get(k, 0) + 1
         k += 1
 
 
@@ -419,11 +449,12 @@ def _record_snp_in_match_op(
     eff_cnt: int,
     inner_lo: int,
     inner_hi: int,
-    hp_mask: bytearray,
+    hp_mask: Optional[bytearray],
     snp_obs: Dict[int, List[float]],
 ) -> None:
     if op == "M" and q_upper[cur_q:cur_q + eff_cnt] == draft_seq[cur_ref:op_ref_end]:
         return
+    del hp_mask
     s_off = max(0, inner_lo - cur_ref)
     e_off = min(eff_cnt, inner_hi - cur_ref)
     q_len = len(q_upper)
@@ -431,8 +462,6 @@ def _record_snp_in_match_op(
         if cur_q + off >= q_len:
             break
         pos = cur_ref + off
-        if hp_mask[pos]:
-            continue
         qb = q_upper[cur_q + off]
         rb = draft_seq[pos]
         if qb == rb or rb not in _VALID_BASES:
@@ -469,6 +498,7 @@ def _record_ins_op(
     active_w_sum: Dict[int, float],
     active_w_n: Dict[int, int],
 ) -> None:
+    del hp_mask
     ins_seg = q_upper[cur_q:cur_q + cnt]
     k = r_ptr
     while k < hi_idx and runs[k][0] <= cur_ref:
@@ -483,16 +513,15 @@ def _record_ins_op(
             break
         k += 1
 
-    if not (enable_short_indel and indel_obs is not None and hp_mask is not None):
+    if not (enable_short_indel and indel_obs is not None):
         return
     if not (1 <= cnt <= max_short_indel_len and inner_lo <= cur_ref <= inner_hi and 0 <= cur_ref < len(draft_seq)):
         return
     if not ins_seg or not all(b in _VALID_BASES for b in ins_seg):
         return
-    if _is_hp_adjacent_indel(draft_seq, hp_mask, cur_ref, cur_ref, ins_seg):
-        return
+    norm_pos, norm_ins = _left_align_indel(draft_seq, cur_ref, ins_seg, is_del=False)
     iw = _mean_qual_weight(q_qual, cur_q, cur_q + cnt) if has_qual else 1.0
-    key = (cur_ref, cur_ref, ins_seg)
+    key = (norm_pos, norm_pos, norm_ins)
     rec = indel_obs.get(key)
     if rec is None:
         indel_obs[key] = [1.0, iw]
@@ -516,26 +545,27 @@ def _record_del_op(
     del_site_cnt: Optional[Dict[int, int]],
     del_site_w: Optional[Dict[int, float]],
 ) -> None:
-    if indel_obs is None or hp_mask is None or del_site_cnt is None or del_site_w is None:
+    del hp_mask
+    if indel_obs is None or del_site_cnt is None or del_site_w is None:
         return
     if not (1 <= cnt <= max_short_indel_len and cur_ref >= inner_lo and cur_ref + cnt <= inner_hi):
         return
     if not (0 <= cur_ref and cur_ref + cnt <= len(draft_seq)):
         return
-    if _is_hp_adjacent_indel(draft_seq, hp_mask, cur_ref, cur_ref + cnt, ""):
-        return
+    norm_pos, norm_del = _left_align_indel(draft_seq, cur_ref, draft_seq[cur_ref:cur_ref + cnt], is_del=True)
+    norm_len = len(norm_del)
     if has_qual:
         dw = _mean_qual_weight(q_qual, max(0, cur_q - 1), min(len(q_qual), cur_q + 1))
     else:
         dw = 1.0
-    key = (cur_ref, cur_ref + cnt, "")
+    key = (norm_pos, norm_pos + norm_len, "")
     rec = indel_obs.get(key)
     if rec is None:
         indel_obs[key] = [1.0, dw]
     else:
         rec[0] += 1.0
         rec[1] += dw
-    for p in range(cur_ref, cur_ref + cnt):
+    for p in range(norm_pos, norm_pos + norm_len):
         del_site_cnt[p] = del_site_cnt.get(p, 0) + 1
         del_site_w[p] = del_site_w.get(p, 0.0) + dw
 
@@ -565,9 +595,9 @@ def _accumulate_read_cigar_stats(
 ) -> Tuple[Dict[int, int], Dict[int, float], Dict[int, int]]:
     """
     单遍扫描一条读段的 CIGAR 操作，同步收集：
-    - 同聚物观测长度与权重累计
-    - 非同聚物覆盖差分（O(1)/op）
-    - 稀疏 SNP 错配权重与短 Indel 观测
+    - 同聚物观测长度与权重累计（含完整跨越缺失的 0 长度观测）
+    - 逐位覆盖差分（O(1)/op）
+    - 稀疏 SNP 错配权重与最左对齐短 Indel 观测
     """
     n_ref = len(draft_seq)
     has_qual = bool(q_qual) and q_qual != "*" and len(q_qual) == len(q_upper)
@@ -577,6 +607,7 @@ def _accumulate_read_cigar_stats(
     active_counts: Dict[int, int] = {}
     active_w_sum: Dict[int, float] = {}
     active_w_n: Dict[int, int] = {}
+    active_has_sub: Set[int] = set()
     track_sites = (enable_snp or enable_short_indel) and diff_cnt is not None and diff_w is not None
     inner_lo = aln_start + flank
     inner_hi = aln_end - flank
@@ -605,8 +636,9 @@ def _accumulate_read_cigar_stats(
                     _record_hp_in_match_op(
                         runs, r_ptr, hi_idx, cur_ref, op_ref_end, cur_q, inner_lo, inner_hi,
                         q_upper, q_qual, has_qual, active_counts, active_w_sum, active_w_n,
+                        active_has_sub=active_has_sub,
                     )
-                if enable_snp and snp_obs is not None and hp_mask is not None and op in ("X", "M"):
+                if enable_snp and snp_obs is not None and op in ("X", "M"):
                     _record_snp_in_match_op(
                         op, draft_seq, q_upper, q_qual, has_qual, cur_ref, op_ref_end, cur_q,
                         eff_cnt, inner_lo, inner_hi, hp_mask, snp_obs,
@@ -621,12 +653,33 @@ def _accumulate_read_cigar_stats(
             )
             cur_q += cnt
         elif op in ("D", "N"):
-            if op == "D" and enable_short_indel:
-                _record_del_op(
-                    cnt, cur_ref, cur_q, inner_lo, inner_hi, draft_seq, q_qual, has_qual,
-                    hp_mask, max_short_indel_len, indel_obs, del_site_cnt, del_site_w,
-                )
+            if op == "D":
+                op_ref_end = min(n_ref, cur_ref + cnt)
+                if r_ptr < hi_idx:
+                    k = r_ptr
+                    while k < hi_idx and runs[k][0] < op_ref_end:
+                        rs, re_pos, _rbase, _rlen = runs[k]
+                        # 缺失完整跨越整个同聚物 run 时显式记入长度 0 观测，修复分母缺失导致的假插入偏倚
+                        if cur_ref <= rs and re_pos <= op_ref_end and rs >= inner_lo and re_pos <= inner_hi:
+                            if k not in active_counts:
+                                active_counts[k] = 0
+                                if has_qual:
+                                    qw = _mean_qual_weight(q_qual, max(0, cur_q - 1), min(len(q_qual), cur_q + 1))
+                                    active_w_sum[k] = active_w_sum.get(k, 0.0) + qw
+                                    active_w_n[k] = active_w_n.get(k, 0) + 1
+                        k += 1
+                if enable_short_indel:
+                    _record_del_op(
+                        cnt, cur_ref, cur_q, inner_lo, inner_hi, draft_seq, q_qual, has_qual,
+                        hp_mask, max_short_indel_len, indel_obs, del_site_cnt, del_site_w,
+                    )
             cur_ref += cnt
+
+    if active_has_sub:
+        for r_idx in active_has_sub:
+            active_counts.pop(r_idx, None)
+            active_w_sum.pop(r_idx, None)
+            active_w_n.pop(r_idx, None)
 
     return active_counts, active_w_sum, active_w_n
 
@@ -641,7 +694,10 @@ def _counter_best_key(cnt_map: Dict[int, float]) -> Tuple[int, float]:
     return best_k, best_v
 
 
-def _select_hp_edits(
+_EDIT_KIND_PRIORITY: Dict[str, int] = {"snp": 2, "indel": 1, "hp": 0}
+
+
+def _select_hp_edits_scored(
     runs: List[Tuple[int, int, str, int]],
     fwd_obs: List[collections.Counter],
     rev_obs: List[collections.Counter],
@@ -651,8 +707,8 @@ def _select_hp_edits(
     min_margin: int,
     fwd_cnts: Optional[List[collections.Counter]] = None,
     rev_cnts: Optional[List[collections.Counter]] = None,
-) -> List[Tuple[int, int, str]]:
-    edits: List[Tuple[int, int, str]] = []
+) -> List[Tuple[int, int, str, float, float, str]]:
+    edits: List[Tuple[int, int, str, float, float, str]] = []
     use_separate_cnts = fwd_cnts is not None and rev_cnts is not None
     for r_idx, (rs, re_pos, rbase, rlen) in enumerate(runs):
         fw, rw = fwd_obs[r_idx], rev_obs[r_idx]
@@ -676,7 +732,9 @@ def _select_hp_edits(
         for k, v in rw.items():
             merged_w[k] = merged_w.get(k, 0.0) + float(v)
         best_len, best_w = _counter_best_key(merged_w)
-        if best_len < 0 or best_len == rlen or abs(best_len - rlen) > max(2, rlen // 2):
+        if best_len < 0 or best_len == rlen:
+            continue
+        if best_len > 0 and abs(best_len - rlen) > max(2, rlen // 2):
             continue
 
         merged_cnt_best = int(fc.get(best_len, 0) + rc.get(best_len, 0))
@@ -690,7 +748,13 @@ def _select_hp_edits(
 
         fwd_best, _ = _counter_best_key(fw)
         rev_best, _ = _counter_best_key(rw)
-        if rlen == 2:
+        if best_len == 0:
+            # 完整删除整个同聚物 run 须具备双链一致高置信支持，防止局部比对抖动误删
+            if n_fwd < min_strand_cov or n_rev < min_strand_cov:
+                continue
+            if fwd_best != 0 or rev_best != 0 or ratio < 0.75:
+                continue
+        elif rlen == 2:
             # 短同聚物（2-mer）要求更严格的双链一致支持以压低误报
             req_strand = max(min_strand_cov, 3)
             if n_fwd < req_strand or n_rev < req_strand:
@@ -702,11 +766,29 @@ def _select_hp_edits(
                 continue
         elif total_cnt < 15 or ratio < 0.75:
             continue
-        edits.append((rs, re_pos, rbase * best_len))
+        edits.append((rs, re_pos, rbase * best_len, best_w, ratio, "hp"))
     return edits
 
 
-def _select_snp_edits(
+def _select_hp_edits(
+    runs: List[Tuple[int, int, str, int]],
+    fwd_obs: List[collections.Counter],
+    rev_obs: List[collections.Counter],
+    min_total_cov: int,
+    min_strand_cov: int,
+    min_majority_ratio: float,
+    min_margin: int,
+    fwd_cnts: Optional[List[collections.Counter]] = None,
+    rev_cnts: Optional[List[collections.Counter]] = None,
+) -> List[Tuple[int, int, str]]:
+    scored = _select_hp_edits_scored(
+        runs, fwd_obs, rev_obs, min_total_cov, min_strand_cov,
+        min_majority_ratio, min_margin, fwd_cnts=fwd_cnts, rev_cnts=rev_cnts,
+    )
+    return [(s, e, repl) for s, e, repl, _w, _r, _k in scored]
+
+
+def _select_snp_edits_scored(
     draft_seq: str,
     fwd_cov_cnt: array.array,
     rev_cov_cnt: array.array,
@@ -717,8 +799,8 @@ def _select_snp_edits(
     min_strand_cov: int,
     min_total_cov: int,
     min_ratio: float,
-) -> List[Tuple[int, int, str]]:
-    edits: List[Tuple[int, int, str]] = []
+) -> List[Tuple[int, int, str, float, float, str]]:
+    edits: List[Tuple[int, int, str, float, float, str]] = []
     candidate_positions = sorted(set(snp_fwd.keys()) | set(snp_rev.keys()))
     n_ref = len(draft_seq)
     for pos in candidate_positions:
@@ -756,7 +838,8 @@ def _select_snp_edits(
                 best_idx = b_idx
         if best_idx < 0:
             continue
-        if (best_alt_w / tot_w) < min_ratio:
+        ratio = best_alt_w / tot_w
+        if ratio < min_ratio:
             continue
 
         # 正负链主碱基均须严格指向同一个替换碱基
@@ -766,11 +849,30 @@ def _select_snp_edits(
             continue
         if r_best_w <= r_ref_w or r_best_w < max(r_alts):
             continue
-        edits.append((pos, pos + 1, _IDX_TO_BASE[best_idx]))
+        edits.append((pos, pos + 1, _IDX_TO_BASE[best_idx], best_alt_w, ratio, "snp"))
     return edits
 
 
-def _select_short_indel_edits(
+def _select_snp_edits(
+    draft_seq: str,
+    fwd_cov_cnt: array.array,
+    rev_cov_cnt: array.array,
+    fwd_cov_w: array.array,
+    rev_cov_w: array.array,
+    snp_fwd: Dict[int, List[float]],
+    snp_rev: Dict[int, List[float]],
+    min_strand_cov: int,
+    min_total_cov: int,
+    min_ratio: float,
+) -> List[Tuple[int, int, str]]:
+    scored = _select_snp_edits_scored(
+        draft_seq, fwd_cov_cnt, rev_cov_cnt, fwd_cov_w, rev_cov_w,
+        snp_fwd, snp_rev, min_strand_cov, min_total_cov, min_ratio,
+    )
+    return [(s, e, repl) for s, e, repl, _w, _r, _k in scored]
+
+
+def _select_short_indel_edits_scored(
     draft_len: int,
     fwd_cov_cnt: array.array,
     rev_cov_cnt: array.array,
@@ -785,11 +887,10 @@ def _select_short_indel_edits(
     min_strand_cov: int,
     min_total_cov: int,
     min_ratio: float,
-    reserved_edits: List[Tuple[int, int, str]],
-) -> List[Tuple[int, int, str]]:
+) -> List[Tuple[int, int, str, float, float, str]]:
     if not indel_fwd or not indel_rev:
         return []
-    candidates: List[Tuple[float, int, int, str]] = []
+    out: List[Tuple[int, int, str, float, float, str]] = []
     common_keys = set(indel_fwd.keys()) & set(indel_rev.keys())
     for key in common_keys:
         s_pos, e_pos, repl = key
@@ -818,23 +919,80 @@ def _select_short_indel_edits(
         if tot_den <= 0.0:
             continue
         tot_w = fw_obs + rw_obs
-        if (tot_w / tot_den) < min_ratio:
+        ratio = tot_w / tot_den
+        if ratio < min_ratio:
             continue
         # 双链均须为该 Indel 提供过半加权一致性支持
         if (fw_obs / f_den) < 0.50 or (rw_obs / r_den) < 0.50:
             continue
-        candidates.append((tot_w, s_pos, e_pos, repl))
+        out.append((s_pos, e_pos, repl, tot_w, ratio, "indel"))
+    return out
 
-    if not candidates:
+
+def _select_short_indel_edits(
+    draft_len: int,
+    fwd_cov_cnt: array.array,
+    rev_cov_cnt: array.array,
+    fwd_cov_w: array.array,
+    rev_cov_w: array.array,
+    indel_fwd: Dict[Tuple[int, int, str], List[float]],
+    indel_rev: Dict[Tuple[int, int, str], List[float]],
+    del_fwd_cnt: Dict[int, int],
+    del_rev_cnt: Dict[int, int],
+    del_fwd_w: Dict[int, float],
+    del_rev_w: Dict[int, float],
+    min_strand_cov: int,
+    min_total_cov: int,
+    min_ratio: float,
+    reserved_edits: List[Tuple[int, int, str]],
+) -> List[Tuple[int, int, str]]:
+    scored = _select_short_indel_edits_scored(
+        draft_len, fwd_cov_cnt, rev_cov_cnt, fwd_cov_w, rev_cov_w,
+        indel_fwd, indel_rev, del_fwd_cnt, del_rev_cnt, del_fwd_w, del_rev_w,
+        min_strand_cov, min_total_cov, min_ratio,
+    )
+    if not scored:
         return []
-    candidates.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+    scored.sort(key=lambda item: (-item[3], item[0], item[1], item[2]))
     accepted: List[Tuple[int, int, str]] = []
     occupied: List[Tuple[int, int]] = [(s, e) for s, e, _ in reserved_edits]
-    for _score, s_pos, e_pos, repl in candidates:
+    for s_pos, e_pos, repl, _w, _r, _k in scored:
         if any(_intervals_overlap(s_pos, e_pos, os_, oe_) for os_, oe_ in occupied):
             continue
         accepted.append((s_pos, e_pos, repl))
         occupied.append((s_pos, e_pos))
+    return accepted
+
+
+def _resolve_conflicting_edits(
+    scored_edits: List[Tuple[int, int, str, float, float, str]],
+) -> List[Tuple[int, int, str]]:
+    """
+    统一按区间解冲突：对所有同聚物、SNP 与短 Indel 候选按置信度（占比分桶）、
+    加权支持度与编辑类型优先级择优应用，防止同聚物伸缩误伤重叠真实 SNP。
+    """
+    if not scored_edits:
+        return []
+    # 将占比按 0.05 分桶以在相近置信度下由加权支持度与类型优先级裁决
+    ranked = sorted(
+        scored_edits,
+        key=lambda item: (
+            -round(item[4] / 0.05),
+            -item[3],
+            -_EDIT_KIND_PRIORITY.get(item[5], 0),
+            item[0],
+            item[1],
+            item[2],
+        ),
+    )
+    accepted: List[Tuple[int, int, str]] = []
+    occupied: List[Tuple[int, int]] = []
+    for s_pos, e_pos, repl, _w, _r, _k in ranked:
+        if any(_intervals_overlap(s_pos, e_pos, os_, oe_) for os_, oe_ in occupied):
+            continue
+        accepted.append((s_pos, e_pos, repl))
+        occupied.append((s_pos, e_pos))
+    accepted.sort(key=lambda item: (item[0], item[1]))
     return accepted
 
 
@@ -965,7 +1123,7 @@ def _calibrate_homopolymers_from_sam_stream(
                 target_w[r_idx][b_cnt] += obs_w
                 target_c[r_idx][b_cnt] += 1
 
-    hp_edits = _select_hp_edits(
+    scored_edits: List[Tuple[int, int, str, float, float, str]] = _select_hp_edits_scored(
         runs,
         fwd_obs,
         rev_obs,
@@ -977,8 +1135,6 @@ def _calibrate_homopolymers_from_sam_stream(
         rev_cnts=rev_cnts,
     )
 
-    snp_edits: List[Tuple[int, int, str]] = []
-    indel_edits: List[Tuple[int, int, str]] = []
     if track_sites and fwd_diff_cnt is not None and rev_diff_cnt is not None and fwd_diff_w is not None and rev_diff_w is not None:
         # 原地前缀和转换差分数组为逐位覆盖，避免拷贝额外大数组
         acc_fc = 0
@@ -996,40 +1152,42 @@ def _calibrate_homopolymers_from_sam_stream(
             rev_diff_w[p] = acc_rw
 
         if enable_snp and (snp_fwd or snp_rev):
-            snp_edits = _select_snp_edits(
-                draft_seq=draft_seq,
-                fwd_cov_cnt=fwd_diff_cnt,
-                rev_cov_cnt=rev_diff_cnt,
-                fwd_cov_w=fwd_diff_w,
-                rev_cov_w=rev_diff_w,
-                snp_fwd=snp_fwd,
-                snp_rev=snp_rev,
-                min_strand_cov=snp_min_strand_cov,
-                min_total_cov=snp_min_total_cov,
-                min_ratio=snp_min_ratio,
+            scored_edits.extend(
+                _select_snp_edits_scored(
+                    draft_seq=draft_seq,
+                    fwd_cov_cnt=fwd_diff_cnt,
+                    rev_cov_cnt=rev_diff_cnt,
+                    fwd_cov_w=fwd_diff_w,
+                    rev_cov_w=rev_diff_w,
+                    snp_fwd=snp_fwd,
+                    snp_rev=snp_rev,
+                    min_strand_cov=snp_min_strand_cov,
+                    min_total_cov=snp_min_total_cov,
+                    min_ratio=snp_min_ratio,
+                )
             )
 
         if enable_short_indel and (indel_fwd or indel_rev):
-            reserved = _merge_non_overlapping_edits([hp_edits, snp_edits])
-            indel_edits = _select_short_indel_edits(
-                draft_len=n_ref,
-                fwd_cov_cnt=fwd_diff_cnt,
-                rev_cov_cnt=rev_diff_cnt,
-                fwd_cov_w=fwd_diff_w,
-                rev_cov_w=rev_diff_w,
-                indel_fwd=indel_fwd,
-                indel_rev=indel_rev,
-                del_fwd_cnt=del_fwd_cnt,
-                del_rev_cnt=del_rev_cnt,
-                del_fwd_w=del_fwd_w,
-                del_rev_w=del_rev_w,
-                min_strand_cov=indel_min_strand_cov,
-                min_total_cov=indel_min_total_cov,
-                min_ratio=indel_min_ratio,
-                reserved_edits=reserved,
+            scored_edits.extend(
+                _select_short_indel_edits_scored(
+                    draft_len=n_ref,
+                    fwd_cov_cnt=fwd_diff_cnt,
+                    rev_cov_cnt=rev_diff_cnt,
+                    fwd_cov_w=fwd_diff_w,
+                    rev_cov_w=rev_diff_w,
+                    indel_fwd=indel_fwd,
+                    indel_rev=indel_rev,
+                    del_fwd_cnt=del_fwd_cnt,
+                    del_rev_cnt=del_rev_cnt,
+                    del_fwd_w=del_fwd_w,
+                    del_rev_w=del_rev_w,
+                    min_strand_cov=indel_min_strand_cov,
+                    min_total_cov=indel_min_total_cov,
+                    min_ratio=indel_min_ratio,
+                )
             )
 
-    edits = _merge_non_overlapping_edits([hp_edits, snp_edits, indel_edits])
+    edits = _resolve_conflicting_edits(scored_edits)
     if not edits:
         return draft_seq, 0
 
@@ -1049,48 +1207,86 @@ def _calibrate_homopolymers_from_sam_stream(
 def _extract_interior_circular_monomer(pol_ext: str, overhang_bp: int, orig_len: int) -> str:
     """
     从带双倍接缝缓冲的环状打磨序列 pol_ext (draft + draft[:overhang_bp]) 中，
-    彻底丢弃最左端/最右端欠打磨的边缘区，仅截取位于绝对内部的精确 1.0x 单倍体环。
+    使用 3 个在安全内部区间等距分布的 200 bp 多锚点探针共线投票定位单体周期，
+    防止单探针落入长重复区（如 rRNA）导致切错位置。
     """
     L_pol = len(pol_ext)
     if L_pol < orig_len + 200 or overhang_bp < 1000:
         return pol_ext[:orig_len]
 
-    # 左端锚点起点 mid 必须远离字符串 0 边界（丢弃左端边缘欠打磨区），
-    # 同时保证其尾部拷贝 mid + orig_len 也远离 pol_ext 右端边界。
-    margin = min(4000, max(1000, overhang_bp // 3))
-    probe_sz = min(2000, max(500, overhang_bp // 4), max(500, orig_len // 10))
-    if margin + probe_sz >= overhang_bp - 500:
-        margin = max(200, (overhang_bp - probe_sz) // 2)
+    probe_sz = 200
+    left_safe = min(4000, max(200, overhang_bp // 4))
+    right_safe = overhang_bp - min(1000, max(200, overhang_bp // 4))
+    if right_safe - left_safe < probe_sz:
+        left_safe = max(100, (overhang_bp - probe_sz) // 2)
+        right_safe = left_safe + probe_sz
 
-    mid = margin
-    probe = pol_ext[mid:mid + probe_sz]
-    expected_hit = mid + orig_len
+    span = right_safe - left_safe - probe_sz
+    if span >= 2 * probe_sz:
+        anchor_starts = [left_safe, left_safe + span // 2, left_safe + span]
+    elif span >= probe_sz // 2:
+        anchor_starts = [left_safe, left_safe + span]
+    else:
+        anchor_starts = [left_safe]
+
     search_slack = max(4000, int(orig_len * 0.03))
-    search_start = max(mid + int(orig_len * 0.85), expected_hit - search_slack)
-    search_end = min(L_pol, expected_hit + search_slack + probe_sz)
+    min_mono = int(orig_len * 0.85)
+    max_mono = int(orig_len * 1.15)
+    k_max = max(5, int(probe_sz * 0.12))
 
-    if search_start < search_end - probe_sz:
+    # 每个锚点收集合法周期候选: (anchor_idx, anchor_start, hit_pos, monomer_len, edit_dist)
+    candidates: List[Tuple[int, int, int, int, int]] = []
+    for a_idx, a_st in enumerate(anchor_starts):
+        probe = pol_ext[a_st:a_st + probe_sz]
+        if len(probe) < probe_sz:
+            continue
+        expected_hit = a_st + orig_len
+        search_start = max(a_st + min_mono, expected_hit - search_slack)
+        search_end = min(L_pol, expected_hit + search_slack + probe_sz)
+        if search_start >= search_end - probe_sz:
+            continue
         region = pol_ext[search_start:search_end]
-        k_max = max(5, int(probe_sz * 0.12))
         aln = edlib.align(probe, region, mode="HW", task="locations", k=k_max)
-        if isinstance(aln, dict) and aln.get("editDistance", -1) != -1:
-            locs = aln.get("locations")
-            if isinstance(locs, list) and locs:
-                best_hit = None
-                best_diff = 10**12
-                for loc in locs:
-                    if isinstance(loc, (tuple, list)) and len(loc) == 2:
-                        hit = search_start + int(loc[0])
-                        monomer_len = hit - mid
-                        if int(orig_len * 0.85) <= monomer_len <= int(orig_len * 1.15):
-                            diff = abs(monomer_len - orig_len)
-                            if diff < best_diff:
-                                best_diff = diff
-                                best_hit = hit
-                if best_hit is not None:
-                    return pol_ext[mid:best_hit]
+        if not isinstance(aln, dict):
+            continue
+        ed = aln.get("editDistance", -1)
+        locs = aln.get("locations")
+        if ed == -1 or not isinstance(locs, list) or not locs:
+            continue
+        for loc in locs:
+            if isinstance(loc, (tuple, list)) and len(loc) == 2:
+                hit = search_start + int(loc[0])
+                monomer_len = hit - a_st
+                if min_mono <= monomer_len <= max_mono:
+                    candidates.append((a_idx, a_st, hit, monomer_len, int(ed)))
 
-    # 回退: 从尾部回推也避开最左端欠打磨区
+    if candidates:
+        tol = max(50, int(orig_len * 0.005))
+        best_cluster_key: Optional[Tuple[int, float, int]] = None
+        best_cut: Optional[Tuple[int, int]] = None
+        for _a_idx, _a_st, _hit, ref_len, _ed in candidates:
+            # 每个锚点至多贡献 1 票（选择最接近 ref_len 的命中）
+            by_anchor: Dict[int, Tuple[int, int, int, int]] = {}
+            for c_idx, c_st, c_hit, c_len, c_ed in candidates:
+                diff = abs(c_len - ref_len)
+                if diff <= tol:
+                    prev = by_anchor.get(c_idx)
+                    if prev is None or (diff, c_ed) < (abs(prev[2] - ref_len), prev[3]):
+                        by_anchor[c_idx] = (c_st, c_hit, c_len, c_ed)
+            votes = len(by_anchor)
+            mean_ed = sum(v[3] for v in by_anchor.values()) / float(max(1, votes))
+            lens_sorted = sorted(v[2] for v in by_anchor.values())
+            med_len = lens_sorted[len(lens_sorted) // 2]
+            key = (votes, -mean_ed, -abs(med_len - orig_len))
+            if best_cluster_key is None or key > best_cluster_key:
+                best_cluster_key = key
+                first_anchor = by_anchor[min(by_anchor.keys())]
+                best_cut = (first_anchor[0], first_anchor[1])
+        if best_cut is not None:
+            return pol_ext[best_cut[0]:best_cut[1]]
+
+    # 回退: 从安全内部起点截取 orig_len，避开最左端欠打磨区
+    mid = anchor_starts[0]
     end_cut = min(L_pol, mid + orig_len)
     return pol_ext[mid:end_cut]
 
@@ -1414,7 +1610,9 @@ class HierarchicalPolisher:
         rev_cap = array.array("I", [half_cap if has_fwd_bin[b] else total_cap for b in range(n_bins)])
         open_bins = sum(1 for b in range(n_bins) if has_fwd_bin[b] or has_rev_bin[b])
 
-        entries.sort(key=lambda item: (item[0][0], item[0][1], item[0][2], item[0][3], item[1]))
+        # 优先按 (-mapq, dv, -n_match, -aln_len, read_id) 排序：
+        # 兼容既有元组格式 (dv, -mapq, -n_match, -aln_len)，确保唯一侧翼高 MAPQ 读段不被重复区短读挤掉
+        entries.sort(key=lambda item: (item[0][1], item[0][0], item[0][2], item[0][3], item[1]))
         chosen: List[str] = []
         for _rk, q_id, t_s, t_e, strand, _al in entries:
             if open_bins <= 0:

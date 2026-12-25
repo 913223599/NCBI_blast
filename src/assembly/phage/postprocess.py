@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -32,7 +33,7 @@ _COMPLEMENT_TRANS = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _WALKER_A_RE = re.compile(r"[AG].{4}GK[ST]")
 _WALKER_B_RE = re.compile(r"[VILMF]{3,5}D[DE]")
 _NON_TERL_EXCLUDE_RE = re.compile(
-    r"\b(?:helicase|dna\s*polymerase|reca|primase|rna\s*polymerase|integrase|transposase|resolvase|recombinase)\b",
+    r"(?:\b(?:helicase|dna\s*polymerase|reca|primase|rna\s*polymerase|integrase|transposase|resolvase|recombinase|atpase)\b|aaa\+[\w\s-]{0,16}atpase|\baaa\+)",
     re.IGNORECASE,
 )
 _TERL_POSITIVE_RE = re.compile(r"\b(?:terminase|terl)\b", re.IGNORECASE)
@@ -200,7 +201,7 @@ def _longest_approx_prefix(
     return best_a, best_b, best_ed
 
 
-def _find_approx_terminal_repeat(
+def _find_approx_terminal_repeat_detail(
     clean: str,
     *,
     is_inverted: bool,
@@ -208,30 +209,53 @@ def _find_approx_terminal_repeat(
     max_allowed: int,
     max_mismatch_rate: float = 0.03,
     max_overhang: int = 30,
-) -> Tuple[int, float, int]:
-    """检测含 <=3% 错配/indel 且末端 <=30bp 悬垂的近似 DTR/ITR，返回 (rep_len, identity, overhang_bp)。"""
+) -> Dict[str, Any]:
+    """检测含 <=3% 错配/indel 且末端 <=30bp 悬垂的近似 DTR/ITR，并返回精确裁剪坐标。"""
     n = len(clean)
+    empty_res: Dict[str, Any] = {
+        "rep_len": 0,
+        "identity": 0.0,
+        "overhang_bp": 0,
+        "head_overhang_bp": 0,
+        "tail_overhang_bp": 0,
+        "tail_trim_bp": 0,
+    }
     if max_allowed < min_len or n < min_len * 2:
-        return 0, 0.0, 0
+        return empty_res
 
     seed_len = min(14, max(10, min_len // 2))
     tail_search_start = max(min_len, n - max_allowed - max_overhang)
     head_search_end = min(n - min_len, max_allowed + max_overhang)
     seed_offsets = tuple(off for off in (0, 12, 24, 36, 48) if off + seed_len <= max_allowed)
     if not seed_offsets:
-        return 0, 0.0, 0
+        return empty_res
 
     best_len = 0
     best_id = 0.0
     best_overhang = 0
+    best_head_oh = 0
+    best_tail_oh = 0
+    best_tail_trim = 0
 
-    def _eval_pair(a: str, b: str, fixed_overhang: int, *, compute_tail_oh: bool = False) -> None:
-        nonlocal best_len, best_id, best_overhang
+    def _eval_pair(
+        a: str,
+        b: str,
+        fixed_overhang: int,
+        *,
+        compute_tail_oh: bool = False,
+        tail_trim_override: Optional[int] = None,
+        head_oh: int = 0,
+        precomputed: Optional[Tuple[int, int, int]] = None,
+    ) -> None:
+        nonlocal best_len, best_id, best_overhang, best_head_oh, best_tail_oh, best_tail_trim
         if fixed_overhang > max_overhang or fixed_overhang < 0:
             return
-        la, lb, ed = _longest_approx_prefix(
-            a, b, min_len=min_len, max_mismatch_rate=max_mismatch_rate
-        )
+        if precomputed is not None:
+            la, lb, ed = precomputed
+        else:
+            la, lb, ed = _longest_approx_prefix(
+                a, b, min_len=min_len, max_mismatch_rate=max_mismatch_rate
+            )
         if ed < 0 or la < min_len:
             return
         # 用 edlib_compat (或纯 Python HW 兜底) 对命中的重复区再做一次精确编辑距离核验
@@ -242,14 +266,19 @@ def _find_approx_terminal_repeat(
         denom = max(la, lb, 1)
         if (ed / denom) > max_mismatch_rate:
             return
-        total_oh = fixed_overhang + (max(0, len(b) - lb) if compute_tail_oh else 0)
+        tail_oh = max(0, len(b) - lb) if compute_tail_oh else 0
+        total_oh = fixed_overhang + tail_oh
         if total_oh > max_overhang:
             return
+        eff_tail_trim = tail_trim_override if tail_trim_override is not None else (lb + tail_oh)
         ident = round(1.0 - (ed / denom), 4)
         if la > best_len or (la == best_len and ident > best_id):
             best_len = la
             best_id = ident
             best_overhang = total_oh
+            best_head_oh = head_oh
+            best_tail_oh = tail_oh if compute_tail_oh else fixed_overhang if is_inverted and head_oh == 0 else 0
+            best_tail_trim = max(0, eff_tail_trim)
 
     # 方向 1：用头部锚点在尾部定位（覆盖无悬垂及尾端悬垂）
     seen_t: set[int] = set()
@@ -265,12 +294,25 @@ def _find_approx_terminal_repeat(
                     tail_oh = n - tail_end
                     if tail_oh <= max_overhang:
                         win_st = max(min_len, tail_end - max_allowed - max_overhang)
-                        _eval_pair(clean[:max_allowed], _rev_comp(clean[win_st:tail_end]), tail_oh)
+                        _eval_pair(
+                            clean[:max_allowed],
+                            _rev_comp(clean[win_st:tail_end]),
+                            tail_oh,
+                            head_oh=0,
+                        )
             else:
                 tail_st = pos - off
                 if tail_st >= min_len and tail_st not in seen_t:
                     seen_t.add(tail_st)
-                    _eval_pair(clean[:max_allowed], clean[tail_st:n], 0, compute_tail_oh=True)
+                    # tail_trim_override = n - tail_st = lb + tail_oh，精确移除近似重复体与尾端悬垂
+                    _eval_pair(
+                        clean[:max_allowed],
+                        clean[tail_st:n],
+                        0,
+                        compute_tail_oh=True,
+                        tail_trim_override=n - tail_st,
+                        head_oh=0,
+                    )
             pos = clean.find(seed, pos + 1)
 
     # 方向 2：用尾部锚点在头部定位（覆盖头端悬垂）
@@ -287,7 +329,7 @@ def _find_approx_terminal_repeat(
                     a = clean[head_st : min(n - min_len, head_st + max_allowed)]
                     tail_st = max(head_st + min_len, n - max_allowed - max_overhang)
                     b = _rev_comp(clean[tail_st:n])
-                    _eval_pair(a, b, head_st)
+                    _eval_pair(a, b, head_st, head_oh=head_st)
             else:
                 head_end = pos + seed_len + off
                 if min_len <= head_end <= max_allowed + max_overhang and head_end not in seen_h:
@@ -295,16 +337,51 @@ def _find_approx_terminal_repeat(
                     a_rev = clean[0:head_end][::-1]
                     tail_st = max(min_len, n - max_allowed - max_overhang)
                     b_rev = clean[tail_st:n][::-1]
-                    # 反向前缀匹配得到尾锚起点的重复长度，头部悬垂即 head_end - L
+                    # 反向前缀匹配得到尾锚起点的重复长度，头部悬垂即 head_end - la，尾部精确裁剪 lb
                     la, lb, ed = _longest_approx_prefix(
                         a_rev, b_rev, min_len=min_len, max_mismatch_rate=max_mismatch_rate
                     )
                     if ed >= 0 and la >= min_len:
                         head_oh = max(0, head_end - la)
-                        _eval_pair(a_rev, b_rev, head_oh)
+                        _eval_pair(
+                            a_rev,
+                            b_rev,
+                            head_oh,
+                            tail_trim_override=lb,
+                            head_oh=head_oh,
+                            precomputed=(la, lb, ed),
+                        )
             pos = clean.find(seed, pos + 1, head_search_end)
 
-    return best_len, best_id, best_overhang
+    return {
+        "rep_len": best_len,
+        "identity": best_id,
+        "overhang_bp": best_overhang,
+        "head_overhang_bp": best_head_oh,
+        "tail_overhang_bp": best_tail_oh,
+        "tail_trim_bp": best_tail_trim,
+    }
+
+
+def _find_approx_terminal_repeat(
+    clean: str,
+    *,
+    is_inverted: bool,
+    min_len: int,
+    max_allowed: int,
+    max_mismatch_rate: float = 0.03,
+    max_overhang: int = 30,
+) -> Tuple[int, float, int]:
+    """检测含 <=3% 错配/indel 且末端 <=30bp 悬垂的近似 DTR/ITR，返回 (rep_len, identity, overhang_bp)。"""
+    detail = _find_approx_terminal_repeat_detail(
+        clean,
+        is_inverted=is_inverted,
+        min_len=min_len,
+        max_allowed=max_allowed,
+        max_mismatch_rate=max_mismatch_rate,
+        max_overhang=max_overhang,
+    )
+    return int(detail["rep_len"]), float(detail["identity"]), int(detail["overhang_bp"])
 
 
 def detect_dtr_itr(
@@ -324,6 +401,8 @@ def detect_dtr_itr(
             "dtr_exact": False,
             "dtr_identity": 0.0,
             "dtr_overhang_bp": 0,
+            "dtr_head_overhang_bp": 0,
+            "dtr_tail_trim_bp": 0,
             "has_itr": False,
             "itr_len": 0,
             "itr_exact": False,
@@ -336,6 +415,8 @@ def detect_dtr_itr(
     dtr_exact = False
     dtr_identity = 0.0
     dtr_overhang = 0
+    dtr_head_overhang = 0
+    dtr_tail_trim = 0
     if max_allowed >= min_len:
         seed = clean[:min_len]
         tail_start = max(min_len, n - max_allowed)
@@ -346,11 +427,12 @@ def detect_dtr_itr(
                 dtr_len = max(dtr_len, cand_len)
                 dtr_exact = True
                 dtr_identity = 1.0
+                dtr_tail_trim = dtr_len
                 break
             pos = clean.find(seed, pos + 1)
 
     if dtr_len == 0 and max_allowed >= min_len:
-        dtr_len, dtr_identity, dtr_overhang = _find_approx_terminal_repeat(
+        dtr_detail = _find_approx_terminal_repeat_detail(
             clean,
             is_inverted=False,
             min_len=min_len,
@@ -358,6 +440,11 @@ def detect_dtr_itr(
             max_mismatch_rate=max_mismatch_rate,
             max_overhang=max_overhang,
         )
+        dtr_len = int(dtr_detail["rep_len"])
+        dtr_identity = float(dtr_detail["identity"])
+        dtr_overhang = int(dtr_detail["overhang_bp"])
+        dtr_head_overhang = int(dtr_detail["head_overhang_bp"])
+        dtr_tail_trim = int(dtr_detail["tail_trim_bp"])
 
     itr_len = 0
     itr_exact = False
@@ -392,6 +479,8 @@ def detect_dtr_itr(
         "dtr_exact": dtr_exact,
         "dtr_identity": dtr_identity,
         "dtr_overhang_bp": dtr_overhang,
+        "dtr_head_overhang_bp": dtr_head_overhang,
+        "dtr_tail_trim_bp": dtr_tail_trim,
         "has_itr": itr_len >= min_len,
         "itr_len": itr_len,
         "itr_exact": itr_exact,
@@ -467,12 +556,13 @@ def _match_read_against_seq(
     return None
 
 
-def _run_minimap2_paf(
+def _run_minimap2_paf_detailed(
     ref_fasta: Path,
     read_files: List[Path],
     preset: str,
     threads: int,
-) -> Optional[List[Tuple[str, int, str, int, int, str]]]:
+) -> Optional[List[Tuple[str, int, int, int, str, int, int, str]]]:
+    """执行 minimap2 并返回包含查询端起止坐标 (qstart, qend) 的 PAF 元组，用于过滤软剪切。"""
     if not read_files:
         return []
     if os.name == "nt":
@@ -481,6 +571,7 @@ def _run_minimap2_paf(
             "minimap2",
             "-x",
             preset,
+            "-c",
             "-t",
             str(threads),
             "--secondary=no",
@@ -492,6 +583,7 @@ def _run_minimap2_paf(
             "minimap2",
             "-x",
             preset,
+            "-c",
             "-t",
             str(threads),
             "--secondary=no",
@@ -514,7 +606,7 @@ def _run_minimap2_paf(
     if proc.returncode != 0:
         return None
 
-    alignments: List[Tuple[str, int, str, int, int, str]] = []
+    alignments: List[Tuple[str, int, int, int, str, int, int, str]] = []
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) < 11:
@@ -522,14 +614,52 @@ def _run_minimap2_paf(
         try:
             qname = _normalize_read_base_id(parts[0])
             qlen = int(parts[1])
+            qstart = int(parts[2])
+            qend = int(parts[3])
             strand = parts[4]
             tname = parts[5]
             tstart = int(parts[7])
             tend = int(parts[8])
         except ValueError:
             continue
-        alignments.append((qname, qlen, strand, tstart, tend, tname))
+        alignments.append((qname, qlen, qstart, qend, strand, tstart, tend, tname))
     return alignments
+
+
+def _run_minimap2_paf(
+    ref_fasta: Path,
+    read_files: List[Path],
+    preset: str,
+    threads: int,
+) -> Optional[List[Tuple[str, int, str, int, int, str]]]:
+    detailed = _run_minimap2_paf_detailed(ref_fasta, read_files, preset, threads)
+    if detailed is None:
+        return None
+    return [(qn, ql, st, ts, te, tn) for qn, ql, _qs, _qe, st, ts, te, tn in detailed]
+
+
+def _resolve_dtr_tail_trim(
+    seq_len: int,
+    *,
+    dtr_len: int = 0,
+    dtr_overhang_bp: int = 0,
+    dtr_tail_trim_bp: int = 0,
+) -> int:
+    """统一计算安全的尾部 DTR 精确裁剪长度，兼容精确 DTR 与含 indel/悬垂的近似 DTR。"""
+    if dtr_tail_trim_bp >= 20 and dtr_tail_trim_bp < seq_len // 2:
+        return dtr_tail_trim_bp
+    combined = dtr_len + max(0, dtr_overhang_bp)
+    if dtr_len >= 20 and combined < seq_len // 2:
+        return combined
+    if 20 <= dtr_len < seq_len // 2:
+        return dtr_len
+    return 0
+
+
+def _trim_dtr_tail(seq: str, trim_bp: int) -> str:
+    if 20 <= trim_bp < len(seq) // 2:
+        return seq[: len(seq) - trim_bp]
+    return seq
 
 
 def verify_circularity_by_reads(
@@ -539,13 +669,20 @@ def verify_circularity_by_reads(
     long_reads: Optional[Path],
     *,
     dtr_len: int = 0,
+    dtr_overhang_bp: int = 0,
+    dtr_tail_trim_bp: int = 0,
     threads: int = 0,
     prefer_minimap2: bool = True,
 ) -> Dict[str, Any]:
     """通过跨接断裂点读段和双端反向跨越对验证环化闭合，并计算去冗余核心长度。"""
     clean_seq = (contig_seq or "").strip().upper()
-    trimmed = dtr_len if (20 <= dtr_len < len(clean_seq) // 2) else 0
-    core_seq = clean_seq[: len(clean_seq) - trimmed] if trimmed else clean_seq
+    trimmed = _resolve_dtr_tail_trim(
+        len(clean_seq),
+        dtr_len=dtr_len,
+        dtr_overhang_bp=dtr_overhang_bp,
+        dtr_tail_trim_bp=dtr_tail_trim_bp,
+    )
+    core_seq = _trim_dtr_tail(clean_seq, trimmed)
     core_len = len(core_seq)
 
     if core_len < 400 or (not r1 and not long_reads):
@@ -680,6 +817,197 @@ def _circular_distance(pos_a: int, pos_b: int, length: int) -> int:
     return min(diff, max(0, length - diff))
 
 
+def _poisson_sf(k: int, lam: float) -> float:
+    """计算单侧泊松上尾概率 P(X >= k | lambda)，使用对数域递推避免相减消元。"""
+    if k <= 0:
+        return 1.0
+    if lam <= 0.0:
+        return 0.0
+    if k <= lam:
+        return 1.0
+    log_lam = math.log(lam)
+    log_term = -lam + k * log_lam - math.lgamma(k + 1)
+    if log_term < -745.0:
+        return 0.0
+    term = math.exp(log_term)
+    total = term
+    i = k + 1
+    while i < k + 500:
+        term *= lam / i
+        total += term
+        if term <= total * 1e-12:
+            break
+        i += 1
+    return min(1.0, max(0.0, total))
+
+
+def _bonferroni_poisson_sf(k: int, lam: float, num_tests: int) -> float:
+    """对全基因组单碱基 5' 峰执行 Bonferroni 校正的泊松显著性 p 值。"""
+    raw_p = _poisson_sf(k, lam)
+    return min(1.0, raw_p * max(1, num_tests))
+
+
+def _is_approx_dtr_tail(seq: str, tail_trim_bp: int) -> bool:
+    """核验 seq 首尾确实存在 tail_trim_bp 对应的近似重复，防止误裁单倍体核心序列。"""
+    n = len(seq)
+    if not (20 <= tail_trim_bp < n // 2):
+        return False
+    check_len = min(40, tail_trim_bp)
+    head = seq[:check_len]
+    tail_st = n - tail_trim_bp
+    tail_prefix = seq[tail_st : tail_st + check_len]
+    if len(tail_prefix) < check_len:
+        return False
+    matches = sum(1 for a, b in zip(head, tail_prefix) if a == b)
+    if (matches / check_len) >= 0.85:
+        return True
+    max_ed = max(3, int(check_len * 0.15))
+    ed, _ts, _te = _align_hw_edit_distance(
+        head,
+        seq[tail_st : min(n, tail_st + check_len + 4)],
+        max_ed,
+    )
+    return ed >= 0
+
+
+def _compute_interval_cov_stats(cov: Sequence[int], start_pos: int, end_pos: int) -> Tuple[float, float, float]:
+    """计算环状有向区间 [start_pos, end_pos] 的平均覆盖度、全基因组均值与比值。"""
+    n = len(cov)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    genome_sum = sum(cov)
+    genome_mean = genome_sum / n
+    if genome_mean <= 0.0:
+        return 0.0, 0.0, 0.0
+    s = start_pos % n
+    e = end_pos % n
+    if s <= e:
+        span_sum = sum(cov[s : e + 1])
+        span_len = e - s + 1
+    else:
+        span_sum = sum(cov[s:]) + sum(cov[: e + 1])
+        span_len = (n - s) + (e + 1)
+    dtr_mean = span_sum / max(1, span_len)
+    return dtr_mean, genome_mean, dtr_mean / genome_mean
+
+
+def _collect_packaging_signals(
+    eval_seq: str,
+    r1: Optional[Path],
+    r2: Optional[Path],
+    long_reads: Optional[Path],
+    *,
+    threads: int,
+    prefer_minimap2: bool,
+) -> Tuple[List[int], List[int], List[int], int]:
+    """回帖读段并统计过滤软剪切后的正负链 5' 起始计数与单碱基覆盖度。"""
+    eval_n = len(eval_seq)
+    fwd_starts = [0] * eval_n
+    rev_starts = [0] * eval_n
+    cov_diff = [0] * (eval_n + 1)
+    mapped_reads = 0
+
+    safe_threads = get_safe_cpu_budget(requested=threads, reserve_cores=2)
+    use_mm2 = prefer_minimap2 and _check_minimap2_available()
+
+    if use_mm2:
+        with tempfile.TemporaryDirectory(prefix="phage_pkg_") as tmp_dir:
+            ref_fa = Path(tmp_dir) / "pkg_ref.fasta"
+            ref_fa.write_text(f">phage\n{eval_seq}\n", encoding="utf-8")
+            sr_files = [p for p in (r1, r2) if p and p.is_file()]
+            all_alns: List[Tuple[str, int, int, int, str, int, int, str]] = []
+            mm2_ok = True
+            if sr_files:
+                alns = _run_minimap2_paf_detailed(ref_fa, sr_files, "sr", safe_threads)
+                if alns is None:
+                    mm2_ok = False
+                else:
+                    all_alns.extend(alns)
+            if mm2_ok and long_reads and long_reads.is_file():
+                alns_lr = _run_minimap2_paf_detailed(ref_fa, [long_reads], "map-ont", safe_threads)
+                if alns_lr is None:
+                    mm2_ok = False
+                else:
+                    all_alns.extend(alns_lr)
+            if mm2_ok:
+                for _qname, qlen, qstart, qend, strand, ts, te, _tname in all_alns:
+                    if te <= ts:
+                        continue
+                    mapped_reads += 1
+                    c_lo = max(0, ts)
+                    c_hi = min(eval_n, te)
+                    if c_hi > c_lo:
+                        cov_diff[c_lo] += 1
+                        cov_diff[c_hi] -= 1
+                    # 严格过滤软剪切：仅计入完整延伸至 5' 末端的真实物理起始点
+                    if strand == "+" and qstart == 0 and 0 <= ts < eval_n:
+                        fwd_starts[ts] += 1
+                    elif strand == "-" and qend == qlen and 0 < te <= eval_n:
+                        rev_starts[te - 1] += 1
+            else:
+                use_mm2 = False
+
+    if not use_mm2:
+        sr1, sr2, lr = _collect_reads(r1, r2, long_reads)
+        core_idx = _build_kmer_index(eval_seq, k=19)
+        for _rid, seq in (*sr1, *sr2, *lr):
+            hit = _match_read_against_seq(seq, eval_seq, core_idx, k=19)
+            if hit is None:
+                continue
+            strand, ts, te = hit
+            mapped_reads += 1
+            c_lo = max(0, ts)
+            c_hi = min(eval_n, te)
+            if c_hi > c_lo:
+                cov_diff[c_lo] += 1
+                cov_diff[c_hi] -= 1
+            # k-mer 全长精确/低错配匹配无软剪切，首尾即为真实 5' 端
+            if strand == "+" and 0 <= ts < eval_n:
+                fwd_starts[ts] += 1
+            elif strand == "-" and 0 < te <= eval_n:
+                rev_starts[te - 1] += 1
+
+    cov = [0] * eval_n
+    running = 0
+    for i in range(eval_n):
+        running += cov_diff[i]
+        cov[i] = running
+    return fwd_starts, rev_starts, cov, mapped_reads
+
+
+def _build_unknown_packaging(
+    *,
+    dtr_len: int,
+    itr_len: int,
+    mapped_reads: int,
+    rationale: str,
+    tau_fwd: float = 0.0,
+    tau_rev: float = 0.0,
+    p_fwd_adj: float = 1.0,
+    p_rev_adj: float = 1.0,
+    fwd_peak_pos: Optional[int] = None,
+    rev_peak_pos: Optional[int] = None,
+    peak_distance: Optional[int] = None,
+    dtr_cov_ratio: float = 0.0,
+) -> Dict[str, Any]:
+    return {
+        "strategy": "unknown",
+        "confidence": "low",
+        "tau_fwd": tau_fwd,
+        "tau_rev": tau_rev,
+        "p_fwd_adj": round(p_fwd_adj, 6),
+        "p_rev_adj": round(p_rev_adj, 6),
+        "fwd_peak_pos": fwd_peak_pos,
+        "rev_peak_pos": rev_peak_pos,
+        "peak_distance": peak_distance,
+        "dtr_len": dtr_len,
+        "dtr_cov_ratio": round(dtr_cov_ratio, 2),
+        "itr_len": itr_len,
+        "mapped_reads": mapped_reads,
+        "rationale": rationale,
+    }
+
+
 def infer_packaging_strategy(
     contig_seq: str,
     r1: Optional[Path],
@@ -691,172 +1019,181 @@ def infer_packaging_strategy(
     threads: int = 0,
     prefer_minimap2: bool = True,
 ) -> Dict[str, Any]:
-    """基于 PhageTerm 思路，结合 DTR/ITR 与正负链 5' 起始峰度推断噬菌体包装策略。"""
+    """基于 PhageTerm 物理读段 5' 起始峰与局部泊松检验，区分真实 DTR / cos / pac / headful / unknown。"""
     clean_seq = (contig_seq or "").strip().upper()
     n = len(clean_seq)
     dtr_len = int(dtr_info.get("dtr_len") or 0)
     itr_len = int(dtr_info.get("itr_len") or 0)
 
-    if dtr_len >= 50:
-        return {
-            "strategy": "DTR",
-            "confidence": "high",
-            "tau_fwd": 0.0,
-            "tau_rev": 0.0,
-            "fwd_peak_pos": 0,
-            "rev_peak_pos": n - dtr_len,
-            "peak_distance": dtr_len,
-            "dtr_len": dtr_len,
-            "itr_len": itr_len,
-            "mapped_reads": 0,
-            "rationale": f"检测到 {dtr_len} bp 直接末端重复 (Direct Terminal Repeat)，符合 DTR 包装特征",
-        }
-
     if n < 200 or (not r1 and not long_reads):
-        return {
-            "strategy": "unknown",
-            "confidence": "low",
-            "tau_fwd": 0.0,
-            "tau_rev": 0.0,
-            "fwd_peak_pos": None,
-            "rev_peak_pos": None,
-            "peak_distance": None,
-            "dtr_len": dtr_len,
-            "itr_len": itr_len,
-            "mapped_reads": 0,
-            "rationale": "缺少可用原始读段，无法统计 5' 起始端峰度分布",
-        }
+        rationale = (
+            f"检测到 {dtr_len} bp 末端重复但缺少可用测序读段证据，无法排除组装伪重叠"
+            if dtr_len >= 50
+            else "缺少可用原始读段，无法统计 5' 起始端峰度分布"
+        )
+        return _build_unknown_packaging(
+            dtr_len=dtr_len,
+            itr_len=itr_len,
+            mapped_reads=0,
+            rationale=rationale,
+        )
 
-    fwd_starts = [0] * n
-    rev_starts = [0] * n
-    mapped_reads = 0
-    edge_cov_sum = 0
-    mid_cov_sum = 0
+    # 若传入序列自身仍携带实测尾部重复，先在去冗余单倍体核心上回帖以还原真实 DTR 2x 覆盖信号
+    cand_trim = _resolve_dtr_tail_trim(
+        n,
+        dtr_len=dtr_len,
+        dtr_overhang_bp=int(dtr_info.get("dtr_overhang_bp") or 0),
+        dtr_tail_trim_bp=int(circular_info.get("dtr_trimmed_bp") or dtr_info.get("dtr_tail_trim_bp") or 0),
+    )
+    eval_seq = _trim_dtr_tail(clean_seq, cand_trim) if _is_approx_dtr_tail(clean_seq, cand_trim) else clean_seq
+    eval_n = len(eval_seq)
 
-    safe_threads = get_safe_cpu_budget(requested=threads, reserve_cores=2)
-    use_mm2 = prefer_minimap2 and _check_minimap2_available()
-
-    if use_mm2:
-        with tempfile.TemporaryDirectory(prefix="phage_pkg_") as tmp_dir:
-            ref_fa = Path(tmp_dir) / "pkg_ref.fasta"
-            ref_fa.write_text(f">phage\n{clean_seq}\n", encoding="utf-8")
-            sr_files = [p for p in (r1, r2) if p and p.is_file()]
-            all_alns: List[Tuple[str, int, str, int, int, str]] = []
-            mm2_ok = True
-            if sr_files:
-                alns = _run_minimap2_paf(ref_fa, sr_files, "sr", safe_threads)
-                if alns is None:
-                    mm2_ok = False
-                else:
-                    all_alns.extend(alns)
-            if mm2_ok and long_reads and long_reads.is_file():
-                alns_lr = _run_minimap2_paf(ref_fa, [long_reads], "map-ont", safe_threads)
-                if alns_lr is None:
-                    mm2_ok = False
-                else:
-                    all_alns.extend(alns_lr)
-            if mm2_ok:
-                for _qname, _qlen, strand, ts, te, _tname in all_alns:
-                    if te <= ts:
-                        continue
-                    mapped_reads += 1
-                    if strand == "+" and 0 <= ts < n:
-                        fwd_starts[ts] += 1
-                    elif strand == "-" and 0 < te <= n:
-                        rev_starts[te - 1] += 1
-                    if ts < max(200, n // 10) or te > n - max(200, n // 10):
-                        edge_cov_sum += te - ts
-                    else:
-                        mid_cov_sum += te - ts
-            else:
-                use_mm2 = False
-
-    if not use_mm2:
-        sr1, sr2, lr = _collect_reads(r1, r2, long_reads)
-        core_idx = _build_kmer_index(clean_seq, k=19)
-        for _rid, seq in (*sr1, *sr2, *lr):
-            hit = _match_read_against_seq(seq, clean_seq, core_idx, k=19)
-            if hit is None:
-                continue
-            strand, ts, te = hit
-            mapped_reads += 1
-            if strand == "+" and 0 <= ts < n:
-                fwd_starts[ts] += 1
-            elif strand == "-" and 0 < te <= n:
-                rev_starts[te - 1] += 1
-            if ts < max(200, n // 10) or te > n - max(200, n // 10):
-                edge_cov_sum += te - ts
-            else:
-                mid_cov_sum += te - ts
+    fwd_starts, rev_starts, cov, mapped_reads = _collect_packaging_signals(
+        eval_seq,
+        r1,
+        r2,
+        long_reads,
+        threads=threads,
+        prefer_minimap2=prefer_minimap2,
+    )
 
     if mapped_reads < 10:
-        return {
-            "strategy": "unknown",
-            "confidence": "low",
-            "tau_fwd": 0.0,
-            "tau_rev": 0.0,
-            "fwd_peak_pos": None,
-            "rev_peak_pos": None,
-            "peak_distance": None,
-            "dtr_len": dtr_len,
-            "itr_len": itr_len,
-            "mapped_reads": mapped_reads,
-            "rationale": f"有效回帖读段仅 {mapped_reads} 条 (<10)，统计效力不足",
-        }
+        rationale = (
+            f"有效回帖读段仅 {mapped_reads} 条 (<10)，虽有 {dtr_len} bp 末端重复但统计效力不足"
+            if dtr_len >= 50
+            else f"有效回帖读段仅 {mapped_reads} 条 (<10)，统计效力不足"
+        )
+        return _build_unknown_packaging(
+            dtr_len=dtr_len,
+            itr_len=itr_len,
+            mapped_reads=mapped_reads,
+            rationale=rationale,
+        )
 
     f_max, f_pos, tau_fwd = _compute_peak_stats(fwd_starts)
     r_max, r_pos, tau_rev = _compute_peak_stats(rev_starts)
-    peak_dist = _circular_distance(f_pos, r_pos, n) if (f_pos is not None and r_pos is not None) else None
-    has_fwd_peak = tau_fwd >= 8.0 and f_max >= 5
-    has_rev_peak = tau_rev >= 8.0 and r_max >= 5
+    fwd_lam = sum(fwd_starts) / eval_n
+    rev_lam = sum(rev_starts) / eval_n
+    p_fwd_adj = _bonferroni_poisson_sf(f_max, fwd_lam, eval_n)
+    p_rev_adj = _bonferroni_poisson_sf(r_max, rev_lam, eval_n)
+    peak_dist = _circular_distance(f_pos, r_pos, eval_n) if (f_pos is not None and r_pos is not None) else None
 
-    if has_fwd_peak and has_rev_peak and peak_dist is not None and peak_dist <= 25:
+    has_fwd_peak = f_max >= 5 and tau_fwd >= 5.0 and p_fwd_adj < 0.01
+    has_rev_peak = r_max >= 5 and tau_rev >= 5.0 and p_rev_adj < 0.01
+
+    if has_fwd_peak and has_rev_peak and f_pos is not None and r_pos is not None and peak_dist is not None:
+        if peak_dist <= 25:
+            return {
+                "strategy": "cos",
+                "confidence": "high",
+                "tau_fwd": tau_fwd,
+                "tau_rev": tau_rev,
+                "p_fwd_adj": round(p_fwd_adj, 6),
+                "p_rev_adj": round(p_rev_adj, 6),
+                "fwd_peak_pos": f_pos,
+                "rev_peak_pos": r_pos,
+                "peak_distance": peak_dist,
+                "dtr_len": dtr_len,
+                "dtr_cov_ratio": 0.0,
+                "itr_len": itr_len,
+                "mapped_reads": mapped_reads,
+                "rationale": (
+                    f"正负链 5' 均检出泊松显著起始峰 (tau_fwd={tau_fwd}, tau_rev={tau_rev}) "
+                    f"且峰距 {peak_dist} bp <= 25 bp"
+                ),
+            }
+
+        # 沿正方向 f_pos -> r_pos 评估物理 DTR 区间是否呈约 2x (>=1.6x 全基因组均值) 覆盖富集
+        dtr_span = ((r_pos - f_pos) % eval_n) + 1
+        dtr_cov_mean, genome_cov_mean, dtr_cov_ratio = _compute_interval_cov_stats(cov, f_pos, r_pos)
+        if 25 < dtr_span <= eval_n // 2 and genome_cov_mean > 0.0 and dtr_cov_ratio >= 1.6:
+            return {
+                "strategy": "DTR",
+                "confidence": "high",
+                "tau_fwd": tau_fwd,
+                "tau_rev": tau_rev,
+                "p_fwd_adj": round(p_fwd_adj, 6),
+                "p_rev_adj": round(p_rev_adj, 6),
+                "fwd_peak_pos": f_pos,
+                "rev_peak_pos": r_pos,
+                "peak_distance": peak_dist,
+                "dtr_len": dtr_len,
+                "inferred_dtr_len": dtr_span,
+                "dtr_cov_mean": round(dtr_cov_mean, 2),
+                "genome_cov_mean": round(genome_cov_mean, 2),
+                "dtr_cov_ratio": round(dtr_cov_ratio, 2),
+                "itr_len": itr_len,
+                "mapped_reads": mapped_reads,
+                "rationale": (
+                    f"双链 5' 显著起始峰相距 {dtr_span} bp (>25 bp) 且区间覆盖度为全基因组均值 "
+                    f"{dtr_cov_ratio:.2f}x (>=1.6x)，证实真实 DTR 包装"
+                ),
+            }
+
         return {
-            "strategy": "cos",
-            "confidence": "high",
+            "strategy": "unknown",
+            "confidence": "low",
             "tau_fwd": tau_fwd,
             "tau_rev": tau_rev,
+            "p_fwd_adj": round(p_fwd_adj, 6),
+            "p_rev_adj": round(p_rev_adj, 6),
             "fwd_peak_pos": f_pos,
             "rev_peak_pos": r_pos,
             "peak_distance": peak_dist,
             "dtr_len": dtr_len,
+            "dtr_cov_ratio": round(dtr_cov_ratio, 2),
             "itr_len": itr_len,
             "mapped_reads": mapped_reads,
-            "rationale": f"正负链 5' 均检出高显著起始峰 (tau_fwd={tau_fwd}, tau_rev={tau_rev}) 且峰距 {peak_dist} bp <= 25 bp",
+            "rationale": (
+                f"双链 5' 峰相距 {peak_dist} bp (>25 bp) 但区间覆盖度倍比仅 {dtr_cov_ratio:.2f}x (<1.6x)，"
+                "未能证实真实 DTR"
+            ),
         }
 
-    fwd_only_pac = has_fwd_peak and (not has_rev_peak) and (r_max < 5 or tau_rev < 4.5)
-    rev_only_pac = has_rev_peak and (not has_fwd_peak) and (f_max < 5 or tau_fwd < 4.5)
+    fwd_only_pac = has_fwd_peak and (not has_rev_peak) and (r_max < 5 or p_rev_adj >= 0.05)
+    rev_only_pac = has_rev_peak and (not has_fwd_peak) and (f_max < 5 or p_fwd_adj >= 0.05)
     if fwd_only_pac or rev_only_pac:
         return {
             "strategy": "pac",
             "confidence": "high",
             "tau_fwd": tau_fwd,
             "tau_rev": tau_rev,
+            "p_fwd_adj": round(p_fwd_adj, 6),
+            "p_rev_adj": round(p_rev_adj, 6),
             "fwd_peak_pos": f_pos,
             "rev_peak_pos": r_pos,
             "peak_distance": peak_dist,
             "dtr_len": dtr_len,
+            "dtr_cov_ratio": 0.0,
             "itr_len": itr_len,
             "mapped_reads": mapped_reads,
-            "rationale": f"仅单链存在 5' 起始切割峰 (f_max={f_max}, tau_fwd={tau_fwd}; r_max={r_max}, tau_rev={tau_rev})，符合 pac 位点特异性切入特征",
+            "rationale": (
+                f"仅单链存在泊松显著 5' 起始切割峰 (f_max={f_max}, tau_fwd={tau_fwd}; "
+                f"r_max={r_max}, tau_rev={tau_rev})，符合 pac 位点特异性切入特征"
+            ),
         }
 
     is_circ = bool(circular_info.get("verified_circular", False))
-    no_sharp_peak = (not has_fwd_peak) and (not has_rev_peak) and max(f_max, r_max) < 5
-    if (max(tau_fwd, tau_rev) < 5.0 or no_sharp_peak) and mapped_reads >= 20 and is_circ:
+    no_sharp_peak = (not has_fwd_peak) and (not has_rev_peak)
+    if no_sharp_peak and (max(tau_fwd, tau_rev) < 5.0 or max(f_max, r_max) < 5) and mapped_reads >= 20 and is_circ:
         return {
             "strategy": "headful",
             "confidence": "medium",
             "tau_fwd": tau_fwd,
             "tau_rev": tau_rev,
+            "p_fwd_adj": round(p_fwd_adj, 6),
+            "p_rev_adj": round(p_rev_adj, 6),
             "fwd_peak_pos": f_pos,
             "rev_peak_pos": r_pos,
             "peak_distance": peak_dist,
             "dtr_len": dtr_len,
+            "dtr_cov_ratio": 0.0,
             "itr_len": itr_len,
             "mapped_reads": mapped_reads,
-            "rationale": f"环状闭环验证通过且 5' 起始端分布均匀平坦 (max_tau={max(tau_fwd, tau_rev)})，符合满头 (headful) 随机切割包装",
+            "rationale": (
+                f"环状闭环验证通过且 5' 起始端分布均匀平坦 (max_tau={max(tau_fwd, tau_rev)})，"
+                "符合满头 (headful) 随机切割包装"
+            ),
         }
 
     return {
@@ -864,10 +1201,13 @@ def infer_packaging_strategy(
         "confidence": "low",
         "tau_fwd": tau_fwd,
         "tau_rev": tau_rev,
+        "p_fwd_adj": round(p_fwd_adj, 6),
+        "p_rev_adj": round(p_rev_adj, 6),
         "fwd_peak_pos": f_pos,
         "rev_peak_pos": r_pos,
         "peak_distance": peak_dist,
         "dtr_len": dtr_len,
+        "dtr_cov_ratio": 0.0,
         "itr_len": itr_len,
         "mapped_reads": mapped_reads,
         "rationale": f"未达到明确包装分型阈值 (tau_fwd={tau_fwd}, tau_rev={tau_rev}, circ={is_circ})",
@@ -898,12 +1238,13 @@ def _find_wsl_or_native_bin(bin_name: str) -> Optional[str]:
 
 
 def _score_terl_orfs_by_motif(orfs: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """离线正则兜底打分：排除常见非 TerL 注解，结合典型长度与 Walker A/B 间距综合评分。"""
+    """离线正则兜底打分：排除 Helicase/AAA+ ATPase 等非 TerL 注解，结合典型长度与 Walker A/B 间距评分。"""
     best_score = -1.0
     best_orf: Optional[Dict[str, Any]] = None
     for orf in orfs:
         ann = str(orf.get("annotation") or "")
-        if ann and _NON_TERL_EXCLUDE_RE.search(ann):
+        has_terl_pos = bool(ann and _TERL_POSITIVE_RE.search(ann))
+        if ann and _NON_TERL_EXCLUDE_RE.search(ann) and not has_terl_pos:
             continue
         aa_len = int(orf.get("aa_len") or len(str(orf.get("aa") or "")))
         if not (350 <= aa_len <= 850):
@@ -938,7 +1279,7 @@ def _score_terl_orfs_by_motif(orfs: Sequence[Dict[str, Any]]) -> Optional[Dict[s
         elif 40 <= wb_gap <= 240:
             score += 1.5
 
-        if ann and _TERL_POSITIVE_RE.search(ann):
+        if has_terl_pos:
             score += 3.0
 
         if score > best_score:
@@ -955,10 +1296,12 @@ def locate_terl_start(
     project_root: Optional[Path] = None,
     threads: int = 0,
     orf_annotations: Optional[Dict[str, str]] = None,
+    circular: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """通过 Pyrodigal + TerL PHROG HMM (优先) 或 Walker A/B 保守基序综合打分识别 TerL 起止位点与链向。"""
+    """通过 Pyrodigal + TerL PHROG HMM (优先) 或 Walker A/B 基序识别 TerL，环状序列采用双相位扫描防止跨起点 0 漏检。"""
     clean_seq = (contig_seq or "").strip().upper()
-    if len(clean_seq) < 1200:
+    core_len = len(clean_seq)
+    if core_len < 1200:
         return None
 
     try:
@@ -966,22 +1309,34 @@ def locate_terl_start(
     except ImportError:
         return None
 
+    wrap_len = min(3000, core_len) if circular else 0
+    scan_seq = (clean_seq + clean_seq[:wrap_len]) if wrap_len > 0 else clean_seq
+
     finder = pyrodigal.GeneFinder(meta=True)
-    genes = finder.find_genes(clean_seq.encode("ascii", errors="ignore"))
+    genes = finder.find_genes(scan_seq.encode("ascii", errors="ignore"))
     orfs: List[Dict[str, Any]] = []
     for idx, g in enumerate(genes, start=1):
+        raw_start = max(0, g.begin - 1)
+        raw_end = min(len(scan_seq), g.end)
+        # 跳过完全落在附加双相位副本区的镜像 ORF，保留跨越线性起点 0 的完整 ORF
+        if raw_start >= core_len:
+            continue
         aa = g.translate().rstrip("*")
         if not aa:
             continue
         oid = f"orf_{idx}"
+        wraps_origin = raw_end > core_len
+        mapped_start = raw_start % core_len
+        mapped_end = raw_end % core_len if wraps_origin else min(core_len, raw_end)
         orfs.append({
             "id": oid,
-            "start": max(0, g.begin - 1),
-            "end": min(len(clean_seq), g.end),
+            "start": mapped_start,
+            "end": mapped_end,
             "strand": "+" if g.strand == 1 else "-",
             "aa": aa,
             "aa_len": len(aa),
             "annotation": (orf_annotations or {}).get(oid, ""),
+            "wraps_origin": wraps_origin,
         })
 
     if not orfs:
@@ -1061,6 +1416,7 @@ def locate_terl_start(
                             "strand": hit_orf["strand"],
                             "method": "terl_phrog_hmm",
                             "score": best_hit[0],
+                            "wraps_origin": bool(hit_orf.get("wraps_origin", False)),
                         }
             except Exception as exc:
                 logger.debug("hmmsearch TerL 扫描异常，回退保守基序探测: %s", exc)
@@ -1073,6 +1429,7 @@ def locate_terl_start(
             "strand": best_motif["strand"],
             "method": "walker_motif_fallback",
             "score": float(best_motif["score"]),
+            "wraps_origin": bool(best_motif.get("wraps_origin", False)),
         }
     return None
 
@@ -1142,32 +1499,49 @@ def reorient_genome_to_terl(
     *,
     circular_flags: Optional[Dict[str, bool]] = None,
     dtr_lengths: Optional[Dict[str, int]] = None,
+    dtr_overhangs: Optional[Dict[str, int]] = None,
     packaging_info: Optional[Dict[str, Any]] = None,
+    packaging_by_contig: Optional[Dict[str, Dict[str, Any]]] = None,
     prefer_dnaapler: bool = True,
     threads: int = 0,
     project_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """将验证为环状的噬菌体主 Contig 裁剪 DTR 并按 TerL / dnaapler 旋转至规范起点 1。"""
+    """将验证为环状的噬菌体 Contig 先精确裁剪 DTR 再调用 dnaapler 或内置 TerL 旋转至规范起点 1。"""
     records = _read_fasta(input_fasta)
     circular_flags = circular_flags or {}
     dtr_lengths = dtr_lengths or {}
+    dtr_overhangs = dtr_overhangs or {}
+    packaging_by_contig = packaging_by_contig or {}
     output_fasta.parent.mkdir(parents=True, exist_ok=True)
 
     if not records:
         output_fasta.write_text("", encoding="utf-8")
         return {"rotated_contigs": 0, "method": "none", "details": []}
 
-    # 严格过滤：仅将闭环 contig 送入 dnaapler，线性碎片原样保留绝不强旋
-    circular_recs = [(cid, h, s) for cid, h, s in records if circular_flags.get(cid, False)]
-    has_circ_dtr_to_trim = any((dtr_lengths.get(cid, 0) or 0) > 0 for cid, _h, _s in circular_recs)
-    if prefer_dnaapler and not has_circ_dtr_to_trim and circular_recs:
+    def _get_trimmed_core(cid: str, seq: str) -> Tuple[str, int]:
+        trim_bp = _resolve_dtr_tail_trim(
+            len(seq),
+            dtr_len=int(dtr_lengths.get(cid, 0) or 0),
+            dtr_overhang_bp=int(dtr_overhangs.get(cid, 0) or 0),
+        )
+        return _trim_dtr_tail(seq, trim_bp), trim_bp
+
+    # 严格过滤：仅将闭环 contig 送入 dnaapler；先完成 DTR 精确裁剪再旋转，避免互斥跳过 dnaapler
+    circular_trimmed: List[Tuple[str, str, str, int]] = []
+    for cid, h, s in records:
+        if circular_flags.get(cid, False):
+            core, trim_bp = _get_trimmed_core(cid, s)
+            circular_trimmed.append((cid, h, core, trim_bp))
+
+    if prefer_dnaapler and circular_trimmed:
         with tempfile.TemporaryDirectory(prefix="dnaapler_circ_") as tmp_dir:
             tp = Path(tmp_dir)
             circ_in = tp / "circular_only.fasta"
             circ_out = tp / "circular_reoriented.fasta"
-            circ_in.write_text(_format_fasta([(h, s) for _cid, h, s in circular_recs]), encoding="utf-8")
+            circ_in.write_text(_format_fasta([(h, core) for _cid, h, core, _tb in circular_trimmed]), encoding="utf-8")
             if _run_dnaapler_cli(circ_in, circ_out, threads):
                 reor_map = {cid: (h, s) for cid, h, s in _read_fasta(circ_out)}
+                trim_map = {cid: tb for cid, _h, _core, tb in circular_trimmed}
                 out_records: List[Tuple[str, str]] = []
                 details: List[Dict[str, Any]] = []
                 rotated_count = 0
@@ -1176,12 +1550,22 @@ def reorient_genome_to_terl(
                         nh, ns = reor_map[cid]
                         out_records.append((nh, ns))
                         rotated_count += 1
-                        details.append({"contig": cid, "rotated": True, "method": "dnaapler", "status": "dnaapler_reoriented"})
+                        details.append({
+                            "contig": cid,
+                            "rotated": True,
+                            "method": "dnaapler",
+                            "status": "dnaapler_reoriented",
+                            "dtr_trimmed_bp": trim_map.get(cid, 0),
+                        })
                     else:
-                        dtr_trim = dtr_lengths.get(cid, 0) or 0
-                        core = seq[: len(seq) - dtr_trim] if (20 <= dtr_trim < len(seq) // 2) else seq
+                        core, trim_bp = _get_trimmed_core(cid, seq)
                         out_records.append((full_header, core))
-                        details.append({"contig": cid, "rotated": False, "reason": "non_circular"})
+                        details.append({
+                            "contig": cid,
+                            "rotated": False,
+                            "reason": "non_circular",
+                            "dtr_trimmed_bp": trim_bp,
+                        })
                 tmp_out = output_fasta.with_name(f"{output_fasta.name}.tmp.{os.getpid()}")
                 tmp_out.write_text(_format_fasta(out_records), encoding="utf-8")
                 os.replace(tmp_out, output_fasta)
@@ -1191,13 +1575,12 @@ def reorient_genome_to_terl(
                     "details": details,
                 }
 
-    out_records: List[Tuple[str, str]] = []
-    details: List[Dict[str, Any]] = []
+    out_records = []
+    details = []
     rotated_count = 0
 
     for cid, full_header, seq in records:
-        dtr_trim = dtr_lengths.get(cid, 0) or 0
-        core = seq[: len(seq) - dtr_trim] if (20 <= dtr_trim < len(seq) // 2) else seq
+        core, dtr_trim = _get_trimmed_core(cid, seq)
         is_circ = circular_flags.get(cid, False)
 
         if not is_circ:
@@ -1205,14 +1588,14 @@ def reorient_genome_to_terl(
             details.append({"contig": cid, "rotated": False, "reason": "non_circular"})
             continue
 
-        terl = locate_terl_start(core, project_root=project_root, threads=threads)
+        terl = locate_terl_start(core, project_root=project_root, threads=threads, circular=True)
         if terl is not None:
-            st = int(terl["start"])
-            en = int(terl["end"])
+            st = int(terl["start"]) % len(core)
+            en = int(terl["end"]) % len(core)
             strand = str(terl["strand"])
             if strand == "-":
                 rc_core = _rev_comp(core)
-                new_st = len(core) - en
+                new_st = (len(core) - en) % len(core)
                 rotated_seq = rc_core[new_st:] + rc_core[:new_st]
                 tag = "reoriented=terl_minus_rc"
             else:
@@ -1231,7 +1614,7 @@ def reorient_genome_to_terl(
             })
             continue
 
-        pkg_dict = packaging_info or {}
+        pkg_dict = packaging_by_contig.get(cid) or packaging_info or {}
         pkg_strategy = pkg_dict.get("strategy")
         fwd_peak = pkg_dict.get("fwd_peak_pos")
         rev_peak = pkg_dict.get("rev_peak_pos")
@@ -1302,44 +1685,83 @@ def run_phage_assembly_postprocess(
     prefer_minimap2: bool = True,
     prefer_dnaapler: bool = True,
     project_root: Optional[Path] = None,
+    min_candidate_length_bp: int = 10_000,
 ) -> Dict[str, Any]:
-    """编排 W4.1 噬菌体组装后置精修：DTR/ITR -> 环化校验 -> 包装推断 -> TerL 标准化旋转导出。"""
+    """编排 W4.1 噬菌体组装后置精修：对主 Contig 及所有 >=10 kb 候选分别执行环化、包装与 TerL 标准化。"""
     records = _read_fasta(assembly_fasta)
     if not records:
         return {"enabled": True, "skipped": True, "reason": "assembly.fasta 为空"}
 
-    # 以最长主 Contig 作为末端包装与环化评估主对象
     sorted_records = sorted(records, key=lambda x: len(x[2]), reverse=True)
-    primary_id, primary_header, primary_seq = sorted_records[0]
+    primary_id, _primary_header, primary_seq = sorted_records[0]
 
-    dtr_info = detect_dtr_itr(primary_seq)
-    circ_info = verify_circularity_by_reads(
-        primary_seq,
-        r1,
-        r2,
-        long_reads,
-        dtr_len=dtr_info["dtr_len"],
-        threads=threads,
-        prefer_minimap2=prefer_minimap2,
-    )
-    pkg_info = infer_packaging_strategy(
-        primary_seq,
-        r1,
-        r2,
-        long_reads,
-        dtr_info=dtr_info,
-        circular_info=circ_info,
-        threads=threads,
-        prefer_minimap2=prefer_minimap2,
-    )
+    candidate_records = [
+        rec for idx, rec in enumerate(sorted_records)
+        if idx == 0 or len(rec[2]) >= min_candidate_length_bp
+    ]
 
-    header_circular = any(
-        kw in primary_header.lower()
-        for kw in ("circular=true", "circular=y", "topology=circular", "_circular")
-    )
-    is_primary_circular = bool(circ_info["verified_circular"] or header_circular)
-    circular_flags = {primary_id: is_primary_circular}
-    dtr_lengths = {primary_id: int(circ_info["dtr_trimmed_bp"])}
+    circular_flags: Dict[str, bool] = {}
+    dtr_lengths: Dict[str, int] = {}
+    packaging_by_contig: Dict[str, Dict[str, Any]] = {}
+    candidate_reports: List[Dict[str, Any]] = []
+
+    primary_dtr_info: Dict[str, Any] = {}
+    primary_circ_info: Dict[str, Any] = {}
+    primary_pkg_info: Dict[str, Any] = {}
+
+    for idx, (cid, cheader, cseq) in enumerate(candidate_records):
+        dtr_info = detect_dtr_itr(cseq)
+        circ_info = verify_circularity_by_reads(
+            cseq,
+            r1,
+            r2,
+            long_reads,
+            dtr_len=int(dtr_info["dtr_len"]),
+            dtr_overhang_bp=int(dtr_info.get("dtr_overhang_bp") or 0),
+            dtr_tail_trim_bp=int(dtr_info.get("dtr_tail_trim_bp") or 0),
+            threads=threads,
+            prefer_minimap2=prefer_minimap2,
+        )
+        core_seq = _trim_dtr_tail(cseq, int(circ_info["dtr_trimmed_bp"]))
+        pkg_info = infer_packaging_strategy(
+            core_seq,
+            r1,
+            r2,
+            long_reads,
+            dtr_info=dtr_info,
+            circular_info=circ_info,
+            threads=threads,
+            prefer_minimap2=prefer_minimap2,
+        )
+
+        header_circular = any(
+            kw in cheader.lower()
+            for kw in ("circular=true", "circular=y", "topology=circular", "_circular")
+        )
+        # 只要读段核验或 DTR 校验已运行，禁止用 header_circular 强行推翻零跨接否决结论
+        read_check_ran = circ_info.get("method") not in ("insufficient_data",)
+        is_contig_circular = (
+            bool(circ_info["verified_circular"])
+            if read_check_ran
+            else bool(circ_info["verified_circular"] or header_circular)
+        )
+
+        circular_flags[cid] = is_contig_circular
+        dtr_lengths[cid] = int(circ_info["dtr_trimmed_bp"])
+        packaging_by_contig[cid] = pkg_info
+        candidate_reports.append({
+            "contig_id": cid,
+            "length_bp": len(cseq),
+            "header_circular_hint": header_circular,
+            "is_circular": is_contig_circular,
+            "dtr_itr": dtr_info,
+            "circularity": circ_info,
+            "packaging": pkg_info,
+        })
+        if idx == 0:
+            primary_dtr_info = dtr_info
+            primary_circ_info = circ_info
+            primary_pkg_info = pkg_info
 
     std_fasta = task_dir / "assembly_phage_standardized.fasta"
     reor_info = reorient_genome_to_terl(
@@ -1347,7 +1769,8 @@ def run_phage_assembly_postprocess(
         std_fasta,
         circular_flags=circular_flags,
         dtr_lengths=dtr_lengths,
-        packaging_info=pkg_info,
+        packaging_info=primary_pkg_info,
+        packaging_by_contig=packaging_by_contig,
         prefer_dnaapler=prefer_dnaapler,
         threads=threads,
         project_root=project_root,
@@ -1357,11 +1780,12 @@ def run_phage_assembly_postprocess(
         "enabled": True,
         "primary_contig": primary_id,
         "primary_length_bp": len(primary_seq),
-        "dtr_itr": dtr_info,
-        "circularity": circ_info,
-        "packaging": pkg_info,
+        "dtr_itr": primary_dtr_info,
+        "circularity": primary_circ_info,
+        "packaging": primary_pkg_info,
         "reorientation": reor_info,
         "standardized_fasta": str(std_fasta) if std_fasta.is_file() else None,
+        "candidate_contigs": candidate_reports,
     }
     report_path = task_dir / "phage_assembly_report.json"
     tmp_path = report_path.with_name(f"{report_path.name}.tmp.{os.getpid()}")
