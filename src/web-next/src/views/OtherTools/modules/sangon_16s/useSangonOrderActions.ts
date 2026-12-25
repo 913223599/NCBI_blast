@@ -99,7 +99,7 @@ export interface SangonOrderActionsContext {
   repairingBrowser: Ref<boolean>
   showSangonAuthModal: Ref<boolean>
   sangonAuthHint: Ref<string>
-  pendingDownloadTask: Ref<{ orderNames: string[]; autoRunBlast: boolean } | null>
+  pendingDownloadTask: Ref<{ orderNames: string[]; autoRunBlast: boolean; forceRedownload?: boolean } | null>
   showCleanup: Ref<boolean>
   cleanupTargetOrders: Ref<string[]>
   showAuthModal: Ref<boolean>
@@ -196,8 +196,24 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
     }
   }
 
+  function isOrderMissingGapWithLink(ord: SangonOrderItem): boolean {
+    return (
+      ord.sample_manifest_source !== 'order_page' &&
+      (ord.missing_count || 0) > 0 &&
+      Boolean(ord.download_url || ord.cx_order_id)
+    )
+  }
+
   async function handleRunPipeline(orderNames: string[] = []): Promise<void> {
     const targets = orderNames.length ? orderNames : ctx.orderFilter.value !== 'ignored' ? ctx.checkedOrderNames.value : []
+
+    if (targets.length > 0) {
+      const targetObjs = ctx.activeOrders.value.filter((o) => targets.includes(o.dir_name))
+      if (targetObjs.some((o) => isOrderMissingGapWithLink(o))) {
+        await handleAutoDownloadOrders(targets, true, true)
+        return
+      }
+    }
 
     if (!targets.length && ctx.runnableOrdersCount.value === 0) {
       ctx.setInfo(
@@ -375,7 +391,8 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
 
   async function handleAutoDownloadOrders(
     orderNames: string[] = [],
-    autoRunBlast = ctx.autoBlastAfterDownload.value
+    autoRunBlast = ctx.autoBlastAfterDownload.value,
+    forceRedownload = false
   ): Promise<void> {
     const targets = orderNames.length
       ? orderNames
@@ -384,7 +401,10 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
         : []
 
     const targetOrderObjs = targets.length
-      ? ctx.activeOrders.value.filter((o) => targets.includes(o.dir_name) && isOrderDownloadableImpl(o))
+      ? ctx.activeOrders.value.filter((o) =>
+          targets.includes(o.dir_name) &&
+          (forceRedownload ? Boolean(o.download_url || o.cx_order_id) : isOrderDownloadableImpl(o))
+        )
       : ctx.downloadableOrders.value
 
     if (!targetOrderObjs.length) {
@@ -392,11 +412,13 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
       return
     }
 
-    const needsWebLogin = targetOrderObjs.some(
-      (o) => !o.download_zip_ready && Boolean(o.download_url || o.cx_order_id)
-    )
+    const needsWebLogin =
+      forceRedownload ||
+      targetOrderObjs.some(
+        (o) => !o.download_zip_ready && Boolean(o.download_url || o.cx_order_id)
+      )
     if (needsWebLogin && (!ctx.sangonAuth.value.account || !ctx.sangonAuth.value.password_ready)) {
-      ctx.pendingDownloadTask.value = { orderNames: targets, autoRunBlast }
+      ctx.pendingDownloadTask.value = { orderNames: targets, autoRunBlast, forceRedownload }
       openSangonAuthEditor('检测到需登录生工官网下载压缩包，请先保存一次生工账号与登录密码（保存后将自动继续下载）。')
       return
     }
@@ -409,9 +431,11 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
 
     ctx.clearFollowUpTimer()
     ctx.setInfo(
-      autoRunBlast
-        ? `正在启动自动下载并接续 16S 比对（待处理 ${targetOrderObjs.length} 个）...`
-        : `正在启动自动认领/官网下载（待处理 ${targetOrderObjs.length} 个）...`
+      forceRedownload
+        ? `检测到缺号订单，正在重走流程：重新下载并比对（待处理 ${targetOrderObjs.length} 个）...`
+        : autoRunBlast
+          ? `正在启动自动下载并接续 16S 比对（待处理 ${targetOrderObjs.length} 个）...`
+          : `正在启动自动认领/官网下载（待处理 ${targetOrderObjs.length} 个）...`
     )
     try {
       const data = await postJson<RunPipelineResponse>(`${API}/download_orders`, {
@@ -422,7 +446,8 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
         auto_confirm_fee: ctx.autoConfirmFee.value,
         evalue: '0.05',
         hitlist_size: '50',
-        force_reblast: ctx.forceReblast.value,
+        force_reblast: forceRedownload ? true : ctx.forceReblast.value,
+        force_redownload: forceRedownload,
       })
       ctx.trackingRun.value = true
       ctx.showLogs.value = true
@@ -433,7 +458,7 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
       ctx.trackingRun.value = false
       const detail = extractErrorMessage(err)
       if (detail.includes('生工账号配置') || detail.includes('账号与登录密码')) {
-        ctx.pendingDownloadTask.value = { orderNames: targets, autoRunBlast }
+        ctx.pendingDownloadTask.value = { orderNames: targets, autoRunBlast, forceRedownload }
         openSangonAuthEditor(detail)
       } else {
         ctx.setError(err)
@@ -458,7 +483,7 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
       ctx.pendingDownloadTask.value = null
       if (nextTask && ctx.sangonAuth.value.account && ctx.sangonAuth.value.password_ready) {
         ctx.setInfo('生工账号配置已保存，正在自动接续下载流程...')
-        await handleAutoDownloadOrders(nextTask.orderNames, nextTask.autoRunBlast)
+        await handleAutoDownloadOrders(nextTask.orderNames, nextTask.autoRunBlast, nextTask.forceRedownload)
         return
       }
       ctx.setInfo('生工官网账号配置已保存（密码已独立存放于本地 .sangon_auth）')
@@ -532,6 +557,40 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
     }
   }
 
+  async function handleSyncOrderManifests(orderNames: string[] = []): Promise<void> {
+    const targets = orderNames.length ? orderNames : []
+    if (!ctx.sangonAuth.value.account || !ctx.sangonAuth.value.password_ready) {
+      openSangonAuthEditor('同步生工订单样本明细需要登录生工官网，请先保存账号与登录密码。')
+      return
+    }
+    ctx.clearFollowUpTimer()
+    ctx.setInfo(
+      targets.length === 1
+        ? `正在同步订单 ${targets[0]} 的生工样本明细...`
+        : targets.length > 1
+          ? `正在同步所选 ${targets.length} 个订单的生工样本明细...`
+          : '正在同步全部订单的生工样本明细...'
+    )
+    try {
+      const data = await postJson<RunPipelineResponse>(`${API}/sync_manifests`, {
+        sangon_root: ctx.sangonRoot.value || null,
+        order_names: targets,
+      })
+      ctx.trackingRun.value = true
+      ctx.runtime.value = data.runtime || ctx.runtime.value
+      ctx.setInfo(ctx.runtime.value?.last_message || '订单明细同步任务已在后台启动')
+      ctx.scheduleFollowUpRefresh()
+    } catch (err: unknown) {
+      ctx.trackingRun.value = false
+      const detail = extractErrorMessage(err)
+      if (detail.includes('生工账号配置') || detail.includes('账号与密码')) {
+        openSangonAuthEditor(detail)
+      } else {
+        ctx.setError(err)
+      }
+    }
+  }
+
   return {
     handleSaveRoot,
     handleSaveDownloadsDir,
@@ -547,6 +606,7 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
     openSangonAuthEditor,
     closeSangonAuthEditor,
     handleAutoDownloadOrders,
+    handleSyncOrderManifests,
     handleSaveSangonAuth,
     handleClearSangonPassword,
     handleToggleAutoConfirmFee,

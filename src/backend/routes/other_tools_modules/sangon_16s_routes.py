@@ -20,6 +20,7 @@ from ...services.other_tools.mail_composer import build_sangon_result_draft
 from ...services.other_tools.sangon_downloader import (
     _collect_pending_download_targets,
     build_sangon_order_url,
+    collect_manifest_sync_targets,
 )
 from ...services.other_tools.sangon_ignore_rules import (
     ignore_orders,
@@ -36,6 +37,7 @@ from ...services.other_tools.sangon_pipeline_runner import (
     resolve_sangon_run_targets,
     run_sangon_batch_bg,
     run_sangon_download_bg,
+    run_sangon_sync_manifests_bg,
 )
 from ...services.other_tools.sangon_settings import (
     get_sangon_auth_status,
@@ -62,6 +64,7 @@ from ...services.other_tools.schemas import (
     SangonSendPreviewRequest,
     SangonSendResultRequest,
     SangonSettingsRequest,
+    SangonSyncManifestsRequest,
 )
 
 sangon_router = APIRouter()
@@ -80,6 +83,7 @@ def _execute_sangon_dirs_pipeline(
     evalue: str = "0.05",
     hitlist_size: str = "50",
     force_reblast: bool = False,
+    force_reextract: bool = False,
     progress_start: int = 0,
     progress_end: int = 100,
 ) -> Dict[str, Any]:
@@ -92,6 +96,7 @@ def _execute_sangon_dirs_pipeline(
         evalue=evalue,
         hitlist_size=hitlist_size,
         force_reblast=force_reblast,
+        force_reextract=force_reextract,
         progress_start=progress_start,
         progress_end=progress_end,
     )
@@ -286,7 +291,11 @@ async def download_sangon_orders_endpoint(req: Optional[SangonDownloadRequest] =
         raise HTTPException(status_code=400, detail=f"生工 16S 目录不存在: {root_path}")
     dl_dir = ot._sangon_downloads_or_default(params.downloads_dir)
 
-    collected = _collect_pending_download_targets(root_path, order_names=params.order_names or None)
+    collected = _collect_pending_download_targets(
+        root_path,
+        order_names=params.order_names or None,
+        force_redownload=params.force_redownload,
+    )
     targets: List[Dict[str, Any]] = collected["targets"]
     if not targets:
         if collected["skipped"]:
@@ -296,7 +305,7 @@ async def download_sangon_orders_endpoint(req: Optional[SangonDownloadRequest] =
 
     dl_cands = (
         scan_downloads_for_sangon_zips(dl_dir, order_nos=[t["order_no"] for t in targets])
-        if dl_dir.exists()
+        if (dl_dir.exists() and not params.force_redownload)
         else []
     )
     dl_ready_nos = {c["order_no"] for c in dl_cands}
@@ -318,7 +327,11 @@ async def download_sangon_orders_endpoint(req: Optional[SangonDownloadRequest] =
         if params.auto_confirm_fee is not None
         else bool(settings.get("auto_confirm_fee", True))
     )
-    mode_label = "自动下载并比对" if params.auto_run_blast else "自动下载压缩包"
+    mode_label = (
+        "重新下载并比对"
+        if (params.force_redownload and params.auto_run_blast)
+        else ("重新下载压缩包" if params.force_redownload else ("自动下载并比对" if params.auto_run_blast else "自动下载压缩包"))
+    )
     _begin_sangon_runtime(
         ot,
         stage="downloading",
@@ -339,6 +352,42 @@ async def download_sangon_orders_endpoint(req: Optional[SangonDownloadRequest] =
             confirm_fee=confirm_fee,
             needs_web_login=needs_web_login,
         ),
+    )
+    return {"status": "started", "runtime": ot._snapshot_sangon_runtime()}
+
+
+@sangon_router.post("/sangon_16s/sync_manifests")
+async def sync_sangon_manifests_endpoint(req: Optional[SangonSyncManifestsRequest] = Body(default=None)):
+    """后台异步登录生工官网同步历史/指定订单的真实样本明细（含送测总数、失败样本与原因）。"""
+    ot = _ot()
+    params = req or SangonSyncManifestsRequest()
+    root_path = ot._sangon_root_or_default(params.sangon_root)
+    if not root_path.exists():
+        raise HTTPException(status_code=400, detail=f"生工 16S 目录不存在: {root_path}")
+
+    targets = collect_manifest_sync_targets(root_path, order_names=params.order_names or None)
+    if not targets:
+        raise HTTPException(
+            status_code=400,
+            detail="未找到具备生工订单链接的目录（请先执行一次「检查新订单」补齐下载页链接）",
+        )
+
+    account, password = resolve_sangon_credentials()
+    if not account or not password:
+        raise HTTPException(
+            status_code=400,
+            detail="需要登录生工官网同步样本明细，请先在「生工账号配置」中填写账号与密码",
+        )
+
+    _begin_sangon_runtime(
+        ot,
+        stage="syncing_manifests",
+        total=len(targets),
+        start_msg=f"启动生工订单明细同步，待处理 {len(targets)} 个订单",
+    )
+    asyncio.get_running_loop().run_in_executor(
+        None,
+        lambda: run_sangon_sync_manifests_bg(ot, targets, account=account, password=password),
     )
     return {"status": "started", "runtime": ot._snapshot_sangon_runtime()}
 

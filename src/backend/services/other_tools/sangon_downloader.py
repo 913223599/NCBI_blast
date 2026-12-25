@@ -18,6 +18,7 @@ from src.utils.headless_browser_manager import get_launch_options, repair_headle
 
 from .sangon_ignore_rules import list_ignored_orders, normalize_order_key
 from .sangon_mail_scanner import SangonMailIndex, create_sangon_subdirs
+from .sangon_order_manifest import parse_order_sample_rows, save_order_manifest
 from .sangon_zip_importer import import_order_zips_from_downloads
 
 logger = logging.getLogger("api.other_tools.sangon_downloader")
@@ -72,6 +73,93 @@ def sanitize_zip_filename(raw_name: str, order_no: str) -> str:
     if not cleaned.lower().endswith(".zip"):
         cleaned = f"{cleaned}.zip"
     return cleaned
+
+
+def extract_order_sample_manifest_from_page(page: Any, order_no: str) -> Optional[Dict[str, Any]]:
+    """从已就绪的生工订单详情页提取样本明细行（含禁用/失败行），失败时返回 None。"""
+    try:
+        raw_rows = page.evaluate(
+            """() => {
+                const boxes = Array.from(document.querySelectorAll('input.cxids'));
+                let rows = [];
+                if (boxes.length > 0) {
+                    const seen = new Set();
+                    for (const cb of boxes) {
+                        const tr = cb.closest('tr');
+                        if (!tr || seen.has(tr)) continue;
+                        seen.add(tr);
+                        const cells = Array.from(tr.querySelectorAll('td'))
+                            .map((td) => (td.innerText || '').replace(/\\s+/g, ' ').trim())
+                            .filter(Boolean);
+                        rows.push({
+                            cells,
+                            disabled: Boolean(cb.disabled),
+                            checked: Boolean(cb.checked),
+                        });
+                    }
+                    return rows;
+                }
+                const tables = Array.from(document.querySelectorAll('table'));
+                for (const tbl of tables) {
+                    const trs = Array.from(tbl.querySelectorAll('tr'));
+                    const matched = [];
+                    for (const tr of trs) {
+                        const tds = Array.from(tr.querySelectorAll('td'));
+                        if (tds.length < 3) continue;
+                        const cells = tds
+                            .map((td) => (td.innerText || '').replace(/\\s+/g, ' ').trim())
+                            .filter(Boolean);
+                        if (cells.length === 0) continue;
+                        const joined = cells.join(' ');
+                        if (/\\b\\d{10,20}\\b/.test(joined) || /-\\d+/.test(joined)) {
+                            const cb = tr.querySelector("input[type='checkbox']");
+                            matched.push({
+                                cells,
+                                disabled: cb ? Boolean(cb.disabled) : false,
+                                checked: cb ? Boolean(cb.checked) : false,
+                            });
+                        }
+                    }
+                    if (matched.length > rows.length) rows = matched;
+                }
+                return rows;
+            }"""
+        )
+    except Exception as exc:
+        logger.debug("从生工订单页提取样本明细跳过 (%s): %s", order_no, exc)
+        return None
+    if not isinstance(raw_rows, list) or not raw_rows:
+        return None
+    manifest = parse_order_sample_rows(order_no, raw_rows)
+    if int(manifest.get("submitted_total") or 0) <= 0:
+        return None
+    return manifest
+
+
+def _try_capture_order_manifest(
+    page: Any,
+    order_no: str,
+    dir_name: str,
+    order_path: Optional[Path],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[Dict[str, Any]]:
+    if order_path is None:
+        return None
+    manifest = extract_order_sample_manifest_from_page(page, order_no)
+    if manifest is None:
+        return None
+    try:
+        save_order_manifest(order_path, manifest)
+    except OSError as exc:
+        logger.warning("保存生工订单样本明细失败 (%s): %s", dir_name, exc)
+        return None
+    if log_cb:
+        log_cb(
+            f"已同步订单 {dir_name} 样本明细: 送测 {manifest['submitted_total']}，"
+            f"成功 {manifest['succeeded_count']}，失败 {manifest['failed_count']}"
+            + (f"，处理中 {manifest['pending_count']}" if manifest["pending_count"] else "")
+        )
+    return manifest
 
 
 def detect_visible_captcha(page: Any) -> str:
@@ -313,8 +401,10 @@ class SangonBrowserSession:
         dir_name: str,
         url: str,
         log_cb: Optional[Callable[[str], None]],
+        order_path: Optional[Path] = None,
     ) -> tuple[Optional[Dict[str, Any]], Any]:
         self._ensure_order_page_ready(url, log_cb=log_cb)
+        _try_capture_order_manifest(page, order_no, dir_name, order_path, log_cb=log_cb)
         sel_all = page.locator("#cxSelectAll")
         if sel_all.count() == 0:
             return {
@@ -421,6 +511,8 @@ class SangonBrowserSession:
         dir_name: str,
         fee_confirmed: bool,
         notice_dialogs: List[str],
+        *,
+        force_redownload: bool = False,
     ) -> tuple[Path, Dict[str, Any]]:
         suggested = sanitize_zip_filename(getattr(dl, "suggested_filename", ""), order_no)
         zip_dir = order_path / "原始压缩包"
@@ -431,6 +523,10 @@ class SangonBrowserSession:
         dl.save_as(str(tmp_zip))
         try:
             entry_count = _validate_zip_file(tmp_zip)
+            if force_redownload:
+                for old_zip in list(zip_dir.glob("*.zip")):
+                    if old_zip.resolve() != final_zip.resolve():
+                        old_zip.unlink(missing_ok=True)
             tmp_zip.replace(final_zip)
         except Exception:
             if tmp_zip.exists():
@@ -454,12 +550,57 @@ class SangonBrowserSession:
             "message": f"下载并校验完成 ({final_zip.name}, {size_bytes / (1024 * 1024):.2f} MB, {entry_count} 项)",
         }
 
+    def fetch_order_manifest(
+        self,
+        order_meta: Dict[str, Any],
+        *,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """仅打开生工订单详情页抓取样本明细并落盘，不触发压缩包下载。"""
+        order_no = str(order_meta.get("order_no") or "").strip()
+        dir_name = str(order_meta.get("dir_name") or "").strip()
+        order_path = Path(order_meta["order_path"])
+        url = build_sangon_order_url(
+            cx_order_id=str(order_meta.get("cx_order_id") or ""),
+            download_url=str(order_meta.get("download_url") or ""),
+        )
+        if not url:
+            return {
+                "order_no": order_no,
+                "dir_name": dir_name,
+                "status": "skipped_no_url",
+                "message": "缺少 cxOrderID 与订单下载链接（请先执行一次检查新订单）",
+            }
+        self._ensure_order_page_ready(url, log_cb=log_cb)
+        manifest = _try_capture_order_manifest(self._page, order_no, dir_name, order_path, log_cb=log_cb)
+        if manifest is None:
+            return {
+                "order_no": order_no,
+                "dir_name": dir_name,
+                "status": "skipped_unavailable",
+                "message": "订单页未解析到可识别的样本明细行",
+            }
+        return {
+            "order_no": order_no,
+            "dir_name": dir_name,
+            "status": "synced",
+            "submitted_total": manifest["submitted_total"],
+            "succeeded_count": manifest["succeeded_count"],
+            "failed_count": manifest["failed_count"],
+            "pending_count": manifest["pending_count"],
+            "message": (
+                f"已同步明细（送测 {manifest['submitted_total']}，"
+                f"成功 {manifest['succeeded_count']}，失败 {manifest['failed_count']}）"
+            ),
+        }
+
     def download_order(
         self,
         order_meta: Dict[str, Any],
         *,
         auto_confirm_fee: bool = True,
         log_cb: Optional[Callable[[str], None]] = None,
+        force_redownload: bool = False,
     ) -> Dict[str, Any]:
         """在当前会话内打开指定订单页面并下载测序结果 zip 到 <order_dir>/原始压缩包/。"""
         page = self._page
@@ -478,7 +619,9 @@ class SangonBrowserSession:
                 "message": "缺少 cxOrderID 与订单下载链接（请先执行一次检查新订单）",
             }
 
-        early_result, confirm_btn = self._prepare_pack_modal(page, order_no, dir_name, url, log_cb)
+        early_result, confirm_btn = self._prepare_pack_modal(
+            page, order_no, dir_name, url, log_cb, order_path=order_path
+        )
         if early_result is not None:
             return early_result
 
@@ -531,7 +674,13 @@ class SangonBrowserSession:
                 )
 
             _, res_payload = self._save_and_verify_order_zip(
-                captured_downloads[0], order_path, order_no, dir_name, fee_confirmed, notice_dialogs
+                captured_downloads[0],
+                order_path,
+                order_no,
+                dir_name,
+                fee_confirmed,
+                notice_dialogs,
+                force_redownload=force_redownload,
             )
             return res_payload
         finally:
@@ -552,6 +701,7 @@ def _collect_pending_download_targets(
     *,
     order_names: Optional[List[str]] = None,
     ignored_orders: Optional[Iterable[str]] = None,
+    force_redownload: bool = False,
 ) -> Dict[str, Any]:
     """筛选待下载订单目录及附加的 cxOrderID/download_url 元数据。"""
     resolved_ignored = (
@@ -589,7 +739,7 @@ def _collect_pending_download_targets(
 
         zip_dir = order_dir / "原始压缩包"
         existing_zips = list(zip_dir.glob("*.zip")) if zip_dir.exists() else []
-        if existing_zips:
+        if existing_zips and not force_redownload:
             skipped_items.append({
                 "order_no": order_no,
                 "dir_name": order_dir.name,
@@ -625,6 +775,7 @@ def download_sangon_orders(
     headless: Optional[bool] = None,
     timeout_ms: Optional[int] = None,
     ignored_orders: Optional[Iterable[str]] = None,
+    force_redownload: bool = False,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     session_factory: Optional[Callable[..., Any]] = None,
@@ -632,13 +783,17 @@ def download_sangon_orders(
     """
     批量自动获取生工订单测序压缩包（优先认领本机 Downloads 既有包，其余登录生工单会话顺序下载落盘）。
     单订单原子校验落盘，具备天然断点续传保护；若触发人机验证立刻中止并返回明确标记。
+    当 force_redownload=True 时跳过本地已有包与 Downloads 旧包认领，直接从官网重新下载并更新明细。
     """
     r_dir = Path(root_dir)
     d_dir = Path(downloads_dir)
     r_dir.mkdir(parents=True, exist_ok=True)
 
     collected = _collect_pending_download_targets(
-        r_dir, order_names=order_names, ignored_orders=ignored_orders
+        r_dir,
+        order_names=order_names,
+        ignored_orders=ignored_orders,
+        force_redownload=force_redownload,
     )
     targets: List[Dict[str, Any]] = collected["targets"]
     items: List[Dict[str, Any]] = list(collected["skipped"])
@@ -655,9 +810,9 @@ def download_sangon_orders(
             "processed_dir_names": [],
         }
 
-    # 第一步：优先从浏览器下载目录认领已下好的有效压缩包，避免重复下载
+    # 第一步：默认优先从浏览器下载目录认领已下好的有效压缩包；重走流程时不认领旧包
     claimed_by_dir: Dict[str, Dict[str, Any]] = {}
-    if d_dir.exists() and d_dir.is_dir():
+    if not force_redownload and d_dir.exists() and d_dir.is_dir():
         imp = import_order_zips_from_downloads(
             r_dir,
             d_dir,
@@ -718,11 +873,19 @@ def download_sangon_orders(
                 if progress_cb:
                     progress_cb(idx, total_web, target["dir_name"])
                 try:
-                    res = session.download_order(
-                        target,
-                        auto_confirm_fee=auto_confirm_fee,
-                        log_cb=log_cb,
-                    )
+                    if force_redownload:
+                        res = session.download_order(
+                            target,
+                            auto_confirm_fee=auto_confirm_fee,
+                            log_cb=log_cb,
+                            force_redownload=True,
+                        )
+                    else:
+                        res = session.download_order(
+                            target,
+                            auto_confirm_fee=auto_confirm_fee,
+                            log_cb=log_cb,
+                        )
                     items.append(res)
                     st = res.get("status")
                     if st == "downloaded":
@@ -782,5 +945,133 @@ def download_sangon_orders(
         "captcha_blocked": captcha_blocked,
         "items": items,
         "processed_dir_names": processed_dir_names,
+    }
+
+
+def collect_manifest_sync_targets(
+    root_dir: Path,
+    *,
+    order_names: Optional[List[str]] = None,
+    ignored_orders: Optional[Iterable[str]] = None,
+) -> List[Dict[str, Any]]:
+    """收集具备订单页链接且未忽略的订单目标，供同步样本明细使用。"""
+    resolved_ignored = (
+        {normalize_order_key(k) for k in ignored_orders if normalize_order_key(k)}
+        if ignored_orders is not None
+        else set(list_ignored_orders().keys())
+    )
+    index = SangonMailIndex(root_dir)
+    index.load()
+
+    candidate_dirs: List[Path] = []
+    if order_names:
+        for name in order_names:
+            p = root_dir / name
+            if p.exists() and p.is_dir():
+                candidate_dirs.append(p)
+    elif root_dir.exists():
+        for child in sorted(root_dir.iterdir(), key=lambda p: p.name, reverse=True):
+            if child.is_dir() and re.match(r"^\d{8}_\d+", child.name):
+                candidate_dirs.append(child)
+
+    targets: List[Dict[str, Any]] = []
+    for order_dir in candidate_dirs:
+        order_no = order_dir.name.split("_", 1)[1] if "_" in order_dir.name else order_dir.name
+        if normalize_order_key(order_no) in resolved_ignored:
+            continue
+        meta = index.get_order(order_no)
+        cx_order_id = str(meta.get("cx_order_id") or "").strip()
+        download_url = str(meta.get("download_url") or "").strip()
+        if not build_sangon_order_url(cx_order_id, download_url):
+            continue
+        targets.append({
+            "order_no": order_no,
+            "dir_name": order_dir.name,
+            "order_path": str(order_dir),
+            "cx_order_id": cx_order_id,
+            "download_url": download_url,
+        })
+    return targets
+
+
+def sync_sangon_order_manifests(
+    targets: List[Dict[str, Any]],
+    *,
+    account: str = "",
+    password: str = "",
+    headless: Optional[bool] = None,
+    timeout_ms: Optional[int] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    session_factory: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """复用单一浏览器会话批量同步生工订单详情页的真实样本明细。"""
+    if not targets:
+        return {
+            "total": 0,
+            "synced_count": 0,
+            "skipped_count": 0,
+            "failed_count": 0,
+            "captcha_blocked": False,
+            "items": [],
+        }
+    if not (account or "").strip() or not (password or ""):
+        raise SangonLoginError("需要登录生工官网同步明细，请先配置生工账号或密码")
+
+    factory = session_factory or SangonBrowserSession
+    launch_cfg = get_launch_options(headless_override=headless)
+    eff_headless = bool(launch_cfg.get("headless", True)) if headless is None else headless
+    eff_timeout = int(launch_cfg.get("timeout_ms", 90000)) if timeout_ms is None else timeout_ms
+
+    items: List[Dict[str, Any]] = []
+    synced_count = 0
+    skipped_count = 0
+    failed_count = 0
+    captcha_blocked = False
+    total_cnt = len(targets)
+
+    with factory(account, password, headless=eff_headless, timeout_ms=eff_timeout) as session:
+        for idx, target in enumerate(targets, start=1):
+            if progress_cb:
+                progress_cb(idx, total_cnt, target["dir_name"])
+            try:
+                res = session.fetch_order_manifest(target, log_cb=log_cb)
+                items.append(res)
+                st = res.get("status")
+                if st == "synced":
+                    synced_count += 1
+                else:
+                    skipped_count += 1
+                if log_cb:
+                    log_cb(f"({idx}/{total_cnt}) {target['dir_name']}: {res.get('message', st)}")
+            except SangonCaptchaError as exc:
+                captcha_blocked = True
+                failed_count += 1
+                msg = str(exc)
+                items.append({"order_no": target["order_no"], "dir_name": target["dir_name"], "status": "failed", "message": msg})
+                if log_cb:
+                    log_cb(f"[中止] {msg}")
+                break
+            except SangonLoginError as exc:
+                failed_count += 1
+                msg = str(exc)
+                items.append({"order_no": target["order_no"], "dir_name": target["dir_name"], "status": "failed", "message": msg})
+                if log_cb:
+                    log_cb(f"[登录失败] {msg}")
+                break
+            except Exception as exc:
+                failed_count += 1
+                msg = f"同步明细异常: {exc}"
+                items.append({"order_no": target["order_no"], "dir_name": target["dir_name"], "status": "failed", "message": msg})
+                if log_cb:
+                    log_cb(f"[失败] {target['dir_name']}: {msg}")
+
+    return {
+        "total": total_cnt,
+        "synced_count": synced_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "captcha_blocked": captcha_blocked,
+        "items": items,
     }
 

@@ -24,7 +24,7 @@ from .mail_composer import (
     resolve_safe_send_target,
     send_mail_compat,
 )
-from .sangon_downloader import download_sangon_orders
+from .sangon_downloader import download_sangon_orders, sync_sangon_order_manifests
 from .sangon_ignore_rules import list_ignored_orders, normalize_order_key
 from .sangon_order_annotator import annotate_sangon_orders
 from .sangon_order_inspector import normalize_sangon_csv_table
@@ -41,6 +41,7 @@ def execute_sangon_dirs_pipeline(
     evalue: str = "0.05",
     hitlist_size: str = "50",
     force_reblast: bool = False,
+    force_reextract: bool = False,
     progress_start: int = 0,
     progress_end: int = 100,
 ) -> Dict[str, Any]:
@@ -59,7 +60,9 @@ def execute_sangon_dirs_pipeline(
         ot._sangon_pipeline_state["current_stage"] = "extracting"
         ot._append_sangon_log(f"({idx}/{total_orders}) 正在检查订单目录: {order_dir.name}")
 
-        fastas, res_dir = _prepare_order_fastas(ot, root_path, order_dir, downloads_dir)
+        fastas, res_dir = _prepare_order_fastas(
+            ot, root_path, order_dir, downloads_dir, force_reextract=force_reextract
+        )
         if not fastas:
             skipped_missing += 1
             ot._append_sangon_log(
@@ -119,6 +122,8 @@ def _prepare_order_fastas(
     root_path: Path,
     order_dir: Path,
     downloads_dir: Optional[str],
+    *,
+    force_reextract: bool = False,
 ) -> Tuple[List[Path], Path]:
     zip_dir = order_dir / "原始压缩包"
     raw_dir = order_dir / "原始数据"
@@ -128,7 +133,12 @@ def _prepare_order_fastas(
 
     fastas = sorted([p for p in raw_dir.rglob("*.1.fasta") if "haplotype" not in p.name.lower()])
     has_zip = zip_dir.exists() and any(zip_dir.glob("*.zip"))
-    if not fastas and not has_zip:
+    if force_reextract and has_zip:
+        ot._append_sangon_log(f"重走流程：清空旧解压数据并重新解压 {order_dir.name}")
+        shutil.rmtree(raw_dir, ignore_errors=True)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        fastas = []
+    elif not fastas and not has_zip:
         dl_dir = ot._sangon_downloads_or_default(downloads_dir)
         imp = import_order_zips_from_downloads(
             root_path, dl_dir, order_names=[order_dir.name], auto_create_order=False
@@ -406,6 +416,7 @@ def run_sangon_download_bg(
             password=password,
             auto_confirm_fee=confirm_fee,
             headless=None,
+            force_redownload=bool(getattr(params, "force_redownload", False)),
             progress_cb=_on_dl_prog,
             log_cb=lambda m: ot._append_sangon_log(m),
         )
@@ -425,13 +436,15 @@ def run_sangon_download_bg(
             ot._append_sangon_log(
                 f"自动下载阶段结束（认领 {claimed_cnt}，官网下载 {downloaded_cnt}），开始衔接 16S BLAST 比对..."
             )
+            is_redownload = bool(getattr(params, "force_redownload", False))
             blast_res = execute_dirs_fn(
                 root_path,
                 ready_dirs,
                 downloads_dir=str(dl_dir),
                 evalue=params.evalue,
                 hitlist_size=params.hitlist_size,
-                force_reblast=params.force_reblast,
+                force_reblast=params.force_reblast or is_redownload,
+                force_reextract=is_redownload,
                 progress_start=dl_end_pct,
                 progress_end=100,
             )
@@ -466,6 +479,68 @@ def run_sangon_download_bg(
             ot._sangon_pipeline_state["summary"] = {
                 "total": total_cnt,
                 "processed": processed_cnt,
+                "skipped_missing": skipped_cnt,
+                "failed": failed_cnt,
+            }
+
+
+def run_sangon_sync_manifests_bg(
+    ot: Any,
+    targets: List[Dict[str, Any]],
+    *,
+    account: str,
+    password: str,
+) -> None:
+    """后台线程执行生工订单详情页样本明细批量同步。"""
+    total_cnt = len(targets)
+    synced_cnt = 0
+    skipped_cnt = 0
+    failed_cnt = 0
+    try:
+        def _on_prog(idx: int, total: int, dname: str) -> None:
+            ot._sangon_pipeline_state["current_order"] = dname
+            ot._sangon_pipeline_state["current_stage"] = "syncing_manifests"
+            ot._sangon_pipeline_state["progress"] = int(((idx - 1) / max(1, total)) * 100)
+
+        _ensure_browser_ready_for_sangon(ot)
+        res = sync_sangon_order_manifests(
+            targets,
+            account=account,
+            password=password,
+            headless=None,
+            progress_cb=_on_prog,
+            log_cb=lambda m: ot._append_sangon_log(m),
+        )
+        synced_cnt = res["synced_count"]
+        skipped_cnt = res["skipped_count"]
+        failed_cnt = res["failed_count"]
+        captcha_blocked = res.get("captcha_blocked", False)
+        if captcha_blocked:
+            final_msg = f"已停止：生工触发安全/人机验证（已同步 {synced_cnt} 个，失败 {failed_cnt} 个）"
+        elif failed_cnt > 0:
+            final_msg = f"订单明细同步结束：成功 {synced_cnt} 个，跳过 {skipped_cnt} 个，失败 {failed_cnt} 个"
+        else:
+            final_msg = f"订单明细同步完成：成功 {synced_cnt} 个" + (
+                f"，跳过 {skipped_cnt} 个" if skipped_cnt else ""
+            )
+        ot._sangon_pipeline_state["progress"] = 100
+        ot._sangon_pipeline_state["current_stage"] = (
+            "failed" if (failed_cnt > 0 and synced_cnt == 0) or captcha_blocked else "completed"
+        )
+        ot._append_sangon_log(final_msg, level="warning" if failed_cnt > 0 or captcha_blocked else "info")
+    except Exception as exc:
+        failed_cnt += 1
+        ot._sangon_pipeline_state["current_stage"] = "failed"
+        ot._sangon_pipeline_state["progress"] = 100
+        ot._append_sangon_log(f"同步订单明细异常: {exc}", level="error")
+    finally:
+        with ot._sangon_pipeline_lock:
+            ot._sangon_pipeline_state["running"] = False
+            ot._sangon_pipeline_state["current_order"] = None
+            ot._sangon_pipeline_state["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ot._sangon_pipeline_state["summary"] = {
+                "total": total_cnt,
+                "processed": synced_cnt,
                 "skipped_missing": skipped_cnt,
                 "failed": failed_cnt,
             }

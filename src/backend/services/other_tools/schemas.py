@@ -150,6 +150,12 @@ class SangonDownloadRequest(BaseModel):
     evalue: str = "0.05"
     hitlist_size: str = "50"
     force_reblast: bool = False
+    force_redownload: bool = False
+
+
+class SangonSyncManifestsRequest(BaseModel):
+    sangon_root: Optional[str] = None
+    order_names: List[str] = []
 
 
 class SangonIgnoreRequest(BaseModel):

@@ -41,7 +41,9 @@ const {
   runtimeLogsList, activeAdvancedTags, filteredResultRows, pagedResultRows, preservedRowMap,
   checkedResultQueries, sendingToPreservation, allResultRowsChecked,
   completedOrdersCount,
-  totalIdentifiedSamples, allChecked, isOrderMarkedNew,
+  totalIdentifiedSamples,
+  totalFailedSamples,
+  allChecked, isOrderMarkedNew,
   statusLabel, toggleCheckAll, toggleCheckAllResults, handleResultCheckClick,
   handleResultCheckChange, toggleResultRowSelection,
   selectUnpreservedResults, invertResultSelection, clearResultSelection,
@@ -54,7 +56,7 @@ const {
   confirmSendResultMail, handleCheckNewOrders, handleInitOrderFromMail, handleRunPipeline,
   openCleanupModal, confirmCleanup, openAuthEditor, closeAuthEditor, saveMailConfig, openSangonAuthEditor,
   closeSangonAuthEditor, handleSaveSangonAuth, handleClearSangonPassword,
-  handleToggleAutoConfirmFee, handleRepairBrowser, handleAutoDownloadOrders,
+  handleToggleAutoConfirmFee, handleRepairBrowser, handleAutoDownloadOrders, handleSyncOrderManifests,
 } = useSangonPipeline(mailRecordsRef)
 
 const resultTableBodyRef = ref<HTMLElement | null>(null)
@@ -137,6 +139,9 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
       <div class="metric-card">
         <div class="metric-label">{{ t('other.sangon.metric_samples') }}</div>
         <div class="metric-val">{{ totalIdentifiedSamples }}</div>
+        <div v-if="totalFailedSamples > 0" class="metric-sub metric-warn-sub">
+          生工失败 {{ totalFailedSamples }}
+        </div>
       </div>
       <div class="metric-card">
         <div class="metric-label">{{ t('other.sangon.metric_status') }}</div>
@@ -336,6 +341,14 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
                 type="button"
                 class="menu-item"
                 :disabled="busy || runtime.running"
+                @click="close(); handleSyncOrderManifests([])"
+              >
+                同步生工订单明细（核实失败样本）
+              </button>
+              <button
+                type="button"
+                class="menu-item"
+                :disabled="busy || runtime.running"
                 @click="close(); handleImportDownloads(false)"
               >
                 扫描并认领浏览器下载包
@@ -491,10 +504,42 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
             <td>{{ ord.zip_count }}</td>
             <td>{{ ord.consensus_fasta_count }} / {{ ord.ab1_count }}</td>
             <td>{{ ord.blast_report_count }}</td>
-            <td>
+            <td class="sample-stat-cell">
               <template v-if="ord.has_result_csv">
-                <strong>{{ ord.total_samples }}</strong>
-                (<span class="hit-ok">{{ ord.with_hits }}</span> / <span class="hit-none">{{ ord.no_hits }}</span>)
+                <span class="sample-stat-main">
+                  <strong>{{ ord.total_samples }}</strong>
+                  <span
+                    v-if="ord.sample_manifest_source === 'order_page' && (ord.submitted_total || 0) > 0"
+                    class="sample-submitted-total"
+                  > / {{ ord.submitted_total }}</span>
+                  (<span class="hit-ok">{{ ord.with_hits }}</span> / <span class="hit-none">{{ ord.no_hits }}</span>)
+                </span>
+                <span
+                  v-if="ord.sample_manifest_source === 'order_page' && (ord.failed_count || 0) > 0"
+                  class="sample-fail-badge"
+                  :title="(ord.failed_samples || []).map(s => `${s.sample_no}${s.reason ? ' (' + s.reason + ')' : ''}`).join(', ')"
+                >
+                  失败 {{ ord.failed_count }}
+                </span>
+                <span
+                  v-if="ord.sample_manifest_source === 'order_page' && (ord.pending_count || 0) > 0"
+                  class="sample-pending-badge"
+                >
+                  处理中 {{ ord.pending_count }}
+                </span>
+                <span
+                  v-else-if="(ord.missing_count || 0) > 0"
+                  class="sample-gap-badge"
+                  :title="`本地序号推断疑似缺号（未同步生工明细，不含末尾失败）：${(ord.missing_sample_nos || []).join(', ')}`"
+                >
+                  缺号 {{ ord.missing_count }}
+                </span>
+              </template>
+              <template v-else-if="ord.sample_manifest_source === 'order_page' && (ord.submitted_total || 0) > 0">
+                <span class="sample-stat-main">
+                  {{ ord.succeeded_count || 0 }} / {{ ord.submitted_total }}
+                </span>
+                <span v-if="(ord.failed_count || 0) > 0" class="sample-fail-badge">失败 {{ ord.failed_count }}</span>
               </template>
               <span v-else>-</span>
             </td>
@@ -594,7 +639,15 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
                         :disabled="runtime.running"
                         @click="close(); handleRunPipeline([ord.dir_name])"
                       >
-                        {{ ord.status === 'completed' ? '重新运行比对' : '立即运行此订单' }}
+                        {{
+                          ord.sample_manifest_source !== 'order_page' &&
+                          (ord.missing_count || 0) > 0 &&
+                          Boolean(ord.download_url || ord.cx_order_id)
+                            ? '重新下载并比对'
+                            : ord.status === 'completed'
+                              ? '重新运行比对'
+                              : '立即运行此订单'
+                        }}
                       </button>
                       <button
                         type="button"
@@ -604,6 +657,15 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
                         @click="close(); handleClaimSingleOrder(ord)"
                       >
                         认领浏览器下载包
+                      </button>
+                      <button
+                        type="button"
+                        v-if="ord.download_url || ord.cx_order_id"
+                        class="menu-item"
+                        :disabled="busy || runtime.running"
+                        @click="close(); handleSyncOrderManifests([ord.dir_name])"
+                      >
+                        同步订单样本明细
                       </button>
                       <a
                         v-if="ord.download_url"
@@ -781,6 +843,74 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
             定位 CSV
           </button>
         </div>
+      </div>
+
+      <div
+        v-if="
+          selectedOrder.sample_manifest_source === 'order_page' &&
+          ((selectedOrder.failed_count || 0) > 0 || (selectedOrder.pending_count || 0) > 0)
+        "
+        class="sample-gap-banner confirmed"
+        data-testid="sangon-sample-gap-banner"
+      >
+        <div class="sample-gap-body">
+          <strong>
+            生工原始明细：送测 {{ selectedOrder.submitted_total }}，成功取回 {{ selectedOrder.succeeded_count }}，失败 {{ selectedOrder.failed_count || 0 }}
+            <template v-if="(selectedOrder.pending_count || 0) > 0">，处理中 {{ selectedOrder.pending_count }}</template>
+          </strong>
+          <span v-if="selectedOrder.manifest_synced_at" class="sample-gap-time">
+            同步于 {{ selectedOrder.manifest_synced_at }}
+          </span>
+          <div v-if="(selectedOrder.failed_samples || []).length > 0" class="sample-gap-list">
+            <span
+              v-for="fs in selectedOrder.failed_samples"
+              :key="`${fs.sample_no}-${fs.status}`"
+              :class="['sample-gap-chip', fs.status === 'pending' ? 'pending' : 'failed']"
+            >
+              {{ fs.sample_no }}<template v-if="fs.reason"> · {{ fs.reason }}</template><template v-else-if="fs.status_text"> · {{ fs.status_text }}</template>
+            </span>
+          </div>
+        </div>
+        <button
+          v-if="selectedOrder.download_url || selectedOrder.cx_order_id"
+          type="button"
+          class="btn-mini"
+          data-testid="sangon-sync-manifest-btn"
+          :disabled="busy || runtime.running"
+          @click="handleSyncOrderManifests([selectedOrder.dir_name])"
+        >
+          重新同步明细
+        </button>
+      </div>
+      <div
+        v-else-if="(selectedOrder.missing_count || 0) > 0"
+        class="sample-gap-banner inferred"
+        data-testid="sangon-sample-gap-banner"
+      >
+        <div class="sample-gap-body">
+          <strong>
+            疑似缺号 {{ selectedOrder.missing_count }} 个（按本地序号 1-{{ selectedOrder.expected_sample_span }} 推断，不含末尾失败，可能为生工失败或送测跳号）
+          </strong>
+          <div class="sample-gap-list">
+            <span
+              v-for="no in selectedOrder.missing_sample_nos"
+              :key="no"
+              class="sample-gap-chip inferred"
+            >
+              {{ no }}
+            </span>
+          </div>
+        </div>
+        <button
+          v-if="selectedOrder.download_url || selectedOrder.cx_order_id"
+          type="button"
+          class="btn-mini primary"
+          data-testid="sangon-sync-manifest-btn"
+          :disabled="busy || runtime.running"
+          @click="handleSyncOrderManifests([selectedOrder.dir_name])"
+        >
+          同步生工明细
+        </button>
       </div>
 
       <div v-if="resultRows.length > 0" class="csv-table-scroll">

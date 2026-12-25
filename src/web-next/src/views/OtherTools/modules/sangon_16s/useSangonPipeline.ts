@@ -193,7 +193,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   const autoConfirmFee = ref(true)
   const initializedSangonSettings = ref(false)
   const autoBlastAfterDownload = ref(true)
-  const pendingDownloadTask = ref<{ orderNames: string[]; autoRunBlast: boolean } | null>(null)
+  const pendingDownloadTask = ref<{ orderNames: string[]; autoRunBlast: boolean; forceRedownload?: boolean } | null>(null)
 
   const showSendModal = ref(false)
   const loadingSendDraft = ref(false)
@@ -378,6 +378,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
 
   const completedOrdersCount = computed(() => activeOrders.value.filter((o) => o.status === 'completed').length)
   const totalIdentifiedSamples = computed(() => activeOrders.value.reduce((acc, o) => acc + (o.total_samples || 0), 0))
+  const totalFailedSamples = computed(() => activeOrders.value.reduce((acc, o) => acc + (o.failed_count || 0), 0))
   const allChecked = computed(
     () => filteredOrders.value.length > 0 && filteredOrders.value.every((o) => checkedOrderNames.value.includes(o.dir_name))
   )
@@ -1190,6 +1191,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     allResultRowsChecked,
     completedOrdersCount,
     totalIdentifiedSamples,
+    totalFailedSamples,
     allChecked,
     isProcessingStatus,
     isOrderMarkedNew,

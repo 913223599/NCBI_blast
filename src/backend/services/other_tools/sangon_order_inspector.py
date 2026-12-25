@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from .sangon_order_manifest import summarize_order_sample_manifest
 from .schemas import SANGON_CSV_HEADERS, SANGON_ORIGINAL_CODE_HEADER
 from ....core.blast_utils import parse_blast_csv, select_consensus_hit
 from ....utils.translation.biology_translator import get_global_biology_translator
@@ -118,6 +119,15 @@ def update_sangon_csv_original_codes(
     return headers, rows, updated_count
 
 
+def _resolve_query_col_idx(headers: List[str]) -> int:
+    for idx, name in enumerate(headers):
+        if str(name or "").strip() == "查询序列":
+            return idx
+    if SANGON_ORIGINAL_CODE_HEADER in [str(h or "").strip() for h in headers]:
+        return 1
+    return 0
+
+
 def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT) -> Dict[str, Any]:
     """解析单个生工 16S 订单目录状态"""
     zip_dir = order_dir / "原始压缩包"
@@ -126,6 +136,7 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
 
     zips = sorted(zip_dir.glob("*.zip")) if zip_dir.exists() else []
     consensus_fastas: List[Path] = []
+    ab1_names: List[str] = []
     ab1_count = 0
     total_raw_files = 0
 
@@ -137,6 +148,7 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
                     consensus_fastas.append(p)
                 elif p.suffix.lower() == ".ab1":
                     ab1_count += 1
+                    ab1_names.append(p.name)
 
     csv_file = res_dir / "16S鉴定结果.csv"
     has_result_csv = csv_file.exists()
@@ -144,6 +156,7 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
     with_hits = 0
     no_hits = 0
     csv_mtime = ""
+    csv_query_titles: List[str] = []
 
     if has_result_csv:
         csv_mtime = datetime.fromtimestamp(csv_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
@@ -152,10 +165,13 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
                 reader = list(csv.reader(f))
                 if len(reader) > 1:
                     latin_idx = _resolve_species_latin_col_idx(reader[0])
+                    query_idx = _resolve_query_col_idx(reader[0])
                     for row in reader[1:]:
                         if not row:
                             continue
                         total_rows += 1
+                        if len(row) > query_idx and str(row[query_idx] or "").strip():
+                            csv_query_titles.append(str(row[query_idx]).strip())
                         sp = row[latin_idx] if len(row) > latin_idx else ""
                         if "No Hits" in sp or "未找到匹配项" in sp:
                             no_hits += 1
@@ -163,6 +179,13 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
                             with_hits += 1
         except Exception as exc:
             logger.warning("读取生工订单结果 CSV 失败 (%s): %s", csv_file, exc)
+
+    retrieved_idents: List[str] = ab1_names or [p.name for p in consensus_fastas] or csv_query_titles
+    manifest_summary = summarize_order_sample_manifest(
+        order_dir,
+        retrieved_identifiers=retrieved_idents,
+        fallback_succeeded_count=ab1_count or len(consensus_fastas) or total_rows,
+    )
 
     task_id = f"{order_dir.name}_16s"
     blast_reports_dir = project_root / "results" / "blast" / task_id / "reports"
@@ -201,6 +224,7 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
         "total_samples": total_rows,
         "with_hits": with_hits,
         "no_hits": no_hits,
+        **manifest_summary,
     }
 
 

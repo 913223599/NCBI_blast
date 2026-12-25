@@ -4,6 +4,15 @@
 
 export type SangonOrderStatus = 'completed' | 'blasted' | 'extracted' | 'downloaded' | 'pending'
 
+export type SangonSampleManifestSource = 'order_page' | 'inferred_gap' | 'none'
+
+export interface SangonFailedSampleItem {
+  sample_no: string
+  status: string
+  status_text: string
+  reason: string
+}
+
 export interface IgnoredOrderRule {
   order_no: string
   dir_name?: string
@@ -95,6 +104,16 @@ export interface SangonOrderItem {
   total_samples: number
   with_hits: number
   no_hits: number
+  sample_manifest_source?: SangonSampleManifestSource
+  manifest_synced_at?: string
+  submitted_total?: number
+  succeeded_count?: number
+  failed_count?: number
+  pending_count?: number
+  missing_count?: number
+  failed_samples?: SangonFailedSampleItem[]
+  missing_sample_nos?: string[]
+  expected_sample_span?: number
   mail_subject?: string
   mail_date?: string
   cx_order_id?: string
