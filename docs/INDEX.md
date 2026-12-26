@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 90 份文档，含发布清单与 89 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 91 份文档，含发布清单与 90 份分类子文档）。
 
 ## 目录结构
 
@@ -115,6 +115,7 @@ docs/
 - [records/engineering/ngcs_v4_wave11_full_modal_upgrade_report.md](records/engineering/ngcs_v4_wave11_full_modal_upgrade_report.md) — NGCS v4 Wave 11 全模态拼接算法升级、实测消融与验收报告（泊松尾门控、`PolypolishLite` 第 2 轮局部增量加速 6.6x 与参考保护/缺失分母修复、Hybrid 主比对/Kirchhoff/深度兼容桥接与低-k 融合、ONT/噬菌体环化与发卡修复、传递边 `dv` 守卫噪声分布门控消融修正，76 套 C++ 单测与 12 线程全模态验收）
 - [records/engineering/ngcs_v4_wave12_shortread_architecture_report.md](records/engineering/ngcs_v4_wave12_shortread_architecture_report.md) — NGCS v4 Wave 12 短读长引擎架构升级与实测验收报告（`p05` 自适应跳阶与 `k=77`/窗口守卫、低质量 1–2 bp Indel 纠错一步融入 2-bit 读池、Minimizer `m=11` 实测淘汰、真·层间死端局部延伸与 Stage 3 末端重组装闭环、整数拷贝数容量 MCMF 匹配、宏基因组双轨共识与 `strain_variants.gfa`，83 套 C++ 单测与 13 组 12 线程验收）
 - [records/engineering/ngcs_wave13_modularization_and_public_truth_benchmark_report.md](records/engineering/ngcs_wave13_modularization_and_public_truth_benchmark_report.md) — NGCS Wave 13 模块化拆解、废弃原型清理、`--meta-consensus` 全链路打通与公开权威真实真值基准首次实测报告（三大 C++20 文件拆解、单模块增量 `5.49s`、83/83 绿灯、`ecoli_k12_pe100` 12 线程三家对比与 3 个弱覆盖机制缺陷确诊）
+- [records/engineering/ngcs_wave14_low_coverage_rootcause_fix_report.md](records/engineering/ngcs_wave14_low_coverage_rootcause_fix_report.md) — NGCS Wave 14 弱覆盖机制根因修复与跨分布验证报告（泊松左尾单拷贝保护、mercy 低峰护栏、高 `k` 门控与物理深度换算、GFA 解剖根治 5,270 个短 TIP，87/87 绿灯，`ecoli_k12_pe100` N50 `4,675->24,121`、`GF 94.45%->97.98%`、`Mis 3->1`、`MM 5.15->1.56`）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

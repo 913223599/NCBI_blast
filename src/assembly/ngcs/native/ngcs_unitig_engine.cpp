@@ -113,33 +113,54 @@ struct TierStats {
 };
 
 inline double kmer_cov_to_phys_depth(double kmer_cov, double mean_read_len, int final_k) noexcept {
-    if (mean_read_len <= 0.0) return kmer_cov;
+    if (mean_read_len <= 0.0 || mean_read_len <= static_cast<double>(final_k)) return kmer_cov;
     double denom = std::max(1.0, mean_read_len - static_cast<double>(final_k) + 1.0);
     return kmer_cov * mean_read_len / denom;
+}
+
+inline double compute_phys_depth_scale(
+    int target_k,
+    double mean_read_len,
+    const ReadPairPool* pool,
+    const MergeReport* merged_pool,
+    bool include_merged,
+    int p75_merged_len
+) noexcept {
+    double fallback_scale = (mean_read_len > static_cast<double>(target_k) && mean_read_len > 0.0)
+        ? (mean_read_len / std::max(1.0, mean_read_len - static_cast<double>(target_k) + 1.0))
+        : 1.0;
+    if (pool == nullptr || !pool->loaded || target_k <= 0) {
+        return fallback_scale;
+    }
+    uint64_t valid_kmers = 0u;
+    const size_t n_slots = pool->slot_count();
+    for (size_t i = 0; i < n_slots; ++i) {
+        uint64_t rlen = pool->base_offsets[i + 1u] - pool->base_offsets[i];
+        if (rlen >= static_cast<uint64_t>(target_k)) {
+            valid_kmers += rlen - static_cast<uint64_t>(target_k) + 1u;
+        }
+    }
+    if (include_merged && merged_pool != nullptr && merged_pool->size() > 0u) {
+        const size_t n_m = merged_pool->size();
+        for (size_t i = 0; i < n_m; ++i) {
+            uint64_t mlen = merged_pool->base_offsets[i + 1u] - merged_pool->base_offsets[i];
+            if (mlen >= static_cast<uint64_t>(target_k)) {
+                valid_kmers += mlen - static_cast<uint64_t>(target_k) + 1u;
+            }
+        }
+    }
+    if (valid_kmers == 0u || pool->total_bases == 0u) {
+        return fallback_scale;
+    }
+    double max_scale = std::max(1.0, std::max(mean_read_len, static_cast<double>(p75_merged_len)) / 5.0);
+    double measured = static_cast<double>(pool->total_bases) / static_cast<double>(valid_kmers);
+    return std::clamp(measured, 1.0, max_scale);
 }
 
 inline double phys_depth_to_kmer_cov(double phys_depth, double mean_read_len, int target_k) noexcept {
     if (mean_read_len <= 0.0) return phys_depth;
     double num = std::max(1.0, mean_read_len - static_cast<double>(target_k) + 1.0);
     return phys_depth * num / mean_read_len;
-}
-
-// Poisson lower-tail P(X < c_min) for X ~ Poisson(lambda), computed stably in log space when lambda is large.
-inline double poisson_lower_tail(double lambda, int c_min) noexcept {
-    if (c_min <= 0) return 0.0;
-    if (lambda <= 0.0) return 1.0;
-    if (lambda > 500.0 && static_cast<double>(c_min) < lambda - 8.0 * std::sqrt(lambda)) {
-        return 0.0;
-    }
-    double sum = 0.0;
-    const double log_lam = std::log(lambda);
-    double log_fact = 0.0;
-    for (int r = 0; r < c_min; ++r) {
-        if (r > 0) log_fact += std::log(static_cast<double>(r));
-        double log_p = static_cast<double>(r) * log_lam - lambda - log_fact;
-        if (log_p > -745.0) sum += std::exp(log_p);
-    }
-    return std::clamp(sum, 0.0, 1.0);
 }
 
 // Compute length-weighted 5th percentile coverage among active non-isolated unitigs.
@@ -340,8 +361,22 @@ BidirectedUnitigGraph run_single_tier(
         stats.snr = estimate_spectral_snr_valley(hist, mode, expected_peak);
 
         // Inject merged FR pseudo-long reads ONLY after SNR histogram estimation (avoids double-count peak skew)
+        // Refresh histogram if unmerged raw reads left < 25% of prior unique k-mers (merged-dominant high-k tier).
         if (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u) {
             table.ingest_merged_pool(*merged_pool);
+            if (est_unique_hint > 0u &&
+                static_cast<double>(stats.unique_canon_kmers) < 0.25 * static_cast<double>(est_unique_hint)) {
+                stats.unique_canon_kmers = table.total_entries();
+                auto hist_m = table.build_histogram();
+                uint64_t approx_1x_m = hist_m.bins[1];
+                if (approx_1x_m == 0ULL && table.bloom_enabled) {
+                    approx_1x_m = table.approx_1x_filtered_total();
+                }
+                stats.distinct_kmers = static_cast<size_t>(
+                    static_cast<uint64_t>(stats.unique_canon_kmers) + approx_1x_m
+                );
+                stats.snr = estimate_spectral_snr_valley(hist_m, mode, expected_peak);
+            }
         }
 
         if (prev_graph != nullptr && prev_k > 0) {
@@ -363,7 +398,9 @@ BidirectedUnitigGraph run_single_tier(
                 fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
             );
         }
-        if (k >= 77 || (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u)) {
+        if (k >= 77 ||
+            (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u) ||
+            (k >= 31 && stats.snr.main_peak > 0 && stats.snr.main_peak <= 20 && stats.unique_canon_kmers < 8000000u)) {
             const MergeReport* mercy_merged = (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u)
                 ? merged_pool
                 : nullptr;
@@ -464,7 +501,8 @@ void write_fasta(
     const std::string& path,
     const std::vector<Unitig>& unitigs,
     double mean_read_len,
-    int final_k
+    int final_k,
+    double depth_scale = -1.0
 ) {
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs.is_open()) {
@@ -475,7 +513,9 @@ void write_fasta(
     for (size_t i = 0; i < unitigs.size(); ++i) {
         const auto& u = unitigs[i];
         double gc = compute_gc_percent(u.seq);
-        double phys_depth = kmer_cov_to_phys_depth(u.cov, mean_read_len, final_k);
+        double phys_depth = (depth_scale > 0.0)
+            ? (u.cov * depth_scale)
+            : kmer_cov_to_phys_depth(u.cov, mean_read_len, final_k);
         oss.str("");
         oss.clear();
         oss << ">ngcs_u" << (i + 1)
@@ -552,7 +592,8 @@ void write_manifest_json(
     size_t total_n_bases,
     bool meta_consensus_enabled,
     size_t meta_bubbles_collapsed,
-    double total_sec
+    double total_sec,
+    double depth_scale = -1.0
 ) {
     if (path.empty()) return;
     std::ofstream ofs(path, std::ios::binary);
@@ -574,7 +615,9 @@ void write_manifest_json(
         weighted_gc += compute_gc_percent(u.seq) * static_cast<double>(u.seq.size());
     }
     double avg_kmer_cov = total_bp > 0 ? weighted_cov / static_cast<double>(total_bp) : 0.0;
-    double avg_phys_depth = kmer_cov_to_phys_depth(avg_kmer_cov, rstats.mean_len, final_k);
+    double avg_phys_depth = (depth_scale > 0.0)
+        ? (avg_kmer_cov * depth_scale)
+        : kmer_cov_to_phys_depth(avg_kmer_cov, rstats.mean_len, final_k);
     double avg_gc = total_bp > 0 ? weighted_gc / static_cast<double>(total_bp) : 0.0;
     uint64_t n50 = compute_n50(final_unitigs);
 
@@ -635,7 +678,9 @@ void write_manifest_json(
     ofs << "  \"contigs\": [\n";
     for (size_t i = 0; i < final_unitigs.size(); ++i) {
         const auto& u = final_unitigs[i];
-        double phys_depth = kmer_cov_to_phys_depth(u.cov, rstats.mean_len, final_k);
+        double phys_depth = (depth_scale > 0.0)
+            ? (u.cov * depth_scale)
+            : kmer_cov_to_phys_depth(u.cov, rstats.mean_len, final_k);
         ofs << "    {\"id\": \"ngcs_u" << (i + 1) << "\", \"length\": " << u.seq.size()
             << ", \"depth\": " << std::fixed << std::setprecision(2) << phys_depth
             << ", \"cov\": " << std::fixed << std::setprecision(2) << u.cov
@@ -778,7 +823,10 @@ int main(int argc, char** argv) {
     }
 
     auto raw_ks = parse_k_tiers(k_spec);
-    auto ks = filter_k_tiers_by_read_len(raw_ks, rstats.p90_len, max_merged_len > 0 ? std::min(max_merged_len, rstats.p90_len + 80) : 0);
+    int eff_merged_len = (merged_frac >= 0.50 && p75_merged_len > 0)
+        ? std::min(p75_merged_len, rstats.p90_len + 80)
+        : 0;
+    auto ks = filter_k_tiers_by_read_len(raw_ks, rstats.p90_len, eff_merged_len);
     std::cout << "[Stage] Loaded reads: count=" << rstats.total_reads
               << " mean_len=" << std::fixed << std::setprecision(1) << rstats.mean_len
               << " p90_len=" << rstats.p90_len
@@ -830,19 +878,25 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
-        // Skip k=127 on auto ladder if exact k'-mer Poisson continuity / 3-sigma separation fails
-        if (!user_custom_k && k == 127 && has_prev_graph) {
+        // Pre-tier effective coverage gate for high-k (k >= 77) on auto ladder to prevent sparse collapse.
+        if (!user_custom_k && k >= 77 && has_prev_graph) {
             int c_min = std::max(2, static_cast<int>(prev_min_cov));
+            bool beyond_raw = (k > rstats.p90_len - 15);
             auto nk = evaluate_next_k_support(
-                127, prev_graph, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, /*require_merged_dominant=*/(127 > rstats.p90_len - 31)
+                k, prev_graph, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, /*require_merged_dominant=*/beyond_raw
             );
-            if (!nk.ok) {
-                std::cout << "[Stage] Skipping k=127 (lambda_eff=" << std::fixed << std::setprecision(2)
+            bool stop_here = beyond_raw
+                ? !nk.ok
+                : (nk.lambda_eff < static_cast<double>(c_min));
+            if (stop_here) {
+                std::cout << "[Stage] Stopping k-ladder before k=" << k
+                          << " (lambda_eff=" << std::fixed << std::setprecision(2)
                           << nk.lambda_eff << ", lambda_merged=" << nk.lambda_merged
                           << ", lambda_unmerged=" << nk.lambda_unmerged
                           << ", E_gaps=" << nk.expected_gaps << ", c_min=" << c_min << ")\n" << std::flush;
                 final_graph = std::move(prev_graph);
                 final_graph.clean_short_isolated_noise(mode);
+                last_executed_k = prev_k;
                 break;
             }
         }
@@ -905,6 +959,19 @@ int main(int argc, char** argv) {
                   << " unitigs=" << ts.simplified_unitigs
                   << " circular=" << ts.circular_unitigs
                   << " time=" << std::fixed << std::setprecision(2) << ts.elapsed_sec << "s\n" << std::flush;
+        // Post-tier collapse guard: if a high-k tier lost >70% canonical k-mers and has no main peak, retain prev_graph.
+        if (!user_custom_k && has_prev_graph && k >= 77 && !all_stats.empty() &&
+            all_stats.back().unique_canon_kmers > 0u &&
+            ts.snr.main_peak == 0 &&
+            static_cast<double>(ts.unique_canon_kmers) < 0.30 * static_cast<double>(all_stats.back().unique_canon_kmers)) {
+            std::cout << "[Stage] High-k collapse detected at k=" << k
+                      << " (kmers=" << ts.unique_canon_kmers << " vs prev=" << all_stats.back().unique_canon_kmers
+                      << "), retaining k=" << prev_k << " graph\n" << std::flush;
+            final_graph = std::move(prev_graph);
+            final_graph.clean_short_isolated_noise(mode);
+            last_executed_k = prev_k;
+            break;
+        }
         all_stats.push_back(ts);
         last_executed_k = k;
 
@@ -1087,6 +1154,16 @@ int main(int argc, char** argv) {
         rep = ExSpanderPathResolver::resolve(final_graph, rps, mode, threads);
     } // release ReadPathStore before post-PE dedup
 
+    // Compute exact effective physical depth scale before releasing merged_pool
+    const double final_depth_scale = compute_phys_depth_scale(
+        last_executed_k,
+        rstats.mean_len,
+        pool.loaded ? &pool : nullptr,
+        (merged_pool.size() > 0u) ? &merged_pool : nullptr,
+        /*include_merged=*/(last_executed_k >= 77),
+        p75_merged_len
+    );
+
     // Release merged_pool after ReadPathStore / ExSpander finishes
     merged_pool.packed_bases.clear();
     merged_pool.packed_bases.shrink_to_fit();
@@ -1113,13 +1190,13 @@ int main(int argc, char** argv) {
             double stat_floor_k = last_snr.has_clear_valley
                 ? static_cast<double>(std::max<int>(static_cast<int>(last_snr.min_cov), last_snr.valley))
                 : static_cast<double>(last_snr.min_cov);
-            double stat_floor_phys = kmer_cov_to_phys_depth(stat_floor_k, rstats.mean_len, last_executed_k);
+            double stat_floor_phys = stat_floor_k * final_depth_scale;
             hist_min_phys = std::max(5.0, stat_floor_phys);
             if (prior_to_final_k > 0) {
                 ptf_min_cov = std::max(prior_to_final_min_cov, phys_depth_to_kmer_cov(stat_floor_phys, rstats.mean_len, prior_to_final_k));
             }
         } else if (last_snr.has_clear_valley && last_snr.valley > 20) {
-            double meta_floor_phys = kmer_cov_to_phys_depth(static_cast<double>(last_snr.min_cov), rstats.mean_len, last_executed_k);
+            double meta_floor_phys = static_cast<double>(last_snr.min_cov) * final_depth_scale;
             hist_min_phys = std::max(5.0, meta_floor_phys);
             if (prior_to_final_k > 0) {
                 ptf_min_cov = std::max(prior_to_final_min_cov, phys_depth_to_kmer_cov(meta_floor_phys, rstats.mean_len, prior_to_final_k));
@@ -1217,9 +1294,9 @@ int main(int argc, char** argv) {
     const auto& primary_out = (scaffold_gaps && !scaffold_unitigs.empty() && out_scaffolds.empty())
         ? scaffold_unitigs
         : final_unitigs;
-    write_fasta(out_fasta, primary_out, rstats.mean_len, final_k);
+    write_fasta(out_fasta, primary_out, rstats.mean_len, final_k, final_depth_scale);
     if (scaffold_gaps && !out_scaffolds.empty()) {
-        write_fasta(out_scaffolds, scaffold_unitigs.empty() ? final_unitigs : scaffold_unitigs, rstats.mean_len, final_k);
+        write_fasta(out_scaffolds, scaffold_unitigs.empty() ? final_unitigs : scaffold_unitigs, rstats.mean_len, final_k, final_depth_scale);
     }
     write_repeat_json(out_repeat, rep);
 
@@ -1231,7 +1308,7 @@ int main(int argc, char** argv) {
         deadend_bridges, phased_bubble_sites, pe_circularized,
         ec_bases_corrected, pe_pairs_merged, snps_polished, indels_polished,
         scaffold_gaps, scaf_rep.joins, scaf_rep.total_n_bases,
-        meta_consensus, meta_bubbles_collapsed, total_sec
+        meta_consensus, meta_bubbles_collapsed, total_sec, final_depth_scale
     );
 
     uint64_t total_bp = 0;

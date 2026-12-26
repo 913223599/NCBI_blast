@@ -404,6 +404,12 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
     std::vector<double> comp_med = compute_component_median_cov(&comp_id);
     size_t clipped = 0;
 
+    auto sib_is_strong = [&](OrientNode sib, OrientNode sib_far_end, size_t tip_len) -> bool {
+        if (nodes[sib.u].is_circular) return true;
+        if (out_deg(sib_far_end) > 0) return true;
+        return nodes[sib.u].seq.size() >= std::max<size_t>(2u * tip_len, static_cast<size_t>(2 * k + 20));
+    };
+
     for (uint32_t u = 0; u < static_cast<uint32_t>(nodes.size()); ++u) {
         if (!nodes[u].active || nodes[u].is_circular) continue;
         if (nodes[u].seq.size() >= max_tip_len) continue;
@@ -415,12 +421,15 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
 
         double max_sib_cov = 0.0;
         bool has_sibling = false;
+        bool has_strong_sib = false;
+        const size_t u_len = nodes[u].seq.size();
         if (dl == 0 && dr > 0) {
             for (const auto& tgt : outs(fwd)) {
                 for (const auto& sib : ins(tgt)) {
                     if (sib.u == u || !nodes[sib.u].active) continue;
                     has_sibling = true;
                     if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
+                    if (sib_is_strong(sib, sib.rc(), u_len)) has_strong_sib = true;
                 }
             }
         } else {
@@ -429,6 +438,7 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
                     if (sib.u == u || !nodes[sib.u].active) continue;
                     has_sibling = true;
                     if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
+                    if (sib_is_strong(sib, sib, u_len)) has_strong_sib = true;
                 }
             }
         }
@@ -437,22 +447,32 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
         uint32_t cid = comp_id[u];
         double local_med = (cid != UINT32_MAX && cid < comp_med.size()) ? comp_med[cid] : 0.0;
         double c = nodes[u].cov;
-        // Compare tip directly to its strongest sibling so ultra-high-depth error clouds cannot hide tips
-        // by pulling down component median; protect tips matching a real lower-depth component only when
-        // they are at least moderate coverage relative to the component median.
         double ref_cov = max_sib_cov;
-        double eff_tip_ratio = (!is_meta && ref_cov < 6.0) ? 0.30 : tip_ratio;
-        bool is_err_tip = is_meta ? (c <= 1.2) : ((c <= 1.5) || (c <= 2.1 && ref_cov >= 5.0));
-        bool is_low_ratio_tip = (ref_cov > 0.0 && c < eff_tip_ratio * ref_cov);
         bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 2.5 * local_med && c >= 0.50 * local_med && c >= 5.0);
-        if (is_err_tip || (is_low_ratio_tip && !matches_real_comp)) {
+        bool should_clip = false;
+        if (!is_meta) {
+            bool is_err_tip = (c <= 1.5) || (c <= 2.1 && (ref_cov >= 3.0 || has_strong_sib));
+            bool is_low_ratio_tip = (ref_cov > 0.0 && c < tip_ratio * ref_cov);
+            bool is_short_dom_tip = (
+                u_len <= static_cast<size_t>(2 * k) &&
+                has_strong_sib &&
+                (c < ref_cov || (u_len <= static_cast<size_t>(k + 25) && c <= ref_cov))
+            );
+            should_clip = (is_err_tip || is_short_dom_tip || is_low_ratio_tip) && !matches_real_comp;
+        } else {
+            bool is_err_tip = (c <= 1.2);
+            bool is_low_ratio_tip = (ref_cov > 0.0 && c < tip_ratio * ref_cov);
+            bool is_meta_hair = (u_len <= static_cast<size_t>(k + 20) && c <= 2.1 && has_strong_sib && ref_cov >= 2.0 * c);
+            should_clip = is_err_tip || is_meta_hair || (is_low_ratio_tip && !matches_real_comp);
+        }
+        if (should_clip) {
             deactivate_node(u);
             clipped++;
         }
     }
 
     // Bounded compound dead-end subtree clipping: catches cascading short error trees
-    // (e.g., stem -> {leaf1, leaf2}) where sibling leaves mask each other in single-node pass.
+    // (e.g., stem -> {leaf1, leaf2}) and Illumina systematic-error 2-node closed subtrees.
     constexpr size_t MAX_SUBTREE_NODES = 8u;
     const size_t n_nodes = nodes.size();
     for (uint32_t ru = 0; ru < static_cast<uint32_t>(n_nodes); ++ru) {
@@ -472,20 +492,25 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
             // Require a strictly stronger competing sibling leaving the same anchor end
             double max_sib_cov = 0.0;
             bool has_sibling = false;
+            bool has_strong_sib = false;
+            const size_t ru_len = nodes[ru].seq.size();
             for (const auto& sib : outs(anchor)) {
                 if (sib.u == ru || !nodes[sib.u].active) continue;
                 has_sibling = true;
                 if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
+                if (sib_is_strong(sib, sib, ru_len)) has_strong_sib = true;
             }
             if (!has_sibling || max_sib_cov <= 0.0) continue;
-            double eff_tip_ratio = (!is_meta && max_sib_cov < 6.0) ? 0.30 : tip_ratio;
-            bool is_err_root = (rc <= 1.5) || (rc <= 2.1 && max_sib_cov >= 5.0);
-            bool is_low_root = (rc < eff_tip_ratio * max_sib_cov);
+            bool is_err_root = (rc <= 1.5) || (rc <= 2.1 && (max_sib_cov >= 3.0 || (!is_meta && has_strong_sib)));
+            bool is_low_root = (rc < tip_ratio * max_sib_cov);
             bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 2.5 * local_med && rc >= 0.50 * local_med && rc >= 5.0);
-            if (!(is_err_root || (is_low_root && !matches_real_comp))) continue;
+            bool is_dom_root = (!is_meta && has_strong_sib && rc < max_sib_cov && ru_len <= static_cast<size_t>(2 * k));
+            if (!(is_err_root || (is_low_root && !matches_real_comp) || (is_dom_root && !matches_real_comp))) continue;
+            const bool strict_dom_mode = !(is_err_root || (is_low_root && !matches_real_comp));
+            const size_t max_sub_dist_limit = strict_dom_mode ? static_cast<size_t>(2 * k) : max_tip_len;
 
             // Bounded BFS away from anchor; abort if tree escapes, exceeds budget, or contains a strong node
-            const double max_sub_cov = rc * 1.25;
+            const double max_sub_cov = strict_dom_mode ? std::nextafter(max_sib_cov, 0.0) : (rc * 1.25);
             std::unordered_set<uint32_t> tree_set;
             std::vector<std::pair<OrientNode, size_t>> q;
             tree_set.insert(ru);
@@ -514,7 +539,7 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
                         ? (nodes[nx.u].seq.size() - static_cast<size_t>(overlap))
                         : 1u;
                     size_t next_dist = cur_dist + step_bp;
-                    if (next_dist > max_tip_len || tree_set.size() >= MAX_SUBTREE_NODES) {
+                    if (next_dist > max_sub_dist_limit || tree_set.size() >= MAX_SUBTREE_NODES) {
                         closed_deadend = false;
                         break;
                     }
@@ -543,6 +568,49 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
                     }
                 }
                 break;
+            }
+        }
+    }
+
+    // Break symmetric low-coverage short dead-end tip deadlocks at strong isolate trunk ends
+    if (!is_meta) {
+        const size_t sym_max_len = static_cast<size_t>(2 * k);
+        const size_t min_anchor_len = static_cast<size_t>(2 * k);
+        for (uint32_t u = 0; u < static_cast<uint32_t>(n_nodes); ++u) {
+            if (!nodes[u].active || nodes[u].is_circular) continue;
+            if (nodes[u].seq.size() < min_anchor_len || nodes[u].cov < 4.0) continue;
+            const double anc_cov = nodes[u].cov;
+            for (uint8_t d = 0; d < 2; ++d) {
+                OrientNode anc{u, d};
+                const auto olist = outs(anc);
+                if (olist.size() < 2u) continue;
+                bool all_short_tips = true;
+                size_t best_idx = 0u;
+                for (size_t i = 0; i < olist.size(); ++i) {
+                    OrientNode t = olist[i];
+                    if (t.u == u || !nodes[t.u].active || nodes[t.u].is_circular ||
+                        nodes[t.u].seq.size() > sym_max_len ||
+                        out_deg(t) != 0 || in_deg(t) != 1 ||
+                        nodes[t.u].cov > 2.2 || nodes[t.u].cov > 0.50 * anc_cov) {
+                        all_short_tips = false;
+                        break;
+                    }
+                    const auto& best_nd = nodes[olist[best_idx].u];
+                    const auto& cur_nd = nodes[t.u];
+                    if (cur_nd.seq.size() > best_nd.seq.size() ||
+                        (cur_nd.seq.size() == best_nd.seq.size() && cur_nd.cov > best_nd.cov)) {
+                        best_idx = i;
+                    }
+                }
+                if (!all_short_tips) continue;
+                for (size_t i = 0; i < olist.size(); ++i) {
+                    if (i == best_idx) continue;
+                    uint32_t tu = olist[i].u;
+                    if (nodes[tu].active) {
+                        deactivate_node(tu);
+                        clipped++;
+                    }
+                }
             }
         }
     }

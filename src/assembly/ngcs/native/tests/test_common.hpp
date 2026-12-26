@@ -364,6 +364,10 @@ void test_79_deadend_local_dbg_extension();
 void test_80_circularizer_stage3_gap_and_tail_reassembly();
 void test_81_composite_mcmf_3x3_and_asymmetric();
 void test_82_meta_consensus_dual_track_and_gfa();
+void test_83_poisson_left_tail_min_cov_guard();
+void test_84_mercy_low_peak_guard_and_high_depth_filter();
+void test_85_low_cov_pe101_e2e_and_depth_scale();
+void test_86_low_cov_and_sys_error_tip_clipping();
 
 } // namespace ngcs_test
 

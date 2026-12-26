@@ -92,6 +92,10 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_80_circularizer_stage3_gap_and_tail_reassembly();
     ngcs_test::test_81_composite_mcmf_3x3_and_asymmetric();
     ngcs_test::test_82_meta_consensus_dual_track_and_gfa();
-    std::cout << "\n[ALL 83 TEST SUITES PASSED]\n";
+    ngcs_test::test_83_poisson_left_tail_min_cov_guard();
+    ngcs_test::test_84_mercy_low_peak_guard_and_high_depth_filter();
+    ngcs_test::test_85_low_cov_pe101_e2e_and_depth_scale();
+    ngcs_test::test_86_low_cov_and_sys_error_tip_clipping();
+    std::cout << "\n[ALL 87 TEST SUITES PASSED]\n";
     return 0;
 }

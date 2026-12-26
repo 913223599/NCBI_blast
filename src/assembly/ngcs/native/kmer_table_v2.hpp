@@ -57,6 +57,24 @@ struct CoverageHistogram {
     }
 };
 
+// Poisson lower-tail P(X < c_min) for X ~ Poisson(lambda), computed stably in log space when lambda is large.
+inline double poisson_lower_tail(double lambda, int c_min) noexcept {
+    if (c_min <= 0) return 0.0;
+    if (lambda <= 0.0) return 1.0;
+    if (lambda > 500.0 && static_cast<double>(c_min) < lambda - 8.0 * std::sqrt(lambda)) {
+        return 0.0;
+    }
+    double sum = 0.0;
+    const double log_lam = std::log(lambda);
+    double log_fact = 0.0;
+    for (int r = 0; r < c_min; ++r) {
+        if (r > 0) log_fact += std::log(static_cast<double>(r));
+        double log_p = static_cast<double>(r) * log_lam - lambda - log_fact;
+        if (log_p > -745.0) sum += std::exp(log_p);
+    }
+    return std::clamp(sum, 0.0, 1.0);
+}
+
 // Innovation 1: Adaptive Spectral SNR Valley Estimator (supports 1x - 100,000x+)
 struct SnrEstimate {
     uint32_t min_cov = 2;
@@ -264,6 +282,17 @@ inline SnrEstimate estimate_spectral_snr_valley(
             if (expected_peak >= 4.0) {
                 uint32_t exp_cap = std::max<uint32_t>(2u, static_cast<uint32_t>(std::floor(0.45 * expected_peak)));
                 upper = std::min(upper, exp_cap);
+            }
+            if (est.main_peak > 0) {
+                double ref_lam = static_cast<double>(est.main_peak);
+                if (expected_peak >= 4.0) ref_lam = std::min(ref_lam, expected_peak);
+                // Protect low-coverage single-copy k-mers: cap min_cov so P(X < min_cov | lambda) <= 1e-3.
+                uint32_t poisson_cap = 2u;
+                while (poisson_cap < upper &&
+                       poisson_lower_tail(ref_lam, static_cast<int>(poisson_cap + 1u)) <= 1e-3) {
+                    ++poisson_cap;
+                }
+                upper = std::min(upper, poisson_cap);
             }
             est.min_cov = static_cast<uint32_t>(std::clamp(est.valley, 2, static_cast<int>(upper)));
         } else {
@@ -1468,8 +1497,11 @@ public:
         const bool is_meta = (mode == "metagenome" || mode == "meta");
         const size_t max_gap_len = static_cast<size_t>(std::max(k + 20, 150));
         const uint32_t target_cov = std::min(min_cov, COUNT_MASK);
+        const bool valley_is_pure_error = (snr_ptr != nullptr && main_peak >= 20 &&
+                                           poisson_lower_tail(static_cast<double>(main_peak), snr_ptr->valley) <= 1e-3);
         const bool has_valley_guard = (snr_ptr != nullptr && snr_ptr->has_clear_valley &&
-                                       snr_ptr->valley > static_cast<int>(min_cov));
+                                       snr_ptr->valley > static_cast<int>(min_cov) &&
+                                       valley_is_pure_error);
         const uint32_t valley_cov = has_valley_guard ? static_cast<uint32_t>(snr_ptr->valley) : 0u;
         (void)main_peak;
         (void)mean_read_len;

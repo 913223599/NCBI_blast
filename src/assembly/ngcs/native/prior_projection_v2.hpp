@@ -73,8 +73,10 @@ inline size_t inject_prior_graph(
             if (!nd.is_circular && nd.cov < 2.0) return false;
             if (!nd.is_circular && !for_seam && nd.seq.size() < static_cast<size_t>(prev_k + 10)) return false;
         } else {
-            if (!nd.is_circular && nd.seq.size() < 250u && nd.cov < 4.0) return false;
-            if (!nd.is_circular && cur_main_peak >= 100 && nd.seq.size() < 400u &&
+            const bool is_isolated = (prev_graph.in_deg(OrientNode{u, 0}) == 0 &&
+                                      prev_graph.out_deg(OrientNode{u, 0}) == 0);
+            if (!nd.is_circular && is_isolated && nd.seq.size() < 250u && nd.cov < 4.0) return false;
+            if (!nd.is_circular && is_isolated && cur_main_peak >= 100 && nd.seq.size() < 400u &&
                 nd.cov < 0.03 * static_cast<double>(cur_main_peak)) {
                 return false;
             }
