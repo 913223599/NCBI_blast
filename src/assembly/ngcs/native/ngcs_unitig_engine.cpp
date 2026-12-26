@@ -700,6 +700,10 @@ void write_manifest_json(
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "--probe") {
+        std::cout << "NGCS_CXX_ENGINE_PROBE_OK\n";
+        return 0;
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "--polypolish-sam") {
         return ngcs_v2::run_polypolish_sam_cli(argc, argv);
     }

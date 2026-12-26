@@ -42,7 +42,15 @@ inline std::string resolve_engine_bin(const char* argv0) {
 }
 
 #define ENGINE_BIN g_engine_bin
-const std::string TMP_DIR = "/tmp/ngcs_cxx_unit_tests";
+inline std::string resolve_test_tmp_dir() {
+    std::error_code ec;
+    fs::path base = fs::temp_directory_path(ec);
+    if (ec || base.empty()) {
+        base = fs::path("/tmp");
+    }
+    return (base / "ngcs_cxx_unit_tests").generic_string();
+}
+inline const std::string TMP_DIR = resolve_test_tmp_dir();
 
 struct FastaRec {
     std::string header;

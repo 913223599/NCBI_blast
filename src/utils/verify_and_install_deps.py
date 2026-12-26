@@ -106,7 +106,7 @@ def heal_auxiliary_binaries(project_root: Path):
         for warn in bio_res.get("warnings", []):
             print(f"[警告] {warn}")
 
-        ngcs_res = heal_ngcs_native_engine(project_root, auto_build=True)
+        ngcs_res = heal_ngcs_native_engine(project_root, auto_build=True, probe_binary=True)
         for act in ngcs_res.get("actions", []):
             print(f"[自愈] {act}")
         for warn in ngcs_res.get("warnings", []):

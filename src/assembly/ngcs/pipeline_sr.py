@@ -6,7 +6,8 @@ import json
 import os
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.assembly.ngcs.graph.flow_conserved_dbg import ResidualFlowDeBruijnGraph
 from src.assembly.ngcs.runtime import build_native_engine_cmd, popen_process, to_exec_path
@@ -15,6 +16,42 @@ from src.assembly.ngcs.spectral.circular_trimmer import trim_circular_wrap
 from src.assembly.ngcs.utils.cpu_manager import get_adaptive_cpu_count
 from src.assembly.ngcs.utils.depth_estimator import compute_assembly_summary, compute_contig_depths_from_reads
 from src.assembly.ngcs.utils.edlib_compat import edlib
+from src.assembly.utils.path_resolver import PROJECT_ROOT
+
+_NATIVE_ENGINE_VERIFIED_SIG: Optional[Tuple[str, str]] = None
+
+
+def _ensure_native_engine_ready(logger_fn: Callable[[str], None]) -> None:
+    """运行期按需核验 NGCS C++20 核心指纹与 ABI 可执行性，避免 git pull 后静默运行旧二进制。"""
+    global _NATIVE_ENGINE_VERIFIED_SIG
+    if os.environ.get("NGCS_NATIVE_BIN", "").strip():
+        return
+    if os.environ.get("NGCS_DISABLE_AUTO_REBUILD", "").strip().lower() in ("1", "true", "yes"):
+        return
+    try:
+        from src.utils.bio_tools_healer import (
+            _collect_ngcs_native_sources,
+            compute_ngcs_sources_fingerprint,
+            heal_ngcs_native_engine,
+        )
+
+        native_dir = PROJECT_ROOT / "src" / "assembly" / "ngcs" / "native"
+        sources = _collect_ngcs_native_sources(native_dir)
+        fp = compute_ngcs_sources_fingerprint(sources) if sources else "packed"
+        if _NATIVE_ENGINE_VERIFIED_SIG is not None and _NATIVE_ENGINE_VERIFIED_SIG[0] == fp:
+            cached_path = Path(_NATIVE_ENGINE_VERIFIED_SIG[1])
+            if cached_path.is_file() and cached_path.stat().st_size > 0:
+                return
+
+        res = heal_ngcs_native_engine(PROJECT_ROOT, auto_build=True, timeout=180, probe_binary=True)
+        for act in res.get("actions", []):
+            logger_fn(f"[Phase 00b] {act}")
+        for warn in res.get("warnings", []):
+            logger_fn(f"[Phase 00b] {warn}")
+        if res.get("ready") and res.get("binary_path"):
+            _NATIVE_ENGINE_VERIFIED_SIG = (fp, str(res["binary_path"]))
+    except Exception as exc:
+        logger_fn(f"[Phase 00b] 原生核心自检异常（继续尝试现有二进制或回退 Python 引擎）: {exc}")
 
 
 def _parse_fasta_with_meta(
@@ -704,6 +741,8 @@ class NGCSSrAssembler:
         self._log(f"  CPU Allocation : {self.threads} threads")
         self._log(f"  K-mer Tiers    : {self.k_tiers}")
         self._log(f"  QC Preprocess  : {'Enabled (fastp)' if self.enable_qc else 'Disabled'}")
+        if self.engine == "native":
+            _ensure_native_engine_ready(self._log)
         native_cmd_prefix, _native_bin_path, native_use_wsl = build_native_engine_cmd("ngcs_cxx_engine")
         has_native_bin = native_cmd_prefix is not None
         env_ec = os.environ.get("NGCS_SR_ENABLE_BAYESHAMMER")

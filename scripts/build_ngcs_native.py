@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import platform
 import re
@@ -19,7 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -27,6 +28,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.core.compat import win_no_window_flags
 from src.core.wsl_runtime import to_wsl_path, wsl_get_best_distro, wsl_is_available
+from src.utils.bio_tools_healer import (
+    _collect_ngcs_native_sources,
+    compute_ngcs_sources_fingerprint,
+    ngcs_build_meta_path,
+    read_ngcs_build_meta,
+)
 
 NATIVE_SRC_DIR = PROJECT_ROOT / "src" / "assembly" / "ngcs" / "native"
 NATIVE_TESTS_DIR = NATIVE_SRC_DIR / "tests"
@@ -503,6 +510,55 @@ def _run_cpp_tests(test_bin: Path, *, use_wsl: bool, timeout: int = 120) -> None
         raise RuntimeError(f"C++ 单元测试未通过 (rc={res.returncode})")
 
 
+def _resolve_output_spec(
+    *,
+    is_windows: bool,
+    native_win: bool,
+    use_wsl: bool,
+    no_static: bool,
+) -> Tuple[bool, str, bool, str]:
+    """根据实际编译后端决定产物后缀、静态链接与对象目录标签。
+
+    返回 (effective_native_win, suffix, use_static, obj_tag)。
+    Windows 无 WSL 自动回退原生 g++/clang++ 时也须产出 .exe 并优先静态链接。
+    """
+    effective_native_win = bool(is_windows and (native_win or not use_wsl))
+    suffix = ".exe" if effective_native_win else ""
+    use_static = bool(effective_native_win and not no_static)
+    obj_tag = "win" if effective_native_win else "lin"
+    return effective_native_win, suffix, use_static, obj_tag
+
+
+def _write_build_meta(main_bin: Path, *, use_wsl: bool, arch_label: str) -> None:
+    """将核心源码 SHA-256 指纹与构建平台写入 <binary>.meta.json 供运行期校验。"""
+    sources = _collect_ngcs_native_sources(NATIVE_SRC_DIR)
+    fp = compute_ngcs_sources_fingerprint(sources) if sources else ""
+    meta: Dict[str, object] = {
+        "binary": main_bin.name,
+        "source_sha256": fp,
+        "platform": "wsl-linux" if use_wsl else f"{sys.platform}-{platform.machine()}",
+        "arch": arch_label,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    meta_path = ngcs_build_meta_path(main_bin)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = meta_path.with_suffix(meta_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
+def _check_binary_fresh(main_bin: Path, sources: Tuple[Path, ...]) -> bool:
+    if not main_bin.is_file() or main_bin.stat().st_size == 0:
+        return False
+    meta = read_ngcs_build_meta(main_bin)
+    recorded_fp = str(meta.get("source_sha256") or "").strip() if meta is not None else ""
+    if recorded_fp:
+        core_sources = _collect_ngcs_native_sources(NATIVE_SRC_DIR)
+        expected_fp = compute_ngcs_sources_fingerprint(core_sources) if core_sources else ""
+        return bool(expected_fp and recorded_fp == expected_fp)
+    return _is_up_to_date(main_bin, sources)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build builtin NGCS C++20 short-read core (parallel incremental).")
     parser.add_argument("--check", action="store_true", help="仅检查编译产物是否存在且不旧于源码")
@@ -510,28 +566,40 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--force", action="store_true", help="强制重新编译全部单元")
     parser.add_argument("--native-win", action="store_true", help="在 Windows 下使用原生 g++/clang++ 编译 .exe")
     parser.add_argument("--native-arch", action="store_true", help="使用 -march=native 针对本机微架构特化（默认跨机兼容 x86-64-v2）")
-    parser.add_argument("--no-static", action="store_true", help="在 --native-win 模式下禁用静态链接单文件 .exe")
+    parser.add_argument("--no-static", action="store_true", help="在 Windows 原生模式下禁用静态链接单文件 .exe")
     parser.add_argument("-j", "--jobs", type=int, default=0, help="并行编译任务数（默认保留 2 核）")
     args = parser.parse_args(argv)
 
-    suffix = ".exe" if (os.name == "nt" and args.native_win) else ""
-    main_bin = OUT_DIR / f"ngcs_cxx_engine{suffix}"
-    test_bin = OUT_DIR / f"test_unitig_engine{suffix}"
-    use_static = bool(args.native_win and not args.no_static)
+    is_win = os.name == "nt"
     arch_label = "native" if args.native_arch else "portable x86-64-v2"
     cpu_cnt = os.cpu_count() or 4
     jobs = args.jobs if args.jobs > 0 else max(1, min(8, cpu_cnt - 2))
-    obj_tag = "win" if (os.name == "nt" and args.native_win) else "lin"
 
     if args.check:
-        ok = _is_up_to_date(main_bin, (SRC_MAIN, *CORE_SOURCES, *HEADERS))
-        if ok:
-            print(f"[OK] NGCS C++20 核心已就绪: {main_bin}")
-            return 0
-        print(f"[MISSING_OR_STALE] 需要运行 build_ngcs_native.py 构建: {main_bin}", file=sys.stderr)
+        check_names = (
+            ("ngcs_cxx_engine.exe",)
+            if (is_win and args.native_win)
+            else (("ngcs_cxx_engine.exe", "ngcs_cxx_engine") if is_win else ("ngcs_cxx_engine",))
+        )
+        all_sources = (SRC_MAIN, *CORE_SOURCES, *HEADERS)
+        for fname in check_names:
+            cand = OUT_DIR / fname
+            if _check_binary_fresh(cand, all_sources):
+                print(f"[OK] NGCS C++20 核心已就绪: {cand}")
+                return 0
+        print(f"[MISSING_OR_STALE] 需要运行 build_ngcs_native.py 构建: {OUT_DIR / check_names[0]}", file=sys.stderr)
         return 1
 
     cxx_prefix, use_wsl = _detect_compiler(native_win=args.native_win)
+    effective_native_win, suffix, use_static, obj_tag = _resolve_output_spec(
+        is_windows=is_win,
+        native_win=args.native_win,
+        use_wsl=use_wsl,
+        no_static=args.no_static,
+    )
+    main_bin = OUT_DIR / f"ngcs_cxx_engine{suffix}"
+    test_bin = OUT_DIR / f"test_unitig_engine{suffix}"
+
     print(f"[BUILD] {main_bin.name} (WSL={use_wsl}, arch={arch_label}, jobs={jobs})")
     n_rebuilt, elapsed_main = _build_executable(
         cxx_prefix,
@@ -541,7 +609,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_file=main_bin,
         opt_flag="-O3",
         native_arch=args.native_arch,
-        native_win=args.native_win,
+        native_win=effective_native_win,
         use_static=use_static,
         force=args.force,
         jobs=jobs,
@@ -550,6 +618,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[SKIP] 主引擎产物已是最新: {main_bin} ({elapsed_main:.2f}s)")
     else:
         print(f"[BUILD OK] {main_bin} ({main_bin.stat().st_size} bytes, rebuilt={n_rebuilt}, {elapsed_main:.2f}s)")
+
+    core_sources = _collect_ngcs_native_sources(NATIVE_SRC_DIR)
+    expected_fp = compute_ngcs_sources_fingerprint(core_sources) if core_sources else ""
+    existing_meta = read_ngcs_build_meta(main_bin)
+    if existing_meta is None or str(existing_meta.get("source_sha256") or "") != expected_fp or n_rebuilt > 0 or args.force:
+        _write_build_meta(main_bin, use_wsl=use_wsl, arch_label=arch_label)
 
     if args.test:
         print(f"[BUILD] {test_bin.name} (WSL={use_wsl}, arch={arch_label}, jobs={jobs})")
@@ -561,7 +635,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_file=test_bin,
             opt_flag="-O2",
             native_arch=args.native_arch,
-            native_win=args.native_win,
+            native_win=effective_native_win,
             use_static=use_static,
             force=args.force,
             jobs=jobs,

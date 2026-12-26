@@ -628,6 +628,7 @@ function startPythonSidecar(sidecarTarget) {
             PYTHONLEGACYWINDOWSSTDIO: 'utf-8',
             PATH: process.env.PATH,
             ...(DATA_DIR ? { BIOSTATION_DATA_DIR: DATA_DIR } : {}),
+            ...(process.resourcesPath ? { BIOSTATION_RESOURCES_DIR: process.resourcesPath } : {}),
         },
         stdio: ['pipe', 'pipe', 'pipe'],
     });

@@ -692,6 +692,19 @@ def pull_remote_update(
 
         _restore_stashed_changes(project_root, stashed, logs)
 
+        try:
+            from ...utils.bio_tools_healer import heal_ngcs_native_engine
+
+            ngcs_res = heal_ngcs_native_engine(
+                project_root, auto_build=True, timeout=180, probe_binary=True
+            )
+            for act in ngcs_res.get("actions", []):
+                logs.append(f"[NGCS 自愈] {act}")
+            for warn in ngcs_res.get("warnings", []):
+                logs.append(f"[NGCS 提示] {warn}")
+        except Exception as ngcs_exc:
+            logs.append(f"[NGCS 提示] 自动同步 C++20 核心异常（不影响代码更新）: {ngcs_exc}")
+
         latest_info = get_git_info(project_root)
         logs.append(f"[步骤 4/4] 更新完成！当前版本已推进至 Commit: {latest_info.get('commit_hash')}")
         resp: Dict[str, Any] = {

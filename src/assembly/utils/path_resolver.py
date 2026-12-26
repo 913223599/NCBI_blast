@@ -233,6 +233,9 @@ def resolve_ngcs_native_binary(binary_name: str = "ngcs_cxx_engine") -> Optional
         PROJECT_ROOT / "resources" / "tools" / "runtime" / "ngcs",
         BUILTIN_NGCS_DIR / "bin",
     ]
+    env_res = os.environ.get("BIOSTATION_RESOURCES_DIR", "").strip()
+    if env_res:
+        candidate_dirs.insert(1, Path(env_res) / "tools" / "runtime" / "ngcs")
     env_root = os.environ.get("NGCS_ROOT", "").strip()
     if env_root:
         candidate_dirs.append(Path(env_root) / "bin")

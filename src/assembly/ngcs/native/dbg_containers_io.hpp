@@ -27,7 +27,7 @@
 
 #include <omp.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
 #include <xmmintrin.h>
 #endif
 
@@ -80,7 +80,9 @@ public:
         int spins = 0;
         while (flag_.test_and_set(std::memory_order_acquire)) {
             if (++spins < 64) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
                 __builtin_ia32_pause();
 #endif
             } else {

@@ -12,15 +12,17 @@
 全程使用 UTF-8 编码、零 Emoji 表情、相对路径优先。
 """
 import glob
+import hashlib
 import json
 import os
+import re
 import shutil
 import site
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import logging
 logger = logging.getLogger(__name__)
 
@@ -615,6 +617,9 @@ def format_wsl_capability_notices(wsl_tools: Dict[str, bool]) -> List[str]:
     return notices
 
 
+NGCS_PROBE_MARKER = "NGCS_CXX_ENGINE_PROBE_OK"
+
+
 def _is_elf_binary(path: Path) -> bool:
     """通过 ELF 魔数判断二进制文件是否为 Linux ELF 产物。"""
     try:
@@ -624,26 +629,189 @@ def _is_elf_binary(path: Path) -> bool:
         return False
 
 
-def _find_up_to_date_ngcs_binary(project_root: Path, sources: tuple[Path, ...]) -> Optional[Path]:
-    """定位不旧于源码且在当前平台可执行的 NGCS C++20 短读长核心二进制。"""
+def _filter_probe_noise(text: str) -> str:
+    """过滤 Windows WSL 在 stderr 输出的 localhost 代理噪音行，保留真实动态库/执行错误。"""
+    if not text:
+        return ""
+    keep: List[str] = []
+    for ln in text.splitlines():
+        compact = re.sub(r"\s+", "", ln).lower()
+        if "wsl:" in compact and "localhost" in compact:
+            continue
+        if "\ufffd" in ln and ("wsl" in compact or "localhost" in compact):
+            continue
+        keep.append(ln)
+    return "\n".join(keep).strip()
+
+
+def ngcs_build_meta_path(binary_path: Path) -> Path:
+    """返回 NGCS C++20 二进制对应的构建元数据路径。"""
+    return binary_path.parent / f"{binary_path.name}.meta.json"
+
+
+def compute_ngcs_sources_fingerprint(sources: Sequence[Path]) -> str:
+    """计算规范化换行符后的全部核心源码/头文件 SHA-256 指纹，避免 CRLF 与时间戳漂移。"""
+    hasher = hashlib.sha256()
+    for src in sorted(sources, key=lambda p: p.name):
+        try:
+            raw = src.read_bytes()
+        except OSError:
+            continue
+        normalized = raw.replace(b"\r\n", b"\n")
+        hasher.update(src.name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(len(normalized)).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(normalized)
+    return hasher.hexdigest()
+
+
+def read_ngcs_build_meta(binary_path: Path) -> Optional[Dict[str, Any]]:
+    """安全读取并校验 NGCS 二进制构建元数据 JSON。"""
+    meta_path = ngcs_build_meta_path(binary_path)
+    if not meta_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def probe_ngcs_native_binary(
+    binary_path: Path,
+    *,
+    require_modern_probe: bool = True,
+    timeout: int = 10,
+) -> Tuple[bool, str]:
+    """探测 NGCS C++20 二进制在当前系统/WSL 环境下的可执行性与动态库 ABI 兼容性。"""
+    if not binary_path.is_file():
+        return False, "二进制文件不存在"
+
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    is_win_elf = os.name == "nt" and (binary_path.suffix.lower() != ".exe" or _is_elf_binary(binary_path))
+    if is_win_elf:
+        from ..core.wsl_runtime import to_wsl_path, wsl_get_best_distro, wsl_is_available
+
+        if not wsl_is_available():
+            return False, "WSL 不可用"
+        cmd = ["wsl", "-d", wsl_get_best_distro(), to_wsl_path(str(binary_path)), "--probe"]
+    else:
+        cmd = [str(binary_path), "--probe"]
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=win_flags,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"探活执行异常: {exc}"
+
+    stdout_txt = res.stdout or ""
+    stderr_txt = _filter_probe_noise(res.stderr or "")
+    if res.returncode == 0 and NGCS_PROBE_MARKER in stdout_txt:
+        return True, ""
+
+    stderr_lower = stderr_txt.lower()
+    fatal_markers = (
+        "glibc_",
+        "glibcxx_",
+        "cannot execute",
+        "exec format",
+        "not found",
+        "illegal instruction",
+        "no such file or directory",
+    )
+    if (
+        not require_modern_probe
+        and res.returncode == 1
+        and "usage:" in stderr_lower
+        and not any(tok in stderr_lower for tok in fatal_markers)
+    ):
+        return True, ""
+
+    detail = stderr_txt or stdout_txt.strip() or f"rc={res.returncode}"
+    summary = detail.splitlines()[-1][:200] if detail else f"rc={res.returncode}"
+    return False, summary
+
+
+def _find_ready_ngcs_binary(
+    project_root: Path,
+    sources: tuple[Path, ...],
+    *,
+    probe_binary: bool = False,
+) -> Tuple[Optional[Path], bool, str]:
+    """定位新鲜且可执行的 NGCS 二进制，返回 (路径, 是否需 --force 重编, 原因说明)。"""
     runtime_dir = project_root / "tools" / "runtime" / "ngcs"
     names = ("ngcs_cxx_engine.exe", "ngcs_cxx_engine") if os.name == "nt" else ("ngcs_cxx_engine",)
     latest_src_mtime = max(src.stat().st_mtime for src in sources)
+    expected_fp = compute_ngcs_sources_fingerprint(sources)
+    need_force = False
+    last_reason = "未检测到 NGCS C++20 核心二进制"
+
     for fname in names:
         cand = runtime_dir / fname
         try:
             if not cand.is_file() or cand.stat().st_size <= 0:
                 continue
-            if cand.stat().st_mtime < latest_src_mtime:
-                continue
             if os.name == "nt" and (cand.suffix.lower() != ".exe" or _is_elf_binary(cand)):
                 from ..core.wsl_runtime import wsl_is_available
 
                 if not wsl_is_available():
+                    last_reason = "检测到 Linux ELF 核心，但当前系统无可用 WSL"
                     continue
-            return cand.resolve()
+
+            meta = read_ngcs_build_meta(cand)
+            recorded_fp = str(meta.get("source_sha256") or "").strip() if meta is not None else ""
+            if recorded_fp:
+                if recorded_fp != expected_fp:
+                    last_reason = "源码指纹已变更"
+                    continue
+            elif cand.stat().st_mtime < latest_src_mtime:
+                last_reason = "二进制旧于源码"
+                continue
+
+            if probe_binary:
+                ok, err = probe_ngcs_native_binary(cand, require_modern_probe=True)
+                if not ok:
+                    need_force = True
+                    last_reason = f"二进制在当前环境无法执行({err})"
+                    continue
+            return cand.resolve(), False, ""
         except OSError:
             continue
+    return None, need_force, last_reason
+
+
+def _find_up_to_date_ngcs_binary(project_root: Path, sources: tuple[Path, ...]) -> Optional[Path]:
+    """定位不旧于源码且在当前平台可执行的 NGCS C++20 短读长核心二进制（保持兼容签名）。"""
+    path, _need_force, _reason = _find_ready_ngcs_binary(project_root, sources, probe_binary=False)
+    return path
+
+
+def _find_packed_ngcs_binary(project_root: Path) -> Optional[Path]:
+    """在无源码的打包分发目录中定位随包分发的 NGCS 二进制。"""
+    candidate_dirs: List[Path] = [
+        project_root / "tools" / "runtime" / "ngcs",
+        project_root / "resources" / "tools" / "runtime" / "ngcs",
+    ]
+    env_res = os.environ.get("BIOSTATION_RESOURCES_DIR", "").strip()
+    if env_res:
+        candidate_dirs.append(Path(env_res) / "tools" / "runtime" / "ngcs")
+    names = ("ngcs_cxx_engine.exe", "ngcs_cxx_engine") if os.name == "nt" else ("ngcs_cxx_engine",)
+    for base_dir in candidate_dirs:
+        for fname in names:
+            cand = base_dir / fname
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand.resolve()
+            except OSError:
+                continue
     return None
 
 
@@ -668,20 +836,44 @@ def heal_ngcs_native_engine(
     *,
     auto_build: bool = True,
     timeout: int = 180,
+    probe_binary: bool = False,
 ) -> Dict[str, Any]:
-    """检测内置 NGCS C++20 短读长核心是否就绪；缺失或过期时按需调用构建脚本（失败仅告警不阻塞启动）。"""
+    """检测内置 NGCS C++20 短读长核心是否就绪；缺失、指纹过期或 ABI 不兼容时按需重编（失败仅告警不阻塞启动）。"""
     native_dir = project_root / "src" / "assembly" / "ngcs" / "native"
     sources = _collect_ngcs_native_sources(native_dir)
     if not sources:
+        packed = _find_packed_ngcs_binary(project_root)
+        if packed is None:
+            return {
+                "present": False,
+                "ready": False,
+                "binary_path": "",
+                "actions": [],
+                "warnings": [],
+            }
+        if probe_binary:
+            ok, err = probe_ngcs_native_binary(packed, require_modern_probe=False)
+            if not ok:
+                return {
+                    "present": True,
+                    "ready": False,
+                    "binary_path": "",
+                    "actions": [],
+                    "warnings": [
+                        f"随包 NGCS C++20 核心在当前环境无法执行（将回退内置 Python 引擎）: {err}"
+                    ],
+                }
         return {
-            "present": False,
-            "ready": False,
-            "binary_path": "",
+            "present": True,
+            "ready": True,
+            "binary_path": str(packed),
             "actions": [],
             "warnings": [],
         }
 
-    existing = _find_up_to_date_ngcs_binary(project_root, sources)
+    existing, need_force, reason = _find_ready_ngcs_binary(
+        project_root, sources, probe_binary=probe_binary
+    )
     if existing is not None:
         return {
             "present": True,
@@ -695,7 +887,7 @@ def heal_ngcs_native_engine(
     warnings: List[str] = []
     if not auto_build:
         warnings.append(
-            "未检测到最新的 NGCS C++20 短读长核心（将自动回退内置 Python 引擎；可运行 python scripts/build_ngcs_native.py 启用加速）"
+            f"未检测到可用且最新的 NGCS C++20 短读长核心（原因: {reason}；将自动回退内置 Python 引擎，可运行 python scripts/build_ngcs_native.py 启用加速）"
         )
         return {
             "present": True,
@@ -718,10 +910,13 @@ def heal_ngcs_native_engine(
             "warnings": warnings,
         }
 
+    cmd = [sys.executable, str(build_script)]
+    if need_force:
+        cmd.append("--force")
     win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         res = subprocess.run(
-            [sys.executable, str(build_script)],
+            cmd,
             cwd=str(project_root),
             capture_output=True,
             text=True,
@@ -744,7 +939,9 @@ def heal_ngcs_native_engine(
         }
 
     if res.returncode == 0:
-        rebuilt = _find_up_to_date_ngcs_binary(project_root, sources)
+        rebuilt, _post_force, post_reason = _find_ready_ngcs_binary(
+            project_root, sources, probe_binary=probe_binary
+        )
         if rebuilt is not None:
             actions.append(f"已自动构建内置 NGCS C++20 短读长核心: {rebuilt}")
             return {
@@ -754,11 +951,12 @@ def heal_ngcs_native_engine(
                 "actions": actions,
                 "warnings": warnings,
             }
+        reason = post_reason or reason
 
     raw_detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
     summary = raw_detail.splitlines()[-1][:200] if raw_detail else f"rc={res.returncode}"
     warnings.append(
-        f"未完成 NGCS C++20 短读长核心自动构建（不阻塞启动，短读长将回退内置 Python 引擎；"
+        f"未完成 NGCS C++20 短读长核心自动构建（原因: {reason}；不阻塞启动，短读长将回退内置 Python 引擎；"
         f"可手动运行 python scripts/build_ngcs_native.py）: {summary}"
     )
     return {

@@ -54,6 +54,12 @@ if (fs.existsSync(ngcsNativeDir)) {
   extraResources.push({
     from: '../tools/runtime/ngcs',
     to: 'tools/runtime/ngcs',
+    filter: [
+      'ngcs_cxx_engine',
+      'ngcs_cxx_engine.exe',
+      'ngcs_cxx_engine.meta.json',
+      'ngcs_cxx_engine.exe.meta.json',
+    ],
   })
 }
 
