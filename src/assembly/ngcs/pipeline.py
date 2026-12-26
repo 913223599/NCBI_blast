@@ -505,22 +505,75 @@ class NGCSAssembler:
                     })
         return raw_scaffolds, dur_phase2, dur_phase3, t_bb_total, t_sc_total
 
+    @staticmethod
+    def _digital_normalize_reads(
+        records: List[Tuple[str, str, str]],
+        target_cov: float = 60.0,
+        k: int = 15,
+        stride: int = 200,
+    ) -> List[Tuple[str, str, str]]:
+        """轻量确定性 canonical 15-mer 数字归一化：对估算局部覆盖 > target_cov 的读段衰减保留，<= target_cov 100% 保留。"""
+        if len(records) <= 2000 or target_cov <= 0.0:
+            return records
+        import hashlib
+        from collections import Counter
+
+        comp_map = str.maketrans("ACGTacgt", "TGCAtgca")
+        counts: Counter[str] = Counter()
+        sampled_per_read: List[List[str]] = []
+        for _rid, seq, _qual in records:
+            kms: List[str] = []
+            n = len(seq)
+            if n >= k:
+                for pos in range(0, n - k + 1, stride):
+                    km = seq[pos : pos + k]
+                    if "N" in km:
+                        continue
+                    rc = km.translate(comp_map)[::-1]
+                    ck = km if km < rc else rc
+                    kms.append(ck)
+                    counts[ck] += 1
+            sampled_per_read.append(kms)
+
+        kept: List[Tuple[str, str, str]] = []
+        for rec, kms in zip(records, sampled_per_read):
+            if not kms:
+                kept.append(rec)
+                continue
+            vals = sorted(counts[ck] for ck in kms)
+            med_cnt = float(vals[len(vals) // 2])
+            est_cov = med_cnt * float(stride) / float(max(1, len(rec[1])))
+            if est_cov <= target_cov:
+                kept.append(rec)
+                continue
+            keep_prob = target_cov / est_cov
+            h_val = int.from_bytes(hashlib.blake2b(rec[0].encode("utf-8"), digest_size=4).digest(), "little") / 4294967296.0
+            if h_val < keep_prob:
+                kept.append(rec)
+        return kept or records
+
     def _select_read_subsets(
         self, all_records: List[Tuple[str, str, str]], is_meta: bool
     ) -> Tuple[List[Tuple[str, str, str]], List[Tuple[str, str, str]]]:
         eff_bb_reads = self.max_backbone_reads
         if eff_bb_reads is None and all_records:
             if is_meta:
+                norm_records = self._digital_normalize_reads(all_records, target_cov=60.0) if len(all_records) > 2000 else all_records
                 accum_bp = 0
                 sel_count = 0
-                for _, s, _q in all_records:
+                for _, s, _q in norm_records:
                     accum_bp += len(s)
                     sel_count += 1
                     if accum_bp >= 350_000_000 or sel_count >= 50000:
                         break
-                eff_bb_reads = max(sel_count, min(len(all_records), 30000))
+                eff_bb_reads = max(sel_count, min(len(norm_records), 30000))
                 if self.max_reads and eff_bb_reads > self.max_reads:
                     eff_bb_reads = self.max_reads
+                backbone_records = (
+                    _stratified_length_sample(norm_records, eff_bb_reads)
+                    if (eff_bb_reads and len(norm_records) > eff_bb_reads)
+                    else norm_records
+                )
             else:
                 sample_100 = all_records[:min(100, len(all_records))]
                 avg_l = sum(len(x[1]) for x in sample_100) / max(1, len(sample_100))
@@ -528,12 +581,17 @@ class NGCSAssembler:
                     eff_bb_reads = min(len(all_records), 30000)
                 elif self.max_reads and len(all_records) > self.max_reads:
                     eff_bb_reads = self.max_reads
-
-        backbone_records = (
-            _stratified_length_sample(all_records, eff_bb_reads)
-            if (eff_bb_reads and len(all_records) > eff_bb_reads)
-            else all_records
-        )
+                backbone_records = (
+                    _stratified_length_sample(all_records, eff_bb_reads)
+                    if (eff_bb_reads and len(all_records) > eff_bb_reads)
+                    else all_records
+                )
+        else:
+            backbone_records = (
+                _stratified_length_sample(all_records, eff_bb_reads)
+                if (eff_bb_reads and len(all_records) > eff_bb_reads)
+                else all_records
+            )
         eff_pol_reads = self.max_polish_reads or self.max_reads
         if eff_pol_reads and len(all_records) > eff_pol_reads:
             polish_records = _stratified_length_sample(all_records, eff_pol_reads)
@@ -637,7 +695,7 @@ class NGCSAssembler:
         is_meta_mode = self.mode in ("metagenome", "meta", "metagenome_deep", "unconstrained")
         if self.min_containment_identity is not None:
             user_id = self.min_containment_identity
-            pre_polish_id = min(user_id, 0.95)
+            pre_polish_id = max(0.85, min(user_id, user_id - (eff_dv_mode if eff_dv_mode is not None else 0.015)))
             post_polish_id = user_id
         elif eff_dv_mode is not None and eff_dv_sigma_l is not None:
             if is_meta_mode:

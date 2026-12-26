@@ -684,11 +684,11 @@ public:
         return static_cast<size_t>(merged_mappings[pi].path_len);
     }
     inline bool is_merged(size_t slot) const noexcept {
-        if (has_r2 && (slot & 1u) == 0u && has_merged_pair(slot >> 1)) return true;
+        if (has_r2 && has_merged_pair(slot >> 1)) return true;
         return slot < mappings.size() && (mappings[slot].flags & (FLAG_MAPPED | FLAG_MERGED)) == (FLAG_MAPPED | FLAG_MERGED);
     }
     inline bool is_merged_periodic(size_t slot) const noexcept {
-        if (has_r2 && (slot & 1u) == 0u && is_merged_periodic_pair(slot >> 1)) return true;
+        if (has_r2 && is_merged_periodic_pair(slot >> 1)) return true;
         return slot < mappings.size() && (mappings[slot].flags & (FLAG_MAPPED | FLAG_MERGED_PERIODIC)) == (FLAG_MAPPED | FLAG_MERGED_PERIODIC);
     }
     inline const OrientNode* path_data(size_t slot) const noexcept {

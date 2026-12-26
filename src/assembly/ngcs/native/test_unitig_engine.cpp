@@ -5547,6 +5547,596 @@ void test_69_internal_multi_chord_and_seam_symmetry_guard() {
     std::cout << "  PASS (no collapsed chimeric weld across 5-copy 1230 bp tandem repeat cluster)\n";
 }
 
+// TEST 70: Wave 11 meta EC strain preservation (40x A1 + 15x A2 + 6x B), metaviral sys-err guard & 1x mercy low-cov meta
+void test_70_meta_ec_strain_preservation_and_mercy_6x() {
+    std::cout << "[TEST 70] Wave 11 meta EC strain preservation, metaviral guard & 6x meta mercy...\n";
+    std::mt19937_64 rng(70070);
+
+    // 1) 40x A1 + 15x A2 (98.8% similar, SNP every 80 bp) with a Q12 neighbor error on an A2 read -> MUST NOT collapse A2 SNP to A1
+    {
+        std::string a1 = make_random_dna(3000, rng);
+        std::string a2 = a1;
+        for (size_t p = 80; p < 2920; p += 80) {
+            a2[p] = mutate_base(a2[p], rng);
+        }
+        std::string b6 = make_random_dna(3000, rng);
+        std::string r1p = TMP_DIR + "/t70_ec_r1.fq";
+        std::string r2p = TMP_DIR + "/t70_ec_r2.fq";
+        std::string q_hi(150, 'I');
+        std::string q_med(150, '5'); // Q20 -> tier 2
+        std::string q_low_snp = q_med;
+        q_low_snp[75] = '+'; // Q10 -> tier 1 at A2 SNP pos 1600 (read starts 1525)
+        q_low_snp[85] = '+'; // neighbor low-Q error triggers orig_min_cov == 0!
+        std::string a2_probe = a2.substr(1525, 150);
+        a2_probe[85] = mutate_base(a2_probe[85], rng);
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(a1, false, 40.0, 150, 400.0, 25.0, 0.0, rng, f1, f2, "a1", id);
+            simulate_pe_reads(a2, false, 15.0, 150, 400.0, 25.0, 0.0, rng, f1, f2, "a2", id);
+            simulate_pe_reads(b6, false, 6.0, 150, 400.0, 25.0, 0.0, rng, f1, f2, "b6", id);
+            // Explicitly inject A2 target read covering pos 1600 (offset 75) with Q10 and a neighbor Q10 error at offset 85
+            f1 << "@a2_tgt/1\n" << a2_probe << "\n+\n" << q_low_snp << "\n";
+            f2 << "@a2_tgt/2\n" << rev_comp_str(a2.substr(1750, 150)) << "\n+\n" << q_hi << "\n";
+            // Also inject 3x pure A2 reads with Q20 covering pos 1600 so A2 med cov ~ 10..12
+            for (int k = 0; k < 4; ++k) {
+                f1 << "@a2_q20_" << k << "/1\n" << a2.substr(1525, 150) << "\n+\n" << q_med << "\n";
+                f2 << "@a2_q20_" << k << "/2\n" << rev_comp_str(a2.substr(1750, 150)) << "\n+\n" << q_hi << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        size_t tgt_slot = pool.slot_count() - 10u; // a2_tgt/1
+        std::string before;
+        pool.decode_slot_into(tgt_slot, before);
+        assert(before == a2_probe);
+        auto ec_rep = LightweightReadCorrector::correct_pool(pool, 4, 256ULL * 1024 * 1024, "metagenome");
+        std::string after;
+        pool.decode_slot_into(tgt_slot, after);
+        std::cout << "  t70_ec solid_thr=" << ec_rep.solid_threshold
+                  << " fixed=" << ec_rep.bases_corrected
+                  << " a2_snp_kept=" << (after[75] == a2[1600]) << "\n";
+        assert(ec_rep.solid_threshold <= 3u);
+        assert(after[75] == a2[1600]);
+    }
+
+    // 2) metaviral mode MUST NOT rewrite high-Q (tier 3) systematic error as isolate does
+    {
+        std::string ref = make_random_dna(2000, rng);
+        std::string r1p = TMP_DIR + "/t70_mv_r1.fq";
+        std::string r2p = TMP_DIR + "/t70_mv_r2.fq";
+        std::string q_hi(150, 'I');
+        std::string err_r = ref.substr(500, 150);
+        err_r[75] = mutate_base(err_r[75], rng);
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            for (int i = 0; i < 30; ++i) {
+                size_t st = 460u + static_cast<size_t>((i * 3) % 60);
+                f1 << "@mv" << i << "/1\n" << ref.substr(st, 150) << "\n+\n" << q_hi << "\n";
+                f2 << "@mv" << i << "/2\n" << rev_comp_str(ref.substr(st + 200u, 150)) << "\n+\n" << q_hi << "\n";
+            }
+            f1 << "@mv_tgt/1\n" << err_r << "\n+\n" << q_hi << "\n";
+            f2 << "@mv_tgt/2\n" << rev_comp_str(ref.substr(700, 150)) << "\n+\n" << q_hi << "\n";
+        }
+        ReadPairPool pool_mv = ReadPairPool::try_load(r1p, r2p);
+        auto rep_mv = LightweightReadCorrector::correct_pool(pool_mv, 4, 256ULL * 1024 * 1024, "metaviral");
+        std::string out_mv;
+        pool_mv.decode_slot_into(60u, out_mv);
+        assert(rep_mv.bases_corrected == 0u);
+        assert(out_mv == err_r);
+    }
+
+    // 3) Metagenome high main peak (valley=12) + low-cov 6x species 1x dead-end gap -> mercy MUST rescue with best_v == 1
+    {
+        constexpr int k = 55;
+        std::string low_g = make_random_dna(380, rng, 0.50);
+        std::string fq1 = TMP_DIR + "/t70_m_r1.fq";
+        {
+            std::ofstream f1(fq1);
+            for (int rep = 0; rep < 6; ++rep) {
+                f1 << "@ll" << rep << "\n" << low_g.substr(0, 205) << "\n+\n" << std::string(205, 'I') << "\n";
+                f1 << "@lr" << rep << "\n" << low_g.substr(170, 210) << "\n+\n" << std::string(210, 'I') << "\n";
+            }
+            // Single bridging read (1x gap!)
+            f1 << "@lb0\n" << low_g.substr(90, 180) << "\n+\n" << std::string(180, 'I') << "\n";
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, "");
+        CanonicalKmerTable<uint128_kmer> tbl(k, 2, 2048, 16ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        SnrEstimate snr;
+        snr.has_clear_valley = true;
+        snr.min_cov = 2u;
+        snr.valley = 12;
+        snr.main_peak = 50;
+        KmerCodec<uint128_kmer> codec(k);
+        uint128_kmer mid_km;
+        assert(codec.encode(low_g, 160, mid_km));
+        assert(tbl.get_count(codec.canonical(mid_km)) < 2u);
+        size_t rescued = tbl.rescue_deadend_1x_mercy_kmers(fq1, "", 0, 2u, "metagenome", &pool, 50, 150.0, &snr);
+        std::cout << "  t70_mercy rescued=" << rescued << " mid_after=" << tbl.get_count(codec.canonical(mid_km)) << "\n";
+        assert(rescued > 0u);
+        assert(tbl.get_count(codec.canonical(mid_km)) >= 2u);
+    }
+    std::cout << "  PASS (meta EC preserved A2 SNP & solid_thr<=3, metaviral guarded, 6x 1x mercy rescued)\n";
+}
+
+// TEST 71: Wave 11 ReadPathStore is_merged_periodic(odd R2), merged_mappings phrasing across M=205bp & ext-branch guard
+void test_71_phaser_dual_view_merged_and_ext_branch_guard() {
+    std::cout << "[TEST 71] Wave 11 phaser odd-R2 periodic symmetry, merged M=205bp & ext-branch guard...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(71071);
+
+    // 1) Unit check: is_merged_periodic(odd R2 slot) MUST match even R1 slot
+    {
+        ReadPathStore dummy;
+        dummy.has_r2 = true;
+        dummy.n_pairs = 1u;
+        ReadPathStore::ReadMapping rm;
+        rm.flags = ReadPathStore::FLAG_MAPPED | ReadPathStore::FLAG_MERGED | ReadPathStore::FLAG_MERGED_PERIODIC;
+        dummy.merged_mappings.push_back(rm);
+        dummy.mappings.resize(2u);
+        assert(dummy.is_merged_periodic(0u));
+        assert(dummy.is_merged_periodic(1u));
+        assert(dummy.is_merged(1u));
+    }
+
+    // 2) Two SNP bubbles separated by shared node M = 205 bp (150 bp raw read cannot span, 260 bp merged read spans with mm=0!)
+    //    Use ins = 240 +/- 10 bp so pairs overlap and merge to ~240 bp > 205 bp!
+    std::string n_entry = make_random_dna(300, rng);
+    std::string n_exit = make_random_dna(300, rng);
+    std::string n_M = make_random_dna(205, rng);
+    std::string a1 = n_entry.substr(n_entry.size() - ol) + make_random_dna(30, rng) + n_M.substr(0, ol);
+    std::string a2 = a1;
+    a2[ol + 15] = mutate_base(a2[ol + 15], rng);
+    std::string b1 = n_M.substr(n_M.size() - ol) + make_random_dna(30, rng) + n_exit.substr(0, ol);
+    std::string b2 = b1;
+    b2[ol + 15] = mutate_base(b2[ol + 15], rng);
+
+    std::string h1 = n_entry + a1.substr(ol, 30) + n_M + b1.substr(ol, 30) + n_exit;
+    std::string h2 = n_entry + a2.substr(ol, 30) + n_M + b2.substr(ol, 30) + n_exit;
+
+    std::string r1p = TMP_DIR + "/t71_r1.fq";
+    std::string r2p = TMP_DIR + "/t71_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        // Inject 6 exact overlapping pairs per haplotype with insert length 260 bp that merge cleanly
+        // to span across a -> M(205) -> b (span >= 205 + 2*10 = 225 bp)
+        std::string q150(150, 'I');
+        for (int i = 0; i < 6; ++i) {
+            size_t st = 300u - 12u + static_cast<size_t>(i); // covers a_snp(315) .. b_snp(550) in 260 bp
+            if (st > 300u) st = 300u;
+            std::string f1s = h1.substr(st, 150);
+            std::string f2s = rev_comp_str(h1.substr(st + 110u, 150));
+            f1 << "@h1m" << i << "/1\n" << f1s << "\n+\n" << q150 << "\n";
+            f2 << "@h1m" << i << "/2\n" << f2s << "\n+\n" << q150 << "\n";
+            std::string g1s = h2.substr(st, 150);
+            std::string g2s = rev_comp_str(h2.substr(st + 110u, 150));
+            f1 << "@h2m" << i << "/1\n" << g1s << "\n+\n" << q150 << "\n";
+            f2 << "@h2m" << i << "/2\n" << g2s << "\n+\n" << q150 << "\n";
+            (void)id;
+        }
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    MergeReport mrep = PeOverlapMerger::merge_overlapping_pairs(pool, 4, 20, 0.015, 64ULL * 1024 * 1024);
+    assert(mrep.pairs_merged >= 12u);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, n_entry, 40.0, false, true});
+    g.nodes.push_back(Unitig{1, a1, 20.0, false, true});
+    g.nodes.push_back(Unitig{2, a2, 20.0, false, true});
+    g.nodes.push_back(Unitig{3, n_M, 40.0, false, true});
+    g.nodes.push_back(Unitig{4, b1, 20.0, false, true});
+    g.nodes.push_back(Unitig{5, b2, 20.0, false, true});
+    g.nodes.push_back(Unitig{6, n_exit, 40.0, false, true});
+    g.out_adj.assign(14, {});
+    g.add_edge({0, 0}, {1, 0}); g.add_edge({0, 0}, {2, 0});
+    g.add_edge({1, 0}, {3, 0}); g.add_edge({2, 0}, {3, 0});
+    g.add_edge({3, 0}, {4, 0}); g.add_edge({3, 0}, {5, 0});
+    g.add_edge({4, 0}, {6, 0}); g.add_edge({5, 0}, {6, 0});
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool, &mrep);
+    size_t phased = HaplotypeBubblePhaser::phase_bubble_chains(g, rps, "metagenome");
+    std::cout << "  t71 phased=" << phased << " merged=" << mrep.pairs_merged << "\n";
+    assert(phased >= 1u);
+    assert(g.has_edge({1, 0}, {3, 0}) && g.has_edge({3, 0}, {4, 0}));
+    std::cout << "  PASS (odd-R2 periodic symmetric & merged_mappings phased M=205bp bubble seam)\n";
+}
+
+// TEST 72: Wave 11 ExSpander inverted repeat (A->R->U->R.rc->B) & consecutive clone evidence sync
+void test_72_exspander_inverted_repeat_and_clone_evidence_sync() {
+    std::cout << "[TEST 72] Wave 11 ExSpander inverted repeat & consecutive clone evidence sync...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(72072);
+
+    // 1) Inverted repeat: A (2000 bp) -> R (180 bp) -> U (320 bp) -> R.rc -> B (2000 bp)
+    //    Insert size 450 +/- 30 bp easily spans both copies of R (180 bp)!
+    std::string r_core = make_random_dna(180, rng);
+    std::string r_rc = rev_comp_str(r_core);
+    std::string A_pre = make_random_dna(2000 - ol, rng);
+    std::string U_mid = make_random_dna(320 - 2 * ol, rng);
+    std::string B_suf = make_random_dna(2000 - ol, rng);
+    std::string nA = A_pre + r_core.substr(0, ol);
+    std::string nR = r_core;
+    std::string nU = r_core.substr(r_core.size() - ol) + U_mid + r_rc.substr(0, ol);
+    std::string nB = r_rc.substr(r_rc.size() - ol) + B_suf;
+    std::string truth = A_pre + r_core + U_mid + r_rc + B_suf;
+
+    std::string r1p = TMP_DIR + "/t72_r1.fq";
+    std::string r2p = TMP_DIR + "/t72_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(truth, false, 45.0, 150, 450.0, 30.0, 0.0, rng, f1, f2, "t72inv", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, nA, 45.0, false, true});
+    g.nodes.push_back(Unitig{1, nR, 90.0, false, true});
+    g.nodes.push_back(Unitig{2, nU, 45.0, false, true});
+    g.nodes.push_back(Unitig{3, nB, 45.0, false, true});
+    g.out_adj.assign(8, {});
+    g.add_edge({0, 0}, {1, 0}); // A -> R+
+    g.add_edge({1, 0}, {2, 0}); // R+ -> U+
+    g.add_edge({2, 0}, {1, 1}); // U+ -> R-
+    g.add_edge({1, 1}, {3, 0}); // R- -> B+
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    auto active = g.collect_active_unitigs();
+    std::string truth_rc = rev_comp_str(truth);
+    bool exact_inv = (active.size() == 1u && (active[0].seq == truth || active[0].seq == truth_rc));
+    std::cout << "  t72_inv active=" << active.size() << " got=" << (active.empty() ? 0 : active[0].seq.size())
+              << " exp=" << truth.size() << " exact=" << exact_inv << " res=" << rep.n_resolved_repeats << "\n";
+    assert(exact_inv);
+    std::cout << "  PASS (inverted repeat A->R->U->R.rc->B resolved to exact single contig)\n";
+}
+
+// TEST 73: Wave 11 Scaffolder short contig (<2*win_len) midpoint-spanning reads + 2-round dead-end refresh
+void test_73_scaffolder_short_contig_midpoint_and_deadend_round2() {
+    std::cout << "[TEST 73] Wave 11 Scaffolder short contig midpoint votes & dead-end round-2 refresh...\n";
+    std::mt19937_64 rng(73073);
+
+    // 1) Two 800 bp contigs (< 2*win_len) separated by 150 bp gap, with ins = 600 +/- 25 bp so reads cross midpoint 400!
+    std::string left = make_random_dna(800, rng);
+    std::string gap = make_random_dna(150, rng);
+    std::string right = make_random_dna(800, rng);
+    std::string mol = left + gap + right;
+    std::string r1p = TMP_DIR + "/t73_r1.fq";
+    std::string r2p = TMP_DIR + "/t73_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        std::string q150(150, 'I');
+        // Inject 12 pairs where R1 ALWAYS crosses midpoint 400 of left (starts 330..341, ends 480..491)
+        // and R2 ALWAYS crosses midpoint 400 of right (starts 1280..1291, ends 1430..1441)
+        for (int i = 0; i < 12; ++i) {
+            size_t s1 = 330u + static_cast<size_t>(i);
+            size_t s2 = 1280u + static_cast<size_t>(i);
+            f1 << "@mp" << i << "/1\n" << mol.substr(s1, 150) << "\n+\n" << q150 << "\n";
+            f2 << "@mp" << i << "/2\n" << rev_comp_str(mol.substr(s2, 150)) << "\n+\n" << q150 << "\n";
+            (void)id;
+        }
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    InsertDist ins;
+    ins.estimated = true;
+    ins.mu = 1100.0;
+    ins.sigma = 40.0;
+    ins.p01 = 980.0;
+    ins.p99 = 1220.0;
+    std::vector<Unitig> contigs = {
+        Unitig{0, left, 30.0, false, true},
+        Unitig{1, right, 30.0, false, true},
+    };
+    std::vector<Unitig> scaffolds;
+    GapScaffoldReport srep = scaffold_contigs_with_pe_gaps(
+        contigs, &pool, r1p, r2p, 0, 4, ins, "isolate", scaffolds
+    );
+    std::cout << "  t73_scaf joins=" << srep.joins << " after=" << srep.scaffolds_after << "\n";
+    assert(srep.joins == 1u && srep.scaffolds_after == 1u);
+    std::cout << "  PASS (short contig midpoint-spanning PE pairs voted cleanly without nv==2 loss)\n";
+}
+
+// TEST 74: Wave 11 PolypolishLite native delta==0 haplotype guard, deletion denom/conflict, circular homopolymer wrap & isolated N
+void test_74_polypolish_haplotype_guard_del_denom_circ_n() {
+    std::cout << "[TEST 74] Wave 11 polypolish delta==0 guard, del-denom conflict, circ HP wrap & isolated N...\n";
+    std::mt19937_64 rng(74074);
+
+    // Scenario A: A1 40x / A2 15x single-SNP divergence + 1 true draft error on A2
+    {
+        std::string a1 = make_random_dna(1200, rng);
+        const size_t snp_pos = 500;
+        const size_t err_pos = 800;
+        std::string a2_truth = a1;
+        a2_truth[snp_pos] = mutate_base(a1[snp_pos], rng);
+        std::string a2_draft = a2_truth;
+        a2_draft[err_pos] = mutate_base(a2_truth[err_pos], rng);
+
+        std::string ref_fa = TMP_DIR + "/t74a_ref.fa";
+        std::string sam_p = TMP_DIR + "/t74a.sam";
+        std::string out_fa = TMP_DIR + "/t74a_out.fa";
+        std::string stats_p = TMP_DIR + "/t74a_stats.json";
+        {
+            std::ofstream fr(ref_fa);
+            fr << ">A1\n" << a1 << "\n>A2\n" << a2_draft << "\n";
+        }
+        {
+            std::ofstream fs(sam_p);
+            fs << "@HD\tVN:1.6\n@SQ\tSN:A1\tLN:" << a1.size() << "\n@SQ\tSN:A2\tLN:" << a2_draft.size() << "\n";
+            const size_t rlen = 150;
+            const std::string q(rlen, 'I');
+            // 40 pairs matching A1 (NM=0 on A1, NM=1 on A2 for both mates):
+            // 20 pairs fwd on snp_pos / rev on err_pos, 20 pairs rev on snp_pos / fwd on err_pos (double-stranded!)
+            for (int i = 0; i < 20; ++i) {
+                size_t s1 = 380u + static_cast<size_t>((i % 10) * 5);
+                size_t s2 = 760u + static_cast<size_t>((i % 10) * 5);
+                std::string r1 = a1.substr(s1, rlen);
+                std::string r2 = a1.substr(s2, rlen);
+                fs << "a1p" << i << "\t99\tA1\t" << (s1 + 1) << "\t0\t150M\t=\t" << (s2 + 1) << "\t530\t" << r1 << "\t" << q << "\tNM:i:0\n";
+                fs << "a1p" << i << "\t147\tA1\t" << (s2 + 1) << "\t0\t150M\t=\t" << (s1 + 1) << "\t-530\t" << r2 << "\t" << q << "\tNM:i:0\n";
+                fs << "a1p" << i << "\t99\tA2\t" << (s1 + 1) << "\t0\t150M\t=\t" << (s2 + 1) << "\t530\t" << r1 << "\t" << q << "\tNM:i:1\n";
+                fs << "a1p" << i << "\t147\tA2\t" << (s2 + 1) << "\t0\t150M\t=\t" << (s1 + 1) << "\t-530\t" << r2 << "\t" << q << "\tNM:i:1\n";
+            }
+            for (int i = 0; i < 20; ++i) {
+                size_t sl = 220u + static_cast<size_t>((i % 5) * 5);
+                size_t sr = 400u + static_cast<size_t>((i % 5) * 5);
+                std::string rl = a1.substr(sl, rlen);
+                std::string rr = a1.substr(sr, rlen);
+                fs << "a1r" << i << "\t99\tA1\t" << (sl + 1) << "\t0\t150M\t=\t" << (sr + 1) << "\t330\t" << rl << "\t" << q << "\tNM:i:0\n";
+                fs << "a1r" << i << "\t147\tA1\t" << (sr + 1) << "\t0\t150M\t=\t" << (sl + 1) << "\t-330\t" << rr << "\t" << q << "\tNM:i:0\n";
+                fs << "a1r" << i << "\t99\tA2\t" << (sl + 1) << "\t0\t150M\t=\t" << (sr + 1) << "\t330\t" << rl << "\t" << q << "\tNM:i:0\n";
+                fs << "a1r" << i << "\t147\tA2\t" << (sr + 1) << "\t0\t150M\t=\t" << (sl + 1) << "\t-330\t" << rr << "\t" << q << "\tNM:i:1\n";
+            }
+            // Extra 8 fwd pairs covering err_pos on A2 (matching a2_truth, NM=0 on A1, NM=1 on A2)
+            for (int i = 0; i < 8; ++i) {
+                size_t s1 = 760u + static_cast<size_t>((i % 5) * 5);
+                size_t s2 = 960u + static_cast<size_t>((i % 5) * 5);
+                std::string r1 = a2_truth.substr(s1, rlen);
+                std::string r2 = a2_truth.substr(s2, rlen);
+                fs << "e2f" << i << "\t99\tA2\t" << (s1 + 1) << "\t0\t150M\t=\t" << (s2 + 1) << "\t350\t" << r1 << "\t" << q << "\tNM:i:1\n";
+                fs << "e2f" << i << "\t147\tA2\t" << (s2 + 1) << "\t0\t150M\t=\t" << (s1 + 1) << "\t-350\t" << r2 << "\t" << q << "\tNM:i:0\n";
+                fs << "e2f" << i << "\t99\tA1\t" << (s1 + 1) << "\t0\t150M\t=\t" << (s2 + 1) << "\t350\t" << r1 << "\t" << q << "\tNM:i:0\n";
+                fs << "e2f" << i << "\t147\tA1\t" << (s2 + 1) << "\t0\t150M\t=\t" << (s1 + 1) << "\t-350\t" << r2 << "\t" << q << "\tNM:i:0\n";
+            }
+            // 8 pairs fwd on snp_pos (NM=0 on A2) + rev on err_pos (NM=1 on A2, NM=0 on A1)
+            for (int i = 0; i < 8; ++i) {
+                size_t s1 = 390u + static_cast<size_t>((i % 6) * 6);
+                size_t s2 = 755u + static_cast<size_t>((i % 6) * 6);
+                std::string r1 = a2_truth.substr(s1, rlen);
+                std::string r2 = a2_truth.substr(s2, rlen);
+                fs << "a2p" << i << "\t99\tA1\t" << (s1 + 1) << "\t0\t150M\t=\t" << (s2 + 1) << "\t515\t" << r1 << "\t" << q << "\tNM:i:1\n";
+                fs << "a2p" << i << "\t147\tA1\t" << (s2 + 1) << "\t0\t150M\t=\t" << (s1 + 1) << "\t-515\t" << r2 << "\t" << q << "\tNM:i:0\n";
+                fs << "a2p" << i << "\t99\tA2\t" << (s1 + 1) << "\t0\t150M\t=\t" << (s2 + 1) << "\t515\t" << r1 << "\t" << q << "\tNM:i:0\n";
+                fs << "a2p" << i << "\t147\tA2\t" << (s2 + 1) << "\t0\t150M\t=\t" << (s1 + 1) << "\t-515\t" << r2 << "\t" << q << "\tNM:i:1\n";
+            }
+            // 7 pairs rev on snp_pos (NM=0 on A2)
+            for (int i = 0; i < 7; ++i) {
+                size_t sl = 220u + static_cast<size_t>((i % 5) * 5);
+                size_t sr = 400u + static_cast<size_t>((i % 5) * 5);
+                std::string rl = a2_truth.substr(sl, rlen);
+                std::string rr = a2_truth.substr(sr, rlen);
+                fs << "a2r" << i << "\t99\tA2\t" << (sl + 1) << "\t0\t150M\t=\t" << (sr + 1) << "\t330\t" << rl << "\t" << q << "\tNM:i:0\n";
+                fs << "a2r" << i << "\t147\tA2\t" << (sr + 1) << "\t0\t150M\t=\t" << (sl + 1) << "\t-330\t" << rr << "\t" << q << "\tNM:i:0\n";
+                fs << "a2r" << i << "\t99\tA1\t" << (sl + 1) << "\t0\t150M\t=\t" << (sr + 1) << "\t330\t" << rl << "\t" << q << "\tNM:i:0\n";
+                fs << "a2r" << i << "\t147\tA1\t" << (sr + 1) << "\t0\t150M\t=\t" << (sl + 1) << "\t-330\t" << rr << "\t" << q << "\tNM:i:1\n";
+            }
+        }
+        std::string cmd = "\"" + ENGINE_BIN + "\" --polypolish-sam --paired --ref \"" + ref_fa
+            + "\" --out \"" + out_fa + "\" --stats \"" + stats_p
+            + "\" --min-depth 5 --min-alt-frac 0.65 --threads 4 < \"" + sam_p + "\"";
+        assert(std::system(cmd.c_str()) == 0);
+        auto recs = read_fasta(out_fa);
+        assert(recs.size() == 2u);
+        assert(recs[0].seq == a1);
+        assert(recs[1].seq[snp_pos] == a2_truth[snp_pos]); // NOT bleached!
+        assert(recs[1].seq[err_pos] == a2_truth[err_pos]); // True draft error FIXED!
+    }
+
+    // Scenario B: 38x 1-bp deletion vs 3x fake SNP at same site (must apply deletion, not fake SNP)
+    {
+        std::string truth = make_random_dna(800, rng);
+        // Ensure site 400 is not part of a homopolymer for clean coordinate check
+        truth[399] = 'C'; truth[400] = 'A'; truth[401] = 'G';
+        std::string draft = truth;
+        draft.insert(400, 1, 'T'); // 1-bp false insertion at pos 400 -> true edit is 1-bp deletion at pos 400
+        std::string fake_snp = draft;
+        fake_snp[400] = 'G';
+
+        std::string ref_fa = TMP_DIR + "/t74b_ref.fa";
+        std::string sam_p = TMP_DIR + "/t74b.sam";
+        std::string out_fa = TMP_DIR + "/t74b_out.fa";
+        {
+            std::ofstream fr(ref_fa);
+            fr << ">c1\n" << draft << "\n";
+        }
+        {
+            std::ofstream fs(sam_p);
+            fs << "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:" << draft.size() << "\n";
+            const std::string q(149, 'I');
+            const std::string q150(150, 'I');
+            for (int i = 0; i < 38; ++i) {
+                uint16_t flag = (i < 19) ? 0u : 16u;
+                size_t st = 340u;
+                std::string rseq = draft.substr(st, 60) + draft.substr(st + 61, 89); // 1D at pos 400
+                fs << "del" << i << "\t" << flag << "\tc1\t" << (st + 1) << "\t60\t60M1D89M\t*\t0\t0\t" << rseq << "\t" << q << "\tNM:i:1\n";
+            }
+            for (int i = 0; i < 3; ++i) {
+                uint16_t flag = (i < 2) ? 0u : 16u;
+                size_t st = 340u;
+                std::string rseq = fake_snp.substr(st, 150);
+                fs << "snp" << i << "\t" << flag << "\tc1\t" << (st + 1) << "\t60\t150M\t*\t0\t0\t" << rseq << "\t" << q150 << "\tNM:i:1\n";
+            }
+        }
+        std::string cmd = "\"" + ENGINE_BIN + "\" --polypolish-sam --ref \"" + ref_fa
+            + "\" --out \"" + out_fa + "\" --min-depth 5 --min-alt-frac 0.65 --threads 4 < \"" + sam_p + "\"";
+        assert(std::system(cmd.c_str()) == 0);
+        auto recs = read_fasta(out_fa);
+        assert(recs.size() == 1u);
+        assert(recs[0].seq == truth);
+    }
+
+    // Scenario C: Circular padded 0|L seam homopolymer (4 'A' at tail + 4 'A' at head = 8 'A') 1-bp deletion
+    {
+        std::string core = "AAAA" + make_random_dna(992, rng) + "AAAA"; // len=1000
+        // Ensure flanking bases are non-A so homopolymer is strictly [996..1000)+[0..4)
+        core[4] = 'C'; core[995] = 'G';
+        std::string truth = core.substr(1); // 999 bp (7 'A' across seam)
+        std::string padded = core + core.substr(0, 300);
+
+        std::string ref_fa = TMP_DIR + "/t74c_ref.fa";
+        std::string pad_tsv = TMP_DIR + "/t74c_pad.tsv";
+        std::string sam_p = TMP_DIR + "/t74c.sam";
+        std::string out_fa = TMP_DIR + "/t74c_out.fa";
+        {
+            std::ofstream fr(ref_fa);
+            fr << ">circ1\n" << padded << "\n";
+            std::ofstream fp(pad_tsv);
+            fp << "circ1\t1000\n";
+        }
+        {
+            std::ofstream fs(sam_p);
+            fs << "@HD\tVN:1.6\n@SQ\tSN:circ1\tLN:" << padded.size() << "\n";
+            const std::string q(149, 'I');
+            // Half reads report 1D at pos 1002 (in pad, head side of seam), half report 1D at pos 997 (tail side of seam)
+            for (int i = 0; i < 6; ++i) {
+                uint16_t flag = (i < 3) ? 0u : 16u;
+                size_t st = 940u;
+                size_t del_off = (i < 3) ? 62u : 57u; // 940+62=1002, 940+57=997
+                std::string rseq = padded.substr(st, del_off) + padded.substr(st + del_off + 1u, 150u - del_off - 1u);
+                fs << "hp" << i << "\t" << flag << "\tcirc1\t" << (st + 1) << "\t60\t"
+                   << del_off << "M1D" << (150u - del_off - 1u) << "M\t*\t0\t0\t" << rseq << "\t" << q << "\tNM:i:1\n";
+            }
+        }
+        std::string cmd = "\"" + ENGINE_BIN + "\" --polypolish-sam --ref \"" + ref_fa
+            + "\" --circular-pad-file \"" + pad_tsv + "\" --out \"" + out_fa
+            + "\" --min-depth 5 --min-alt-frac 0.65 --threads 4 < \"" + sam_p + "\"";
+        assert(std::system(cmd.c_str()) == 0);
+        auto recs = read_fasta(out_fa);
+        assert(recs.size() == 1u);
+        assert(recs[0].seq.size() == 999u);
+        // Count A run across seam: should be 7 (4 tail? or 3 tail + 4 head)
+        size_t head_a = 0; while (head_a < recs[0].seq.size() && recs[0].seq[head_a] == 'A') head_a++;
+        size_t tail_a = 0; while (tail_a < recs[0].seq.size() && recs[0].seq[recs[0].seq.size() - 1u - tail_a] == 'A') tail_a++;
+        assert(head_a + tail_a == 7u);
+    }
+
+    // Scenario D: Isolated 1-bp 'N' fixed while 10-bp 'N' gap stays untouched
+    {
+        std::string p1 = make_random_dna(200, rng);
+        std::string p2 = make_random_dna(200, rng);
+        std::string p3 = make_random_dna(200, rng);
+        std::string draft = p1 + "N" + p2 + std::string(10, 'N') + p3;
+        std::string truth = p1 + "C" + p2 + std::string(10, 'A') + p3;
+        const size_t n1 = 200;
+        const size_t gap = 401;
+
+        std::string ref_fa = TMP_DIR + "/t74d_ref.fa";
+        std::string sam_p = TMP_DIR + "/t74d.sam";
+        std::string out_fa = TMP_DIR + "/t74d_out.fa";
+        {
+            std::ofstream fr(ref_fa);
+            fr << ">cn\n" << draft << "\n";
+        }
+        {
+            std::ofstream fs(sam_p);
+            fs << "@HD\tVN:1.6\n@SQ\tSN:cn\tLN:" << draft.size() << "\n";
+            const std::string q(150, 'I');
+            for (int i = 0; i < 10; ++i) {
+                uint16_t flag = (i < 5) ? 0u : 16u;
+                fs << "rn" << i << "\t" << flag << "\tcn\t121\t60\t150M\t*\t0\t0\t" << truth.substr(120, 150) << "\t" << q << "\tNM:i:1\n";
+                fs << "rg" << i << "\t" << flag << "\tcn\t341\t60\t150M\t*\t0\t0\t" << truth.substr(340, 150) << "\t" << q << "\tNM:i:10\n";
+            }
+        }
+        std::string cmd = "\"" + ENGINE_BIN + "\" --polypolish-sam --ref \"" + ref_fa
+            + "\" --out \"" + out_fa + "\" --min-depth 5 --min-alt-frac 0.65 --threads 4 < \"" + sam_p + "\"";
+        assert(std::system(cmd.c_str()) == 0);
+        auto recs = read_fasta(out_fa);
+        assert(recs.size() == 1u);
+        assert(recs[0].seq[n1] == 'C');
+        assert(recs[0].seq.substr(gap, 10) == std::string(10, 'N'));
+    }
+    std::cout << "  PASS (delta==0 guard, del-denom conflict, circular HP wrap & isolated N all exact)\n";
+}
+
+// TEST 75: Wave 11 --filter-fastq-regions + --edit-windows round-2 incremental equivalence
+void test_75_polypolish_edit_windows_incremental_equivalence() {
+    std::cout << "[TEST 75] Wave 11 --filter-fastq-regions + --edit-windows round-2 equivalence...\n";
+    std::mt19937_64 rng(75075);
+    std::string c1_truth = make_random_dna(6000, rng);
+    std::string c2_truth = make_random_dna(6000, rng);
+    std::string c1_draft = c1_truth;
+    c1_draft[1500] = mutate_base(c1_truth[1500], rng);
+    c1_draft[4200] = mutate_base(c1_truth[4200], rng);
+
+    std::string r1p = TMP_DIR + "/t75_r1.fq";
+    std::string r2p = TMP_DIR + "/t75_r2.fq";
+    std::string ref_fa = TMP_DIR + "/t75_ref.fa";
+    std::string edits_tsv = TMP_DIR + "/t75_edits.tsv";
+    std::string win_tsv = TMP_DIR + "/t75_win.tsv";
+    std::string fr1 = TMP_DIR + "/t75_fr1.fq";
+    std::string fr2 = TMP_DIR + "/t75_fr2.fq";
+    {
+        std::ofstream fr(ref_fa);
+        fr << ">c1\n" << c1_draft << "\n>c2\n" << c2_truth << "\n";
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(c1_truth, false, 30.0, 150, 350.0, 25.0, 0.0, rng, f1, f2, "t75a", id);
+        simulate_pe_reads(c2_truth, false, 30.0, 150, 350.0, 25.0, 0.0, rng, f1, f2, "t75b", id);
+        std::ofstream fe(edits_tsv);
+        fe << "c1\t1500\t1\t1\n";
+    }
+
+    std::string fcmd = "\"" + ENGINE_BIN + "\" --filter-fastq-regions --ref \"" + ref_fa
+        + "\" --edits \"" + edits_tsv + "\" --r1 \"" + r1p + "\" --r2 \"" + r2p
+        + "\" --out-r1 \"" + fr1 + "\" --out-r2 \"" + fr2
+        + "\" --window-pad 600 --out-windows \"" + win_tsv + "\" --threads 4";
+    assert(std::system(fcmd.c_str()) == 0);
+
+    size_t orig_lines = 0, filt_lines = 0;
+    {
+        std::ifstream f(r1p);
+        std::string ln;
+        while (std::getline(f, ln)) orig_lines++;
+    }
+    {
+        std::ifstream f(fr1);
+        std::string ln;
+        while (std::getline(f, ln)) filt_lines++;
+    }
+    std::cout << "  orig_pairs=" << (orig_lines / 4) << " filt_pairs=" << (filt_lines / 4) << "\n";
+    assert(filt_lines > 0 && filt_lines * 2u < orig_lines);
+
+    // Run --polypolish-sam with --edit-windows covering only [900, 2100) on c1:
+    // pos 1500 MUST be fixed; pos 4200 (outside window) MUST remain unchanged.
+    std::string sam_p = TMP_DIR + "/t75.sam";
+    std::string out_fa = TMP_DIR + "/t75_out.fa";
+    {
+        std::ofstream fs(sam_p);
+        fs << "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:6000\n@SQ\tSN:c2\tLN:6000\n";
+        const std::string q(150, 'I');
+        for (int i = 0; i < 10; ++i) {
+            uint16_t flag = (i < 5) ? 0u : 16u;
+            fs << "w1_" << i << "\t" << flag << "\tc1\t1431\t60\t150M\t*\t0\t0\t" << c1_truth.substr(1430, 150) << "\t" << q << "\tNM:i:1\n";
+            fs << "w2_" << i << "\t" << flag << "\tc1\t4131\t60\t150M\t*\t0\t0\t" << c1_truth.substr(4130, 150) << "\t" << q << "\tNM:i:1\n";
+        }
+    }
+    std::string pcmd = "\"" + ENGINE_BIN + "\" --polypolish-sam --ref \"" + ref_fa
+        + "\" --out \"" + out_fa + "\" --edit-windows \"" + win_tsv
+        + "\" --min-depth 5 --min-alt-frac 0.65 --threads 4 < \"" + sam_p + "\"";
+    assert(std::system(pcmd.c_str()) == 0);
+    auto recs = read_fasta(out_fa);
+    assert(recs.size() == 2u);
+    assert(recs[0].seq[1500] == c1_truth[1500]); // inside window -> fixed
+    assert(recs[0].seq[4200] == c1_draft[4200]); // outside window -> untouched
+    assert(recs[1].seq == c2_truth);
+    std::cout << "  PASS (filtered subset << full & edit-windows strictly gated edits)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -5622,6 +6212,12 @@ int main(int argc, char* argv[]) {
     test_67_contig_polisher_circular_seam();
     test_68_polypolish_circular_pad_boundary_lowcov_paralog();
     test_69_internal_multi_chord_and_seam_symmetry_guard();
-    std::cout << "\n[ALL 70 TEST SUITES PASSED]\n";
+    test_70_meta_ec_strain_preservation_and_mercy_6x();
+    test_71_phaser_dual_view_merged_and_ext_branch_guard();
+    test_72_exspander_inverted_repeat_and_clone_evidence_sync();
+    test_73_scaffolder_short_contig_midpoint_and_deadend_round2();
+    test_74_polypolish_haplotype_guard_del_denom_circ_n();
+    test_75_polypolish_edit_windows_incremental_equivalence();
+    std::cout << "\n[ALL 76 TEST SUITES PASSED]\n";
     return 0;
 }

@@ -549,6 +549,13 @@ def _record_del_op(
     if indel_obs is None or del_site_cnt is None or del_site_w is None:
         return
     if not (1 <= cnt <= max_short_indel_len and cur_ref >= inner_lo and cur_ref + cnt <= inner_hi):
+        # 对超出短 Indel 阈值的缺失 (>=6 bp) 仍须计入位点覆盖分母，避免低深噪声 SNP 反杀真实长缺失
+        if cnt > max_short_indel_len and cur_ref >= inner_lo and cur_ref + cnt <= inner_hi:
+            if 0 <= cur_ref and cur_ref + cnt <= len(draft_seq):
+                dw_l = _mean_qual_weight(q_qual, max(0, cur_q - 1), min(len(q_qual), cur_q + 1)) if has_qual else 1.0
+                for p in range(cur_ref, cur_ref + cnt):
+                    del_site_cnt[p] = del_site_cnt.get(p, 0) + 1
+                    del_site_w[p] = del_site_w.get(p, 0.0) + dw_l
         return
     if not (0 <= cur_ref and cur_ref + cnt <= len(draft_seq)):
         return
@@ -721,7 +728,8 @@ def _select_hp_edits_scored(
 
         n_fwd, n_rev = int(sum(fc.values())), int(sum(rc.values()))
         total_cnt = n_fwd + n_rev
-        if total_cnt < min_total_cov:
+        is_low_cov_rescue = (6 <= total_cnt < min_total_cov and n_fwd >= 2 and n_rev >= 2)
+        if total_cnt < min_total_cov and not is_low_cov_rescue:
             continue
 
         total_w = float(sum(fw.values()) + sum(rw.values()))
@@ -745,7 +753,8 @@ def _select_hp_edits_scored(
             continue
 
         ratio = best_w / total_w
-        if ratio < min_majority_ratio:
+        eff_ratio_req = max(min_majority_ratio, 0.85) if is_low_cov_rescue else min_majority_ratio
+        if ratio < eff_ratio_req:
             continue
 
         fwd_best, _ = _counter_best_key(fw)
@@ -801,6 +810,10 @@ def _select_snp_edits_scored(
     min_strand_cov: int,
     min_total_cov: int,
     min_ratio: float,
+    del_fwd_cnt: Optional[Dict[int, int]] = None,
+    del_rev_cnt: Optional[Dict[int, int]] = None,
+    del_fwd_w: Optional[Dict[int, float]] = None,
+    del_rev_w: Optional[Dict[int, float]] = None,
 ) -> List[Tuple[int, int, str, float, float, str]]:
     edits: List[Tuple[int, int, str, float, float, str]] = []
     candidate_positions = sorted(set(snp_fwd.keys()) | set(snp_rev.keys()))
@@ -808,9 +821,11 @@ def _select_snp_edits_scored(
     for pos in candidate_positions:
         if pos < 0 or pos >= n_ref:
             continue
-        fc = fwd_cov_cnt[pos]
-        rc = rev_cov_cnt[pos]
-        if fc < min_strand_cov or rc < min_strand_cov or (fc + rc) < min_total_cov:
+        fc = fwd_cov_cnt[pos] + (del_fwd_cnt.get(pos, 0) if del_fwd_cnt else 0)
+        rc = rev_cov_cnt[pos] + (del_rev_cnt.get(pos, 0) if del_rev_cnt else 0)
+        tot_cov = fc + rc
+        is_low_cov_rescue = (6 <= tot_cov < min_total_cov and fc >= 2 and rc >= 2)
+        if not is_low_cov_rescue and (fc < min_strand_cov or rc < min_strand_cov or tot_cov < min_total_cov):
             continue
         rb_idx = _BASE_TO_IDX.get(draft_seq[pos])
         if rb_idx is None:
@@ -820,8 +835,8 @@ def _select_snp_edits_scored(
         if not f_alts or not r_alts:
             continue
 
-        fw_tot = max(0.0, float(fwd_cov_w[pos]))
-        rw_tot = max(0.0, float(rev_cov_w[pos]))
+        fw_tot = max(0.0, float(fwd_cov_w[pos])) + (del_fwd_w.get(pos, 0.0) if del_fwd_w else 0.0)
+        rw_tot = max(0.0, float(rev_cov_w[pos])) + (del_rev_w.get(pos, 0.0) if del_rev_w else 0.0)
         tot_w = fw_tot + rw_tot
         if tot_w <= 0.0:
             continue
@@ -841,7 +856,8 @@ def _select_snp_edits_scored(
         if best_idx < 0:
             continue
         ratio = best_alt_w / tot_w
-        if ratio < min_ratio:
+        eff_ratio = max(min_ratio, 0.85) if is_low_cov_rescue else min_ratio
+        if ratio < eff_ratio:
             continue
 
         # 正负链主碱基均须严格指向同一个替换碱基
@@ -913,7 +929,9 @@ def _select_short_indel_edits_scored(
             f_w_tot = max(0.0, float(fwd_cov_w[anchor]))
             r_w_tot = max(0.0, float(rev_cov_w[anchor]))
 
-        if (f_cov + r_cov) < min_total_cov:
+        tot_cov_i = f_cov + r_cov
+        is_low_cov_rescue = (6 <= tot_cov_i < min_total_cov and fc_obs >= 2 and rc_obs >= 2)
+        if not is_low_cov_rescue and (fc_obs < min_strand_cov or rc_obs < min_strand_cov or tot_cov_i < min_total_cov):
             continue
         f_den = max(f_w_tot, fw_obs)
         r_den = max(r_w_tot, rw_obs)
@@ -922,7 +940,8 @@ def _select_short_indel_edits_scored(
             continue
         tot_w = fw_obs + rw_obs
         ratio = tot_w / tot_den
-        if ratio < min_ratio:
+        eff_ratio = max(min_ratio, 0.85) if is_low_cov_rescue else min_ratio
+        if ratio < eff_ratio:
             continue
         # 双链均须为该 Indel 提供过半加权一致性支持
         if (fw_obs / f_den) < 0.50 or (rw_obs / r_den) < 0.50:
@@ -1029,6 +1048,7 @@ def _calibrate_homopolymers_from_sam_stream(
     indel_min_total_cov: int = 10,
     indel_min_ratio: float = 0.70,
     max_short_indel_len: int = 5,
+    circular_orig_len: int = 0,
 ) -> Tuple[str, int]:
     """
     基于 minimap2 -a -x map-ont --eqx 真实比对流执行 Phred 加权双链一致堆叠校准。
@@ -1068,6 +1088,8 @@ def _calibrate_homopolymers_from_sam_stream(
     del_fwd_w: Dict[int, float] = {}
     del_rev_w: Dict[int, float] = {}
 
+    seen_circ_alns: Set[Tuple[str, int, bool]] = set()
+    skip_flag_mask = (4 | 2048) if circular_orig_len > 0 else (4 | 256 | 2048)
     for line in sam_proc_stdout:
         if not line or line[0] == "@":
             continue
@@ -1075,7 +1097,7 @@ def _calibrate_homopolymers_from_sam_stream(
         if len(parts) < 11:
             continue
         flag = int(parts[1])
-        if flag & (4 | 256 | 2048):
+        if flag & skip_flag_mask:
             continue
         cigar, q_seq, q_qual = parts[5], parts[9], parts[10]
         if cigar == "*" or q_seq == "*":
@@ -1084,14 +1106,18 @@ def _calibrate_homopolymers_from_sam_stream(
         if not ops:
             continue
         ref_pos = int(parts[3]) - 1
+        is_rev = bool(flag & 16)
+        if circular_orig_len > 0:
+            dedup_key = (parts[0], ref_pos % circular_orig_len, is_rev)
+            if dedup_key in seen_circ_alns:
+                continue
+            seen_circ_alns.add(dedup_key)
         ref_span = sum(int(cnt) for cnt, op in ops if op in ("=", "X", "M", "D", "N"))
         aln_start, aln_end = ref_pos, ref_pos + ref_span
         lo_idx = bisect.bisect_left(run_starts, aln_start + flank) if n_runs else 0
         hi_idx = bisect.bisect_right(run_starts, aln_end - flank - min_hp_len) if n_runs else 0
         if lo_idx >= hi_idx and not track_sites:
             continue
-
-        is_rev = bool(flag & 16)
         active_counts, active_w_sum, active_w_n = _accumulate_read_cigar_stats(
             ops=ops,
             ref_pos=ref_pos,
@@ -1166,6 +1192,10 @@ def _calibrate_homopolymers_from_sam_stream(
                     min_strand_cov=snp_min_strand_cov,
                     min_total_cov=snp_min_total_cov,
                     min_ratio=snp_min_ratio,
+                    del_fwd_cnt=del_fwd_cnt,
+                    del_rev_cnt=del_rev_cnt,
+                    del_fwd_w=del_fwd_w,
+                    del_rev_w=del_rev_w,
                 )
             )
 
@@ -1206,7 +1236,12 @@ def _calibrate_homopolymers_from_sam_stream(
     return calibrated, len(edits)
 
 
-def _extract_interior_circular_monomer(pol_ext: str, overhang_bp: int, orig_len: int) -> str:
+def _extract_interior_circular_monomer(
+    pol_ext: str,
+    overhang_bp: int,
+    orig_len: int,
+    fallback_orig_seq: Optional[str] = None,
+) -> str:
     """
     从带双倍接缝缓冲的环状打磨序列 pol_ext (draft + draft[:overhang_bp]) 中，
     使用 3 个在安全内部区间等距分布的 200 bp 多锚点探针共线投票定位单体周期，
@@ -1287,6 +1322,9 @@ def _extract_interior_circular_monomer(pol_ext: str, overhang_bp: int, orig_len:
         if best_cut is not None:
             return pol_ext[best_cut[0]:best_cut[1]]
 
+    # 全部锚点探针失配时优先回退原始序列，防止静默硬截断引入移码
+    if fallback_orig_seq is not None:
+        return fallback_orig_seq
     # 回退: 从安全内部起点截取 orig_len，避开最左端欠打磨区
     mid = anchor_starts[0]
     end_cut = min(L_pol, mid + orig_len)
@@ -1412,7 +1450,9 @@ class HierarchicalPolisher:
                 delta = len(p_seq) - len(pass_ext)
                 prev_seq = cur_seq
                 if use_circ_rotate:
-                    cur_seq = _extract_interior_circular_monomer(p_seq, overhang_bp, cur_len)
+                    cur_seq = _extract_interior_circular_monomer(
+                        p_seq, overhang_bp, cur_len, fallback_orig_seq=cur_seq
+                    )
                     converged = p_seq == pass_ext
                 else:
                     cur_seq = p_seq
@@ -1505,7 +1545,8 @@ class HierarchicalPolisher:
 
         tmp_ref = f"{work_slot}/hp_ref.fasta"
         _write_text_to_target(f">{contig_label}\n{ref_work}\n", tmp_ref, use_wsl)
-        cmd = mm2_cmd + ["-a", "-x", "map-ont", "--eqx", "--secondary=no", "-t", str(max(1, threads)), tmp_ref, reads_target]
+        sec_args = ["--secondary=yes", "-N", "2"] if use_circ_wrap else ["--secondary=no"]
+        cmd = mm2_cmd + ["-a", "-x", "map-ont", "--eqx", *sec_args, "-t", str(max(1, threads)), tmp_ref, reads_target]
         proc = popen_process(
             cmd,
             stdout=subprocess.PIPE,
@@ -1522,6 +1563,7 @@ class HierarchicalPolisher:
                 min_hp_len=2,
                 enable_snp=True,
                 enable_short_indel=True,
+                circular_orig_len=(orig_len if use_circ_wrap else 0),
             )
         finally:
             if proc.stdout is not None:
@@ -1530,7 +1572,9 @@ class HierarchicalPolisher:
         if use_circ_wrap and len(calibrated) >= max(500, int(orig_len * 0.7)):
             if n_fixed == 0:
                 return draft_seq, 0
-            mono = _extract_interior_circular_monomer(calibrated, overhang_bp, orig_len)
+            mono = _extract_interior_circular_monomer(
+                calibrated, overhang_bp, orig_len, fallback_orig_seq=draft_seq
+            )
             return (mono if len(mono) >= 500 else draft_seq), n_fixed
         return (calibrated if len(calibrated) >= 500 else draft_seq), n_fixed
 

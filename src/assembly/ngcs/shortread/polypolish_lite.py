@@ -75,10 +75,43 @@ class _SamHit:
     has_indel: bool = False
 
 
-class _ScaffoldPileup:
-    """单条 scaffold 的内存紧凑稀疏统计器（array('f') 深度 + 稀疏变异字典）。"""
+def _is_isolated_n_py(seq: str, pos: int) -> bool:
+    """仅当参考 pos 处为长度 <= 2 bp 的孤立 N 时返回 True，严禁篡改长段科学缺口。"""
+    n = len(seq)
+    if pos < 0 or pos >= n or seq[pos] != "N":
+        return False
+    run = 1
+    l_idx = pos - 1
+    while l_idx >= 0 and seq[l_idx] == "N" and run <= 2:
+        run += 1
+        l_idx -= 1
+    r_idx = pos + 1
+    while r_idx < n and seq[r_idx] == "N" and run <= 2:
+        run += 1
+        r_idx += 1
+    return run <= 2
 
-    __slots__ = ("ref_seq", "length", "has_non_acgt", "eff_depth", "_depth_diff", "snp_votes", "indel_votes")
+
+class _ScaffoldPileup:
+    """单条 scaffold 的内存紧凑稀疏统计器（array('f') 深度 + delta==0 原生支撑 + 稀疏变异字典）。"""
+
+    __slots__ = (
+        "ref_seq",
+        "length",
+        "has_non_acgt",
+        "eff_depth",
+        "_depth_diff",
+        "best_ref_fwd",
+        "best_ref_rev",
+        "_best_ref_fwd_diff",
+        "_best_ref_rev_diff",
+        "del_cov",
+        "_del_cov_diff",
+        "snp_votes",
+        "snp_best_cnt",
+        "indel_votes",
+        "indel_best_cnt",
+    )
 
     def __init__(self, ref_seq: str) -> None:
         self.ref_seq = ref_seq.upper()
@@ -86,26 +119,59 @@ class _ScaffoldPileup:
         self.has_non_acgt = bool(_NON_ACGT_RE.search(self.ref_seq))
         self.eff_depth = array("f", [0.0]) * self.length
         self._depth_diff: Optional[array[float]] = None
+        self.best_ref_fwd = array("i", [0]) * self.length
+        self.best_ref_rev = array("i", [0]) * self.length
+        self._best_ref_fwd_diff: Optional[array[int]] = None
+        self._best_ref_rev_diff: Optional[array[int]] = None
+        self.del_cov = array("f", [0.0]) * self.length
+        self._del_cov_diff: Optional[array[float]] = None
         self.snp_votes: Dict[int, Dict[str, float]] = {}
+        self.snp_best_cnt: Dict[Tuple[int, str], int] = defaultdict(int)
         self.indel_votes: Dict[Tuple[int, int, str], float] = defaultdict(float)
+        self.indel_best_cnt: Dict[Tuple[int, int, str], int] = defaultdict(int)
 
     def begin_diff(self) -> None:
         """启用 O(1) 区间差分覆盖度累加，需配合 finalize_depth() 归并。"""
         if self._depth_diff is None:
             self._depth_diff = array("f", [0.0]) * (self.length + 1)
+        if self._best_ref_fwd_diff is None:
+            self._best_ref_fwd_diff = array("i", [0]) * (self.length + 1)
+        if self._best_ref_rev_diff is None:
+            self._best_ref_rev_diff = array("i", [0]) * (self.length + 1)
+        if self._del_cov_diff is None:
+            self._del_cov_diff = array("f", [0.0]) * (self.length + 1)
 
     def finalize_depth(self) -> None:
-        """将差分覆盖度数组前缀和归并至 eff_depth 并释放临时缓冲。"""
+        """将差分覆盖度数组前缀和归并并释放临时缓冲。"""
         diff = self._depth_diff
-        if diff is None:
-            return
-        eff_depth = self.eff_depth
-        acc = 0.0
-        for i in range(self.length):
-            acc += diff[i]
-            if acc != 0.0:
-                eff_depth[i] += acc
-        self._depth_diff = None
+        if diff is not None:
+            eff_depth = self.eff_depth
+            acc = 0.0
+            for i in range(self.length):
+                acc += diff[i]
+                if acc != 0.0:
+                    eff_depth[i] += acc
+            self._depth_diff = None
+        bf = self._best_ref_fwd_diff
+        br = self._best_ref_rev_diff
+        if bf is not None and br is not None:
+            af = 0
+            ar = 0
+            for i in range(self.length):
+                af += bf[i]
+                ar += br[i]
+                self.best_ref_fwd[i] = af if af > 0 else 0
+                self.best_ref_rev[i] = ar if ar > 0 else 0
+            self._best_ref_fwd_diff = None
+            self._best_ref_rev_diff = None
+        dc = self._del_cov_diff
+        if dc is not None:
+            ad = 0.0
+            for i in range(self.length):
+                ad += dc[i]
+                if ad > 0.0:
+                    self.del_cov[i] += ad
+            self._del_cov_diff = None
 
     def add_depth_range(self, start: int, end: int, weight: float) -> None:
         """在半开区间 [start, end) 上累加覆盖度权重。"""
@@ -301,6 +367,67 @@ def _add_uncovered_depth(
         covered.append((cursor, end))
 
 
+def _record_snp_vote(
+    snp_votes: Dict[int, Dict[str, float]],
+    snp_best_cnt: Optional[Dict[Tuple[int, str], int]],
+    rp: int,
+    qb: str,
+    weight: float,
+    is_best: bool,
+) -> None:
+    entry = snp_votes.get(rp)
+    if entry is None:
+        snp_votes[rp] = {qb: weight}
+    else:
+        entry[qb] = entry.get(qb, 0.0) + weight
+    if is_best and snp_best_cnt is not None:
+        snp_best_cnt[(rp, qb)] += 1
+
+
+def _accumulate_match_block_slow(
+    ref_seq: str,
+    q_sub: str,
+    r_sub: str,
+    r_start: int,
+    r_end: int,
+    span: int,
+    qual_sub: str,
+    has_qual: bool,
+    eff_depth: "array[float]",
+    depth_diff: "Optional[array[float]]",
+    snp_votes: Dict[int, Dict[str, float]],
+    weight: float,
+    covered_del: Optional[List[Tuple[int, int]]],
+    is_best: bool,
+    best_ref_diff: "Optional[array[int]]",
+    snp_best_cnt: Optional[Dict[Tuple[int, str], int]],
+) -> None:
+    valid_bases = _VALID_BASES
+    qual_thr = _MIN_BASE_QUAL + 33
+    run_start = -1
+    for i in range(span):
+        if (has_qual and ord(qual_sub[i]) < qual_thr) or (q_sub[i] not in valid_bases):
+            if covered_del is not None and run_start >= 0:
+                covered_del.append((run_start, r_start + i))
+                run_start = -1
+            continue
+        qb = q_sub[i]
+        rp = r_start + i
+        if covered_del is not None and run_start < 0:
+            run_start = rp
+        _add_depth_interval(eff_depth, depth_diff, rp, rp + 1, weight)
+        if qb == r_sub[i]:
+            if is_best and best_ref_diff is not None:
+                best_ref_diff[rp] += 1
+                best_ref_diff[rp + 1] -= 1
+        else:
+            if r_sub[i] == "N" and not _is_isolated_n_py(ref_seq, rp):
+                continue
+            _record_snp_vote(snp_votes, snp_best_cnt, rp, qb, weight, is_best)
+    if covered_del is not None and run_start >= 0:
+        covered_del.append((run_start, r_end))
+
+
 def _accumulate_match_block(
     ref_seq: str,
     ref_len: int,
@@ -319,6 +446,11 @@ def _accumulate_match_block(
     op_len: int,
     weight: float,
     covered_del: Optional[List[Tuple[int, int]]] = None,
+    *,
+    is_best: bool = True,
+    is_rev: bool = False,
+    best_ref_diff: "Optional[array[int]]" = None,
+    snp_best_cnt: Optional[Dict[Tuple[int, str], int]] = None,
 ) -> None:
     """处理单个 M/=/X 操作块，含裁剪边界、C 级切片相等快路径与低质慢路径。"""
     q_start = q_pos if q_pos >= min_q_pos else min_q_pos
@@ -341,9 +473,13 @@ def _accumulate_match_block(
     q_sub = q_seq[q_start:q_end]
     r_sub = ref_seq[r_start:r_end]
     valid_bases = _VALID_BASES
+    _ = is_rev
 
     if qual_ok and not ref_has_non_acgt and ("N" not in q_sub):
         _add_depth_interval(eff_depth, depth_diff, r_start, r_end, weight)
+        if is_best and best_ref_diff is not None:
+            best_ref_diff[r_start] += 1
+            best_ref_diff[r_end] -= 1
         if q_sub == r_sub:
             if covered_del is not None:
                 covered_del.append((r_start, r_end))
@@ -354,6 +490,9 @@ def _accumulate_match_block(
             if qb == r_sub[i]:
                 continue
             rp = r_start + i
+            if is_best and best_ref_diff is not None:
+                best_ref_diff[rp] -= 1
+                best_ref_diff[rp + 1] += 1
             if qb not in valid_bases:
                 _add_depth_interval(eff_depth, depth_diff, rp, rp + 1, -weight)
                 if covered_del is not None:
@@ -361,40 +500,20 @@ def _accumulate_match_block(
                         covered_del.append((seg_start, rp))
                     seg_start = rp + 1
             else:
-                entry = snp_votes.get(rp)
-                if entry is None:
-                    snp_votes[rp] = {qb: weight}
-                else:
-                    entry[qb] = entry.get(qb, 0.0) + weight
+                _record_snp_vote(snp_votes, snp_best_cnt, rp, qb, weight, is_best)
         if covered_del is not None and r_end > seg_start:
             covered_del.append((seg_start, r_end))
         return
 
-    qual_thr = _MIN_BASE_QUAL + 33
-    qual_sub = qual[q_start:q_end] if has_qual else ""
-    run_start = -1
-    for i in range(span):
-        if (has_qual and ord(qual_sub[i]) < qual_thr) or (q_sub[i] not in valid_bases):
-            if covered_del is not None and run_start >= 0:
-                covered_del.append((run_start, r_start + i))
-                run_start = -1
-            continue
-        qb = q_sub[i]
-        rp = r_start + i
-        if covered_del is not None and run_start < 0:
-            run_start = rp
-        _add_depth_interval(eff_depth, depth_diff, rp, rp + 1, weight)
-        if qb != r_sub[i]:
-            entry = snp_votes.get(rp)
-            if entry is None:
-                snp_votes[rp] = {qb: weight}
-            else:
-                entry[qb] = entry.get(qb, 0.0) + weight
-    if covered_del is not None and run_start >= 0:
-        covered_del.append((run_start, r_end))
+    _accumulate_match_block_slow(
+        ref_seq, q_sub, r_sub, r_start, r_end, span,
+        qual[q_start:q_end] if has_qual else "", has_qual,
+        eff_depth, depth_diff, snp_votes, weight, covered_del,
+        is_best, best_ref_diff, snp_best_cnt,
+    )
 
 
-def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> None:
+def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float, *, is_best: bool = True) -> None:
     """解析单条比对 CIGAR 并按权重累加高质量碱基深度、SNP 与 1–15 bp Indel。"""
     if weight <= 0.0:
         return
@@ -407,15 +526,18 @@ def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> Non
     ref_has_non_acgt = pileup.has_non_acgt
     eff_depth = pileup.eff_depth
     depth_diff = pileup._depth_diff
+    best_ref_diff = pileup._best_ref_rev_diff if hit.is_rev else pileup._best_ref_fwd_diff
+    del_cov_diff = pileup._del_cov_diff
     snp_votes = pileup.snp_votes
+    snp_best_cnt = pileup.snp_best_cnt
     indel_votes = pileup.indel_votes
+    indel_best_cnt = pileup.indel_best_cnt
     q_seq = hit.seq if hit.seq.isupper() else hit.seq.upper()
     q_len = len(q_seq)
     qual = hit.qual
     has_qual = bool(qual) and qual != "*" and len(qual) == q_len
     min_q_pos = _END_TRIM_BP
     max_q_pos = q_len - _END_TRIM_BP
-    # 仅对含缺失操作的读段跟踪已覆盖参考区间，避免左对齐后双倍计入深度
     covered_del: Optional[List[Tuple[int, int]]] = (
         [] if any(op == "D" for _, op in ops) else None
     )
@@ -443,6 +565,10 @@ def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> Non
                 op_len,
                 weight,
                 covered_del=covered_del,
+                is_best=is_best,
+                is_rev=hit.is_rev,
+                best_ref_diff=best_ref_diff,
+                snp_best_cnt=snp_best_cnt,
             )
             r_pos += op_len
             q_pos += op_len
@@ -452,18 +578,28 @@ def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> Non
                     ins_seq = q_seq[q_pos : q_pos + op_len]
                     if "N" not in ins_seq and 0 <= r_pos <= ref_len:
                         n_pos, n_del, n_alt = _left_normalize_indel(ref_seq, r_pos, 0, ins_seq)
-                        indel_votes[(n_pos, n_pos + n_del, n_alt)] += weight
+                        ikey = (n_pos, n_pos + n_del, n_alt)
+                        indel_votes[ikey] += weight
+                        if is_best:
+                            indel_best_cnt[ikey] += 1
             q_pos += op_len
         elif op == "D":
+            if del_cov_diff is not None and 0 <= r_pos < ref_len:
+                d_end = min(ref_len, r_pos + op_len)
+                if d_end > r_pos:
+                    del_cov_diff[r_pos] += weight
+                    del_cov_diff[d_end] -= weight
             if 1 <= op_len <= _MAX_INDEL_LEN and q_pos >= min_q_pos and q_pos <= max_q_pos:
                 if r_pos >= 0 and r_pos + op_len <= ref_len:
                     n_pos, n_del, n_alt = _left_normalize_indel(ref_seq, r_pos, op_len, "")
                     assert covered_del is not None
-                    # 补记原始缺失跨越深度，并仅对左对齐坐标中未覆盖的位点补记，确保分子分母对齐且不双计
                     _add_uncovered_depth(eff_depth, depth_diff, covered_del, r_pos, r_pos + op_len, weight)
                     if 0 <= n_pos and n_pos + n_del <= ref_len and n_pos != r_pos:
                         _add_uncovered_depth(eff_depth, depth_diff, covered_del, n_pos, n_pos + n_del, weight)
-                    indel_votes[(n_pos, n_pos + n_del, n_alt)] += weight
+                    ikey = (n_pos, n_pos + n_del, n_alt)
+                    indel_votes[ikey] += weight
+                    if is_best:
+                        indel_best_cnt[ikey] += 1
             r_pos += op_len
         elif op == "N":
             r_pos += op_len
@@ -528,26 +664,62 @@ def _flush_read_group(
     max_insert_size: int,
     use_nm_weighting: bool = True,
 ) -> None:
-    """对当前读段（或读段对）执行 FR 过滤与加权/等权分摊后累加至 pileup。"""
+    """对当前读段（或读段对）执行 FR 过滤、等权分摊与 delta==0 最佳命中标记后累加至 pileup。"""
     if is_paired:
         kept_r1, kept_r2 = _filter_pair_alignments_fr(r1_hits, r2_hits, max_insert_size=max_insert_size)
     else:
         kept_r1 = _dedup_hits(r1_hits)
         kept_r2 = []
 
+    def _compute_best_flags(hits: List[_SamHit]) -> List[bool]:
+        if len(hits) <= 1:
+            return [True] * len(hits)
+        if any(h.nm is None for h in hits):
+            return [True] * len(hits)
+        min_nm = min(h.nm for h in hits if h.nm is not None)
+        return [h.nm == min_nm for h in hits]
+
+    if is_paired and kept_r1 and kept_r2:
+        r2_by_ref: Dict[str, List[_SamHit]] = defaultdict(list)
+        for h2 in kept_r2:
+            r2_by_ref[h2.rname].append(h2)
+        pair_list: List[Tuple[_SamHit, _SamHit]] = []
+        for h1 in kept_r1:
+            for h2 in r2_by_ref.get(h1.rname, ()):
+                if _is_valid_fr_pair(h1, h2, max_insert_size):
+                    pair_list.append((h1, h2))
+        if pair_list:
+            all_nm = all(p[0].nm is not None and p[1].nm is not None for p in pair_list)
+            min_pnm = min((p[0].nm or 0) + (p[1].nm or 0) for p in pair_list) if all_nm else 0
+            best_r1_ids = {id(p[0]) for p in pair_list if (not all_nm) or ((p[0].nm or 0) + (p[1].nm or 0) == min_pnm)}
+            best_r2_ids = {id(p[1]) for p in pair_list if (not all_nm) or ((p[0].nm or 0) + (p[1].nm or 0) == min_pnm)}
+            w1 = _compute_hit_weights(kept_r1, use_nm_weighting=use_nm_weighting)
+            w2 = _compute_hit_weights(kept_r2, use_nm_weighting=use_nm_weighting)
+            for h, wk in zip(kept_r1, w1):
+                pileup = pileups.get(h.rname)
+                if pileup is not None:
+                    _accumulate_hit(pileup, h, wk, is_best=(id(h) in best_r1_ids))
+            for h, wk in zip(kept_r2, w2):
+                pileup = pileups.get(h.rname)
+                if pileup is not None:
+                    _accumulate_hit(pileup, h, wk, is_best=(id(h) in best_r2_ids))
+            return
+
     if kept_r1:
         weights1 = _compute_hit_weights(kept_r1, use_nm_weighting=use_nm_weighting)
-        for h, w1 in zip(kept_r1, weights1):
+        best1 = _compute_best_flags(kept_r1)
+        for h, w1, b1 in zip(kept_r1, weights1, best1):
             pileup = pileups.get(h.rname)
             if pileup is not None:
-                _accumulate_hit(pileup, h, w1)
+                _accumulate_hit(pileup, h, w1, is_best=b1)
 
     if kept_r2:
         weights2 = _compute_hit_weights(kept_r2, use_nm_weighting=use_nm_weighting)
-        for h, w2 in zip(kept_r2, weights2):
+        best2 = _compute_best_flags(kept_r2)
+        for h, w2, b2 in zip(kept_r2, weights2, best2):
             pileup = pileups.get(h.rname)
             if pileup is not None:
-                _accumulate_hit(pileup, h, w2)
+                _accumulate_hit(pileup, h, w2, is_best=b2)
 
 
 def _ingest_sam_stream(
@@ -762,21 +934,44 @@ def _unrotate_by_anchor(orig_seq: str, edited_rot_seq: str, rot_shift: int) -> s
     return _rotate_seq(edited_rot_seq, pred_zero)
 
 
+def _has_native_ref_support(pileup: _ScaffoldPileup, start: int, end: int) -> bool:
+    """判断参考区间 [start, end) 是否具备双链 delta==0 原生参考支撑 (>=1 fwd, >=1 rev, sum >= 3)。"""
+    n = pileup.length
+    if n <= 0:
+        return False
+    lo = max(0, min(start, n - 1))
+    hi = max(lo + 1, min(end, n))
+    for p in range(lo, hi):
+        bf = pileup.best_ref_fwd[p]
+        br = pileup.best_ref_rev[p]
+        if bf >= 1 and br >= 1 and (bf + br) >= 3:
+            return True
+    return False
+
+
 def _collect_edit_candidates(
     pileup: _ScaffoldPileup,
     *,
     min_depth: int,
     min_alt_frac: float,
 ) -> List[Tuple[int, int, str, str, float, float]]:
-    """收集满足深度与占比门槛的 SNP 与 1-15 bp 短 Indel 候选编辑。"""
+    """收集满足深度、占比与原生 delta==0 单倍型保护门槛的 SNP 与 1-15 bp 短 Indel 候选编辑。"""
     ref_len = pileup.length
+    ref_seq = pileup.ref_seq
     eff_depth = pileup.eff_depth
+    del_cov = pileup.del_cov
+    snp_best_cnt = pileup.snp_best_cnt
+    indel_best_cnt = pileup.indel_best_cnt
     candidates: List[Tuple[int, int, str, str, float, float]] = []
 
     for pos, alt_map in pileup.snp_votes.items():
         if pos < 0 or pos >= ref_len:
             continue
-        depth = float(eff_depth[pos])
+        ref_b = ref_seq[pos]
+        is_iso_n = ref_b == "N" and _is_isolated_n_py(ref_seq, pos)
+        if ref_b not in _VALID_BASES and not is_iso_n:
+            continue
+        depth = float(eff_depth[pos]) + float(del_cov[pos])
         if depth < min_depth:
             continue
         best_base, best_w = max(alt_map.items(), key=lambda item: item[1])
@@ -784,6 +979,8 @@ def _collect_edit_candidates(
         ref_w = max(0.0, depth - total_alt_w)
         frac = best_w / depth
         if frac >= min_alt_frac and best_w > ref_w:
+            if not is_iso_n and snp_best_cnt.get((pos, best_base), 0) == 0 and _has_native_ref_support(pileup, pos, pos + 1):
+                continue
             candidates.append((pos, pos + 1, best_base, "snp", frac, best_w))
 
     for (start, end, alt_seq), indel_w in pileup.indel_votes.items():
@@ -807,6 +1004,11 @@ def _collect_edit_candidates(
         frac = indel_w / denom
         ref_w = max(0.0, denom - indel_w)
         if frac >= min_alt_frac and indel_w > ref_w:
+            if indel_best_cnt.get((start, end, alt_seq), 0) == 0:
+                g_lo = max(0, start - 1) if start == end else start
+                g_hi = min(ref_len, start + 1) if start == end else end
+                if _has_native_ref_support(pileup, g_lo, g_hi):
+                    continue
             candidates.append((start, end, alt_seq, "indel", frac, indel_w))
 
     return candidates
@@ -815,10 +1017,17 @@ def _collect_edit_candidates(
 def _filter_non_overlapping_edits(
     candidates: List[Tuple[int, int, str, str, float, float]],
 ) -> List[Tuple[int, int, str, str]]:
-    """按支持度与优先级贪心选择互不重叠的编辑列表（按坐标升序返回）。"""
+    """按 0.05 占比分桶、加权支持度与 Indel 优先原则贪心选择互不重叠编辑。"""
+    import math
+
     ordered = sorted(
         candidates,
-        key=lambda item: (-item[4], -item[5], 0 if item[3] == "indel" else 1, item[0]),
+        key=lambda item: (
+            -int(math.floor(item[4] * 20.0)),
+            -item[5],
+            0 if item[3] == "indel" else 1,
+            item[0],
+        ),
     )
     sel_starts: List[int] = []
     sel_ends: List[int] = []
@@ -979,6 +1188,8 @@ def _run_cxx_polypolish_pipe(
     cxx_out_path: str,
     cxx_stats_path: str,
     cxx_pad_path: Optional[str] = None,
+    cxx_edits_out_path: Optional[str] = None,
+    cxx_edit_windows_path: Optional[str] = None,
     cxx_use_wsl: bool,
     is_paired: bool,
     min_depth: int,
@@ -1011,6 +1222,10 @@ def _run_cxx_polypolish_pipe(
     ]
     if cxx_pad_path:
         cxx_full_cmd.extend(["--circular-pad-file", cxx_pad_path])
+    if cxx_edits_out_path:
+        cxx_full_cmd.extend(["--edits-out", cxx_edits_out_path])
+    if cxx_edit_windows_path:
+        cxx_full_cmd.extend(["--edit-windows", cxx_edit_windows_path])
     if is_paired:
         cxx_full_cmd.append("--paired")
 
@@ -1175,6 +1390,8 @@ def _try_cxx_polypolish_round(
     rot_shifts: Dict[str, int],
     circ_pads: Optional[Dict[str, int]] = None,
     orig_lens: Optional[Dict[str, int]] = None,
+    cxx_edits_out_path: Optional[str] = None,
+    cxx_edit_windows_path: Optional[str] = None,
     is_paired: bool,
     min_depth: int,
     min_alt_frac: float,
@@ -1226,6 +1443,8 @@ def _try_cxx_polypolish_round(
         cxx_out_path=cxx_out_path,
         cxx_stats_path=cxx_stats_path,
         cxx_pad_path=cxx_pad_path,
+        cxx_edits_out_path=cxx_edits_out_path,
+        cxx_edit_windows_path=cxx_edit_windows_path,
         cxx_use_wsl=cxx_use_wsl,
         is_paired=is_paired,
         min_depth=min_depth,
@@ -1345,6 +1564,165 @@ def _init_polypolish_scaffolds(scaffolds: List[Dict[str, Any]]) -> List[Dict[str
     return items
 
 
+def _prepare_round2_filtered_reads(
+    cxx_cmd_prefix: List[str],
+    *,
+    edits_path: str,
+    ref_path: str,
+    pad_path: Optional[str],
+    fq1_exec: str,
+    fq2_exec: Optional[str],
+    work_dir: str,
+    use_wsl: bool,
+    window_pad: int,
+    total_genome_bp: int,
+    n_edits_prev: int,
+    n_threads: int,
+    log: Callable[[str], None],
+) -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
+    """第 2 轮基于编辑窗口 canonical 19-mer 预筛局部读段；返回 (sub_r1, sub_r2, win_tsv, is_empty)。"""
+    if total_genome_bp <= 0 or n_edits_prev <= 0:
+        return None, None, None, False
+    # 估算窗口总长覆盖比 >= 25% 时直接走全量第 2 轮
+    est_win_bp = n_edits_prev * (2 * window_pad + 1)
+    if est_win_bp * 4 >= total_genome_bp:
+        return None, None, None, False
+
+    sub_r1 = f"{work_dir}/sub_r2_1.fq" if use_wsl else os.path.join(work_dir, "sub_r2_1.fq")
+    sub_r2 = (
+        (f"{work_dir}/sub_r2_2.fq" if use_wsl else os.path.join(work_dir, "sub_r2_2.fq"))
+        if fq2_exec
+        else None
+    )
+    win_tsv = f"{work_dir}/win_r2.tsv" if use_wsl else os.path.join(work_dir, "win_r2.tsv")
+    fcmd = [
+        *cxx_cmd_prefix,
+        "--filter-fastq-regions",
+        "--ref", ref_path,
+        "--edits", edits_path,
+        "--r1", fq1_exec,
+        "--out-r1", sub_r1,
+        "--out-windows", win_tsv,
+        "--window-pad", str(window_pad),
+        "--threads", str(n_threads),
+    ]
+    if fq2_exec and sub_r2:
+        fcmd.extend(["--r2", fq2_exec, "--out-r2", sub_r2])
+    if pad_path:
+        fcmd.extend(["--circular-pad-file", pad_path])
+    try:
+        fp = popen_process(fcmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=False)
+        _o, f_err = fp.communicate(timeout=300)
+        if fp.returncode != 0:
+            err_s = f_err.decode("utf-8", errors="ignore").strip()[-200:] if isinstance(f_err, (bytes, bytearray)) else ""
+            log(f"[PolypolishLite] 局部窗口预筛失败 (rc={fp.returncode})，回退全量第 2 轮 {err_s}")
+            return None, None, None, False
+        if use_wsl:
+            from src.assembly.ngcs.runtime import get_wsl_file_size
+            r1_sz = get_wsl_file_size(sub_r1)
+        else:
+            r1_sz = os.path.getsize(sub_r1) if os.path.exists(sub_r1) else 0
+        if r1_sz == 0:
+            return sub_r1, sub_r2, win_tsv, True
+        return sub_r1, sub_r2, win_tsv, False
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        log(f"[PolypolishLite] 局部窗口预筛异常，回退全量第 2 轮: {exc}")
+        return None, None, None, False
+
+
+def _build_round_plan(
+    current_scaffolds: List[Dict[str, Any]],
+    cxx_cmd_prefix: Optional[List[str]],
+    *,
+    round_idx: int,
+    effective_rounds: int,
+    use_cxx_circ_pad: bool,
+    use_wsl: bool,
+    cxx_use_wsl: bool,
+    work_dir: str,
+    cxx_work_dir: str,
+    fq1_exec: str,
+    fq2_exec: Optional[str],
+    prev_edits_path: Optional[str],
+    prev_round_edits: int,
+    resolved_max_ins: int,
+    total_genome_bp: int,
+    n_threads: int,
+    log: Callable[[str], None],
+) -> Tuple[str, Dict[str, int], Dict[str, int], Dict[str, int], str, Optional[str], Optional[str], Optional[str], bool]:
+    circ_pads: Dict[str, int] = {}
+    orig_lens: Dict[str, int] = {}
+    rot_shifts: Dict[str, int] = {}
+    if use_cxx_circ_pad:
+        for s in current_scaffolds:
+            if s.get("circular") and s["length"] >= 400:
+                circ_pads[s["name"]] = min(s["length"] // 2, 2000)
+                orig_lens[s["name"]] = s["length"]
+    else:
+        rot_shifts = {
+            s["name"]: s["length"] // 2
+            for s in current_scaffolds
+            if round_idx % 2 == 0 and s.get("circular") and s["length"] >= 2
+        }
+    ref_path = f"{work_dir}/ref_r{round_idx}.fasta" if use_wsl else os.path.join(work_dir, f"ref_r{round_idx}.fasta")
+    _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts, circ_pads=circ_pads)
+
+    round_fq1 = fq1_exec
+    round_fq2 = fq2_exec
+    cxx_win_path: Optional[str] = None
+    cxx_edits_out_path: Optional[str] = None
+    if use_cxx_circ_pad and cxx_use_wsl == use_wsl and round_idx < effective_rounds:
+        cxx_edits_out_path = (
+            f"{cxx_work_dir}/edits_r{round_idx}.tsv"
+            if cxx_use_wsl
+            else os.path.join(cxx_work_dir, f"edits_r{round_idx}.tsv")
+        )
+    if (
+        use_cxx_circ_pad
+        and cxx_cmd_prefix
+        and cxx_use_wsl == use_wsl
+        and round_idx >= 2
+        and prev_edits_path
+        and prev_round_edits > 0
+    ):
+        pad_arg: Optional[str] = None
+        if circ_pads and orig_lens:
+            pad_arg = (
+                f"{cxx_work_dir}/pad_flt_r{round_idx}.tsv"
+                if cxx_use_wsl
+                else os.path.join(cxx_work_dir, f"pad_flt_r{round_idx}.tsv")
+            )
+            pad_txt = "".join(f"{nm}\t{orig_lens[nm]}\n" for nm in circ_pads if nm in orig_lens)
+            if cxx_use_wsl:
+                write_text_to_wsl(pad_txt, pad_arg)
+            else:
+                with open(pad_arg, "w", encoding="utf-8") as fp_p:
+                    fp_p.write(pad_txt)
+        win_pad = max(600, int(resolved_max_ins))
+        s_r1, s_r2, s_win, is_empty = _prepare_round2_filtered_reads(
+            cxx_cmd_prefix,
+            edits_path=prev_edits_path,
+            ref_path=ref_path,
+            pad_path=pad_arg,
+            fq1_exec=fq1_exec,
+            fq2_exec=fq2_exec,
+            work_dir=work_dir,
+            use_wsl=use_wsl,
+            window_pad=win_pad,
+            total_genome_bp=total_genome_bp,
+            n_edits_prev=prev_round_edits,
+            n_threads=n_threads,
+            log=log,
+        )
+        if is_empty:
+            return ref_path, rot_shifts, circ_pads, orig_lens, round_fq1, round_fq2, cxx_edits_out_path, None, True
+        if s_r1 and s_win:
+            round_fq1 = s_r1
+            round_fq2 = s_r2
+            cxx_win_path = s_win
+    return ref_path, rot_shifts, circ_pads, orig_lens, round_fq1, round_fq2, cxx_edits_out_path, cxx_win_path, False
+
+
 def polish_scaffolds_polypolish(
     scaffolds: List[Dict[str, Any]],
     sr_r1: str,
@@ -1419,31 +1797,35 @@ def polish_scaffolds_polypolish(
         fq2_exec = _prepare_fastq_exec_path(sr_r2, work_dir, "sr_r2", use_wsl=use_wsl) if (is_paired and sr_r2) else None
 
         cur_max_ins_opt = max_insert_size
+        prev_edits_path: Optional[str] = None
+        prev_round_edits = 0
+        total_genome_bp = sum(s["length"] for s in current_scaffolds)
         for round_idx in range(1, effective_rounds + 1):
             use_cxx_circ_pad = bool(cxx_available and cxx_cmd_prefix)
-            circ_pads: Dict[str, int] = {}
-            orig_lens: Dict[str, int] = {}
-            rot_shifts: Dict[str, int] = {}
-            if use_cxx_circ_pad:
-                for s in current_scaffolds:
-                    if s.get("circular") and s["length"] >= 400:
-                        circ_pads[s["name"]] = min(s["length"] // 2, 2000)
-                        orig_lens[s["name"]] = s["length"]
-            else:
-                rot_shifts = {
-                    s["name"]: s["length"] // 2
-                    for s in current_scaffolds
-                    if round_idx % 2 == 0 and s.get("circular") and s["length"] >= 2
-                }
-            ref_path = f"{work_dir}/ref_r{round_idx}.fasta" if use_wsl else os.path.join(work_dir, f"ref_r{round_idx}.fasta")
-            _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts, circ_pads=circ_pads)
+            (
+                ref_path, rot_shifts, circ_pads, orig_lens,
+                round_fq1, round_fq2, cxx_edits_out_path, cxx_win_path, round_empty,
+            ) = _build_round_plan(
+                current_scaffolds, cxx_cmd_prefix,
+                round_idx=round_idx, effective_rounds=effective_rounds,
+                use_cxx_circ_pad=use_cxx_circ_pad, use_wsl=use_wsl, cxx_use_wsl=cxx_use_wsl,
+                work_dir=work_dir, cxx_work_dir=cxx_work_dir,
+                fq1_exec=fq1_exec, fq2_exec=fq2_exec,
+                prev_edits_path=prev_edits_path, prev_round_edits=prev_round_edits,
+                resolved_max_ins=resolved_max_ins, total_genome_bp=total_genome_bp,
+                n_threads=n_threads, log=log,
+            )
+            if round_empty:
+                rounds_run = round_idx
+                log(f"[PolypolishLite] 第 {round_idx}/{effective_rounds} 轮局部窗口无候选读段，已收敛")
+                break
 
             mm2_full_cmd = [
                 *mm2_cmd, "-a", "-x", "sr", "--secondary=yes", "-N", str(n_secondary),
-                "-p", "0.5", "-t", str(n_threads), ref_path, fq1_exec,
+                "-p", "0.5", "-t", str(n_threads), ref_path, round_fq1,
             ]
-            if fq2_exec:
-                mm2_full_cmd.append(fq2_exec)
+            if round_fq2:
+                mm2_full_cmd.append(round_fq2)
 
             cxx_out: Optional[Tuple[int, int, Optional[int]]] = None
             if cxx_available and cxx_cmd_prefix:
@@ -1452,6 +1834,8 @@ def polish_scaffolds_polypolish(
                     round_idx=round_idx, ref_path=ref_path, use_wsl=use_wsl,
                     cxx_work_dir=cxx_work_dir, cxx_use_wsl=cxx_use_wsl,
                     rot_shifts=rot_shifts, circ_pads=circ_pads, orig_lens=orig_lens,
+                    cxx_edits_out_path=cxx_edits_out_path,
+                    cxx_edit_windows_path=cxx_win_path,
                     is_paired=is_paired, min_depth=min_depth,
                     min_alt_frac=min_alt_frac, max_insert_size=cur_max_ins_opt,
                     n_threads=n_threads, log=log,
@@ -1461,6 +1845,13 @@ def polish_scaffolds_polypolish(
                     log("[PolypolishLite] C++20 原生管道不可用或不支持 --polypolish-sam，回退 Python 实现")
                     if circ_pads:
                         _write_fasta(current_scaffolds, ref_path, use_wsl=use_wsl, rot_shifts=rot_shifts)
+                    if cxx_win_path:
+                        mm2_full_cmd = [
+                            *mm2_cmd, "-a", "-x", "sr", "--secondary=yes", "-N", str(n_secondary),
+                            "-p", "0.5", "-t", str(n_threads), ref_path, fq1_exec,
+                        ]
+                        if fq2_exec:
+                            mm2_full_cmd.append(fq2_exec)
 
             if cxx_out is not None:
                 round_snps, round_indels, ins_opt = cxx_out
@@ -1492,6 +1883,8 @@ def polish_scaffolds_polypolish(
             total_snps += round_snps
             total_indels += round_indels
             round_edits = round_snps + round_indels
+            prev_edits_path = cxx_edits_out_path
+            prev_round_edits = round_edits
             log(f"[PolypolishLite] 第 {round_idx}/{effective_rounds} 轮 ({engine_used}): SNP={round_snps}, Indel={round_indels}, 合计={round_edits}")
             # C++20 --circular-pad-file 已在第 1 轮单遍覆盖 0|L 闭环接缝，0 编辑时直接收敛无需白跑第 2 轮
             need_rot_pass2 = (engine_used != "polypolish_cxx") and has_circular and round_idx == 1 and effective_rounds >= 2

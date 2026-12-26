@@ -46,6 +46,7 @@ struct ECReport {
     size_t reads_corrected = 0;
     size_t distinct_k25 = 0;
     size_t unique_k25 = 0;
+    uint32_t solid_threshold = 0;
     bool skipped = false;
     double elapsed_sec = 0.0;
 };
@@ -386,7 +387,7 @@ public:
             if (slots.empty()) return 0u;
             const uint64_t k50 = key & KEY_MASK;
             size_t idx = static_cast<size_t>(h) & mask;
-            for (size_t probe = 0; probe < 128u && probe < slots.size(); ++probe) {
+            for (size_t probe = 0; probe <= mask; ++probe) {
                 const uint64_t entry = slots[idx];
                 if (entry == 0ULL) return 0u;
                 if ((entry & KEY_MASK) == k50) return static_cast<uint16_t>(entry >> CNT_SHIFT);
@@ -544,7 +545,7 @@ public:
         uint64_t* out_non_single = nullptr
     ) const {
         const bool is_meta = (mode == "meta" || mode == "metagenome" || mode == "metaviral");
-        const uint32_t min_thr = is_meta ? 3u : 4u;
+        const uint32_t min_thr = is_meta ? 2u : 4u;
 
         // Exact counts for c in [2..511]
         std::array<uint64_t, 512> hist{};
@@ -655,14 +656,40 @@ public:
 
         if (peak_cov < 5u) return min_thr;
 
-        // Locate local minimum (valley) between error tail and main coverage peak
+        // Locate local minimum (valley) between error tail and main coverage peak.
+        // In metagenome/metaviral mode, stop at the FIRST local minimum above c=2 so low-abundance
+        // companion/substrain peaks are never jumped over to inflate solid_thr.
         size_t valley = min_thr;
         uint64_t valley_cnt = std::numeric_limits<uint64_t>::max();
         const size_t search_hi = std::min<size_t>(peak_cov, 40);
-        for (size_t c = 2; c < search_hi; ++c) {
-            if (hist[c] < valley_cnt) {
-                valley_cnt = hist[c];
-                valley = c;
+        if (is_meta) {
+            bool found_local = false;
+            if (search_hi > 3u && hist[2] < hist[3]) {
+                valley = 2u;
+                found_local = true;
+            } else {
+                for (size_t c = 3; c + 1u < search_hi; ++c) {
+                    if (hist[c] <= hist[c - 1] && hist[c] < hist[c + 1]) {
+                        valley = c;
+                        found_local = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_local) {
+                for (size_t c = 2; c < std::min<size_t>(search_hi, 6u); ++c) {
+                    if (hist[c] < valley_cnt) {
+                        valley_cnt = hist[c];
+                        valley = c;
+                    }
+                }
+            }
+        } else {
+            for (size_t c = 2; c < search_hi; ++c) {
+                if (hist[c] < valley_cnt) {
+                    valley_cnt = hist[c];
+                    valley = c;
+                }
             }
         }
 
@@ -672,7 +699,8 @@ public:
             const uint32_t depth_floor = static_cast<uint32_t>(std::min<size_t>(16, std::max<size_t>(4, capped_peak / 10)));
             thr = std::max(thr, depth_floor);
         } else if (is_meta) {
-            thr = std::min<uint32_t>(thr, 6u);
+            // Keep metagenome/metaviral threshold conservative (<=3) to protect 6x companions & 15x minor strains
+            thr = std::min<uint32_t>(thr, 3u);
             thr = std::max(thr, min_thr);
         }
         return thr;
@@ -850,6 +878,7 @@ public:
         uint64_t unique_entries = 0ULL;
         uint64_t non_single_entries = 0ULL;
         const uint32_t solid_thr = counter.estimate_solid_threshold(mode, n_threads, &unique_entries, &non_single_entries);
+        report.solid_threshold = solid_thr;
         report.unique_k25 = static_cast<size_t>(unique_entries);
         if (use_bloom) {
             const uint64_t b1x = counter.total_bloom_filtered_1x();
@@ -868,7 +897,7 @@ public:
             }
         }
         const bool strict_q1_only = q1_only_mode || counter.any_full();
-        const bool is_meta = (mode == "metagenome" || mode == "meta");
+        const bool is_meta = (mode == "metagenome" || mode == "meta" || mode == "metaviral");
         const bool allow_isolate_sys_err = (!is_meta && !strict_q1_only);
 
         // Pass 2: Parallel conservative error correction (mutates disjoint read slots).
@@ -1104,7 +1133,7 @@ public:
 
                 for (size_t pos = 0; pos < rlen && read_fixes < max_fixes_per_read; ++pos) {
                     const uint8_t qt = quals[pos];
-                    if (qt == 0u) continue;
+                    if (qt == 0u || qt == 4u) continue;
                     if (strict_q1_only && qt != 1u) continue;
                     if (qt >= 3u && !allow_isolate_sys_err) continue;
 
@@ -1119,28 +1148,33 @@ public:
 
                     uint32_t orig_valid = 0;
                     uint32_t orig_non_solid = 0;
-                    uint32_t orig_min_cov = std::numeric_limits<uint32_t>::max();
                     uint64_t orig_sum_cov = 0;
+                    std::array<uint32_t, K> orig_covs{};
                     for (size_t ki = k_lo; ki <= k_hi; ++ki) {
                         if (!kvalid[ki]) continue;
+                        if (orig_valid < static_cast<uint32_t>(K)) orig_covs[orig_valid] = kcov[ki];
                         ++orig_valid;
                         orig_sum_cov += kcov[ki];
-                        if (kcov[ki] < orig_min_cov) orig_min_cov = kcov[ki];
                         if (kcov[ki] < solid_thr) ++orig_non_solid;
                     }
                     if (orig_valid == 0 || orig_non_solid == 0) continue;
 
+                    std::sort(orig_covs.begin(), orig_covs.begin() + std::min<uint32_t>(orig_valid, static_cast<uint32_t>(K)));
+                    const uint32_t orig_med_cov = orig_covs[std::min<uint32_t>(orig_valid, static_cast<uint32_t>(K)) / 2u];
+                    const uint32_t orig_avg_cov = static_cast<uint32_t>(orig_sum_cov / orig_valid);
+
                     // Require the site to show a clear coverage drop across spanning k-mers
                     if (qt == 2u && orig_non_solid < std::max<uint32_t>(2u, orig_valid / 2)) continue;
-                    const uint32_t orig_avg_cov = static_cast<uint32_t>(orig_sum_cov / orig_valid);
+                    if (qt == 1u && is_meta && orig_non_solid < std::max<uint32_t>(2u, orig_valid / 2)) continue;
                     if (qt >= 3u && (orig_valid < 6u || orig_non_solid != orig_valid || orig_avg_cov > 2u)) continue;
+                    // Metagenome strain-collapse guard: protect alleles whose median k-mer support is already
+                    // statistically above sequencing error noise (e.g. 15x A2 reads hit by a neighbor low-Q error).
+                    if (is_meta && orig_med_cov >= std::max<uint32_t>(2u, solid_thr)) continue;
 
+                    const uint32_t base_orig = std::max<uint32_t>(1u, orig_med_cov);
                     const uint32_t min_alt_cov = (qt >= 3u)
                         ? std::max<uint32_t>(std::max<uint32_t>(solid_thr * 2u, 10u), 8u * std::max<uint32_t>(1u, orig_avg_cov))
-                        : std::max<uint32_t>(
-                            solid_thr + 2u,
-                            4u * std::max<uint32_t>(1u, std::min(orig_min_cov, orig_avg_cov))
-                        );
+                        : std::max<uint32_t>(solid_thr + 2u, 4u * base_orig);
 
                     const uint8_t orig_b = bases[pos];
                     int winner = -1;
@@ -1201,10 +1235,20 @@ public:
 
                     // Strict unique winner rule to avoid collapsing heterozygous/sub-strain ambiguity
                     if (num_winners == 1 && winner >= 0 && winner_cov >= min_alt_cov) {
+                        if (is_meta) {
+                            // Binomial error-tail rejection: if orig_med_cov exceeds E[err] + 3*sqrt(E[err]) under Q-tier error rate,
+                            // treat as genuine low-abundance substrain allele rather than sequencing error.
+                            const double p_err = (qt == 1u) ? 0.04 : 0.008;
+                            const double tot_c = static_cast<double>(orig_med_cov + winner_cov);
+                            const double e_err = tot_c * p_err;
+                            if (orig_med_cov >= 2u && static_cast<double>(orig_med_cov) > e_err + 3.0 * std::sqrt(std::max(0.25, e_err))) {
+                                continue;
+                            }
+                        }
                         const uint8_t new_b = static_cast<uint8_t>(winner);
                         const uint64_t xor_u = static_cast<uint64_t>(orig_b ^ new_b);
                         bases[pos] = new_b;
-                        quals[pos] = 2u;
+                        quals[pos] = 4u; // non-reentrant marker prevents adjacent 2-bp pass from rewriting fixed site
                         detail_ec::write_corrected_base(pool, beg + static_cast<uint64_t>(pos), new_b);
                         ++read_fixes;
                         ++total_bases_fixed;
@@ -1236,20 +1280,20 @@ public:
                         const size_t k_hi = pos + 1;
                         uint32_t orig_valid = 0;
                         uint32_t orig_non_solid = 0;
-                        uint32_t orig_min_cov = std::numeric_limits<uint32_t>::max();
-                        uint64_t orig_sum_cov = 0;
+                        std::array<uint32_t, K + 2> orig_covs{};
                         for (size_t ki = k_lo; ki <= k_hi; ++ki) {
                             if (!kvalid[ki]) continue;
+                            if (orig_valid < orig_covs.size()) orig_covs[orig_valid] = kcov[ki];
                             ++orig_valid;
-                            orig_sum_cov += kcov[ki];
-                            if (kcov[ki] < orig_min_cov) orig_min_cov = kcov[ki];
                             if (kcov[ki] < solid_thr) ++orig_non_solid;
                         }
                         if (orig_valid < 6u || orig_non_solid != orig_valid) continue;
-                        const uint32_t orig_avg_cov = static_cast<uint32_t>(orig_sum_cov / orig_valid);
+                        std::sort(orig_covs.begin(), orig_covs.begin() + std::min<size_t>(orig_valid, orig_covs.size()));
+                        const uint32_t orig_med_cov = orig_covs[std::min<size_t>(orig_valid, orig_covs.size()) / 2u];
+                        if (is_meta && orig_med_cov >= std::max<uint32_t>(2u, solid_thr)) continue;
                         const uint32_t min_alt_cov = std::max<uint32_t>(
                             solid_thr + 2u,
-                            4u * std::max<uint32_t>(1u, std::min(orig_min_cov, orig_avg_cov))
+                            4u * std::max<uint32_t>(1u, orig_med_cov)
                         );
 
                         const uint8_t orig0 = bases[pos];
@@ -1308,8 +1352,8 @@ public:
                             const uint64_t x1 = static_cast<uint64_t>(orig1 ^ nb1);
                             bases[pos] = nb0;
                             bases[pos + 1] = nb1;
-                            quals[pos] = 2u;
-                            quals[pos + 1] = 2u;
+                            quals[pos] = 4u;
+                            quals[pos + 1] = 4u;
                             detail_ec::write_corrected_base(pool, beg + static_cast<uint64_t>(pos), nb0);
                             detail_ec::write_corrected_base(pool, beg + static_cast<uint64_t>(pos + 1), nb1);
                             read_fixes += 2;

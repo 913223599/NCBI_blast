@@ -648,6 +648,9 @@ class DirectedStringGraphAssembler:
                 if right_peak < min_side_support:
                     continue
                 spanning = sum(1 for st, en in long_ivs if st < bp - span_half and en > bp + span_half)
+                # 多条独立长读跨越断点 (>=3) 属于 attP / 正常重复边界而非嵌合体
+                if spanning >= 3:
+                    continue
                 if spanning == 0 or (
                     spanning == 1
                     and left_peak + right_peak >= 6
@@ -756,6 +759,29 @@ class DirectedStringGraphAssembler:
         if rv in in_edges and ru in in_edges[rv]:
             del in_edges[rv][ru]
 
+    def _should_keep_transitive_direct_edge(self, e_vx: dict, e_vw: dict, e_wx: dict) -> bool:
+        """
+        基于实测 dv 噪声分布判断传递三元组 (v->x vs v->w->x) 是否必须保留直连同株边。
+        仅在双侧绕行边同时显著高于直连边且超出主噪声峰/谷底时保留，避免单峰测序波动制造假分叉。
+        """
+        dv_vx = float(e_vx.get("dv", -1.0))
+        dv_vw = float(e_vw.get("dv", -1.0))
+        dv_wx = float(e_wx.get("dv", -1.0))
+        if dv_vx < 0.0 or dv_vw < 0.0 or dv_wx < 0.0:
+            return False
+        detour_min = min(dv_vw, dv_wx)
+        valley = self._last_dv_valley
+        if valley is not None:
+            return dv_vx <= valley and detour_min > valley
+        mode = self._last_dv_mode
+        if mode is not None:
+            if not self.is_metagenome:
+                return False
+            sigma = max(float(self._last_dv_sigma_l or 0.003), 0.003)
+            return detour_min > mode + 3.0 * sigma and (detour_min - dv_vx) >= 3.0 * sigma
+        # 未执行 Pass 1 噪声核估计时，要求双侧绕行均显著高于直连边
+        return detour_min >= max(dv_vx * 2.0, dv_vx + 0.02)
+
     def _transitive_reduction(self, out_edges, in_edges) -> int:
         """Myers (2005) 传递边约简（严格保留 RC 对称性）。"""
         fuzz = self.transitive_fuzz
@@ -781,7 +807,12 @@ class DirectedStringGraphAssembler:
                 for x, e_wx in ordered_w:
                     if x in marks:
                         len_vx = len_vw + e_wx["edge_len"]
-                        if len_vx <= longest_len and abs(nbrs_v[x]["edge_len"] - len_vx) <= fuzz:
+                        e_vx = nbrs_v[x]
+                        if (
+                            not self._should_keep_transitive_direct_edge(e_vx, e_vw, e_wx)
+                            and len_vx <= longest_len
+                            and abs(e_vx["edge_len"] - len_vx) <= fuzz
+                        ):
                             marks[x] = "ELIMINATED"
                 # 极短边安全消除：如果 w 到 x 的首个最短边远小于 fuzz，也标记
                 if ordered_w:
@@ -789,7 +820,11 @@ class DirectedStringGraphAssembler:
                         if e_wx["edge_len"] < fuzz or x == ordered_w[0][0]:
                             if x in marks and marks[x] == "INPLAY":
                                 len_vx = len_vw + e_wx["edge_len"]
-                                if abs(nbrs_v[x]["edge_len"] - len_vx) <= fuzz:
+                                e_vx = nbrs_v[x]
+                                if (
+                                    not self._should_keep_transitive_direct_edge(e_vx, e_vw, e_wx)
+                                    and abs(e_vx["edge_len"] - len_vx) <= fuzz
+                                ):
                                     marks[x] = "ELIMINATED"
 
             for w, state in marks.items():
@@ -1060,7 +1095,9 @@ class DirectedStringGraphAssembler:
                         cur = nxt
                     if ok:
                         avg_dv = (sum(dvs_p) / len(dvs_p)) if dvs_p else -1.0
-                        paths.append((cur, dist_p, score_p, avg_dv, nodes_p))
+                        # 按单边平均分比较气泡臂，消除多跳累加和对低丰度亚株短臂的歧视
+                        mean_score_p = score_p / float(max(1, len(nodes_p) - 1))
+                        paths.append((cur, dist_p, mean_score_p, avg_dv, nodes_p))
                 # 寻找相同终点 w 的气泡对
                 by_end = defaultdict(list)
                 for item in paths:
@@ -1276,8 +1313,8 @@ class DirectedStringGraphAssembler:
         return unitigs
 
     def _run_pass1_screen(self, mm2_cmd, use_wsl: bool, pass1_fq: str, read_lens: dict):
-        # 按最小 dv 优先记录候选 containment，流结束后再依据动态 dv 底噪阈值裁决
-        best_cont_by_dv = {}
+        # 每条 sub_id 保存最多前 3 个最佳 containment 候选，待先识别嵌合体与自回文后再筛选合法宿主
+        cont_cands: dict[str, list[tuple[float, int, str]]] = defaultdict(list)
         dv_samples = []
         max_dv_samples = 200000
         cov_intervals = defaultdict(list)
@@ -1286,9 +1323,17 @@ class DirectedStringGraphAssembler:
 
         def _record_cont(sub_id: str, sup_id: str, sup_len: int, eff_dv: float):
             cand = (eff_dv, -sup_len, sup_id)
-            prev = best_cont_by_dv.get(sub_id)
-            if prev is None or cand < prev:
-                best_cont_by_dv[sub_id] = cand
+            bucket = cont_cands[sub_id]
+            for idx, prev in enumerate(bucket):
+                if prev[2] == sup_id:
+                    if cand < prev:
+                        bucket[idx] = cand
+                        bucket.sort()
+                    return
+            bucket.append(cand)
+            bucket.sort()
+            if len(bucket) > 3:
+                del bucket[3:]
 
         def _handle_pass1(line: str):
             nonlocal pass1_hits
@@ -1333,11 +1378,18 @@ class DirectedStringGraphAssembler:
         self._last_effective_max_dv = effective_max_dv
         self._last_containment_max_dv = cont_max_dv
 
-        contained_by = {
-            sub_id: sup_id
-            for sub_id, (eff_dv, _neg_len, sup_id) in best_cont_by_dv.items()
-            if eff_dv <= cont_max_dv
-        }
+        # 先检测嵌合读段，再裁决 contained_by，严禁嵌合/自回文宿主连坐销毁正常骨干读段
+        chimeras = self._detect_chimeras(read_lens, cov_intervals)
+        bad_hosts = chimeras | self_palindromes
+        contained_by: dict[str, str] = {}
+        for sub_id, bucket in cont_cands.items():
+            for eff_dv, _neg_len, sup_id in bucket:
+                if eff_dv > cont_max_dv:
+                    break
+                if sup_id in bad_hosts:
+                    continue
+                contained_by[sub_id] = sup_id
+                break
         # 统计每条骨架读段吸收的 contained read 深度桩（沿链上溯至非 contained 骨架读段并防环）
         containment_counts: dict[str, int] = defaultdict(int)
         for sub_id in contained_by:
@@ -1349,7 +1401,6 @@ class DirectedStringGraphAssembler:
             if cur not in contained_by:
                 containment_counts[cur] += 1
         self._containment_counts = dict(containment_counts)
-        chimeras = self._detect_chimeras(read_lens, cov_intervals)
         return contained_by, chimeras, self_palindromes, pass1_hits
 
     def _run_pass2_dovetails(

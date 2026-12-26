@@ -939,3 +939,97 @@ def test_run_minimap2_paf_detailed_enables_base_extension_flag(
     res = postprocess._run_minimap2_paf_detailed(ref_fa, [r1], "sr", 2)
     assert res is not None and len(res) == 1
     assert captured_cmds and "-c" in captured_cmds[0]
+
+
+def test_linear_dtr_phage_not_falsely_verified_circular_and_preserves_seq(tmp_path: Path) -> None:
+    """Wave 11: 物理线性 DTR 噬菌体不得因 Body|DTR 交界被右端读段覆盖而误判环化，且线性输出须保留完整 DTR。"""
+    from src.assembly.phage.postprocess import (
+        detect_dtr_itr,
+        infer_packaging_strategy,
+        reorient_genome_to_terl,
+        verify_circularity_by_reads,
+    )
+
+    dtr = _rand_dna(300, seed=1101)
+    body = _rand_dna(4000, seed=1102)
+    linear_mol = dtr + body + dtr  # 物理线性 DTR 分子 4600 bp
+    assert len(linear_mol) == 4600
+
+    dtr_info = detect_dtr_itr(linear_mol)
+    assert dtr_info["has_dtr"] is True and dtr_info["dtr_len"] == 300
+
+    # 生成完全来自该物理线性分子的读段：包含大量右端 Body[-100:] + DTR[:100] 读段，但绝无越过 DTR 进入左端 Body 的读段
+    r1_recs: List[Tuple[str, str]] = []
+    r2_recs: List[Tuple[str, str]] = []
+    for i in range(15):
+        # 覆盖右端 Body|DTR 交界 (4200..4400)
+        st = 4200 + (i % 5) * 8
+        r1_recs.append((f"bd_{i}/1", linear_mol[st : st + 150]))
+        r2_recs.append((f"bd_{i}/2", _rev_comp(linear_mol[st - 180 : st - 30])))
+    # 添加大量左端 5' 起始于 pos=0 与右端 5' 起始于 pos=4600 的真实末端读段（检验中点旋转后识别 DTR 包装）
+    for i in range(25):
+        r1_recs.append((f"lend_{i}/1", linear_mol[0:150]))
+        r2_recs.append((f"lend_{i}/2", _rev_comp(linear_mol[200:350])))
+        r1_recs.append((f"rend_{i}/1", linear_mol[4250:4400]))
+        r2_recs.append((f"rend_{i}/2", _rev_comp(linear_mol[4450:4600])))
+    for pos in range(0, 4450, 120):
+        r1_recs.append((f"bg_{pos}/1", linear_mol[pos : pos + 150]))
+        r2_recs.append((f"bg_{pos}/2", _rev_comp(linear_mol[pos : pos + 150])))
+
+    r1_p = tmp_path / "lin_dtr_1.fq"
+    r2_p = tmp_path / "lin_dtr_2.fq"
+    _write_fastq(r1_p, r1_recs)
+    _write_fastq(r2_p, r2_recs)
+
+    circ = verify_circularity_by_reads(
+        linear_mol, r1_p, r2_p, None, dtr_len=300, prefer_minimap2=False
+    )
+    assert circ["verified_circular"] is False
+
+    # 线性未证实环化时，reorient_genome_to_terl 必须原样保留完整线性 DTR 序列
+    in_fa = tmp_path / "lin_in.fa"
+    out_fa = tmp_path / "lin_out.fa"
+    in_fa.write_text(f">p1\n{linear_mol}\n", encoding="utf-8")
+    reorient_genome_to_terl(
+        in_fa, out_fa,
+        circular_flags={"p1": False},
+        dtr_lengths={"p1": 300},
+        prefer_dnaapler=False,
+    )
+    out_seq = "".join(ln.strip() for ln in out_fa.read_text(encoding="utf-8").splitlines() if not ln.startswith(">"))
+    assert out_seq == linear_mol
+
+    # 中点旋转参考后，infer_packaging_strategy 应能正确检出 DTR 双链 5' 起始峰与 ~2x 覆盖平台
+    pkg = infer_packaging_strategy(
+        linear_mol, r1_p, r2_p, None,
+        dtr_info=dtr_info,
+        circular_info={"verified_circular": False, "dtr_trimmed_bp": 300},
+        prefer_minimap2=False,
+    )
+    assert pkg["strategy"] == "DTR"
+
+
+def test_multi_contig_packaging_no_cross_contamination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 11: 多 contig 下非主 contig 若无包装信息，严禁串用主 contig 的 packaging_info 旋转。"""
+    from src.assembly.phage import postprocess
+
+    s1 = _rand_dna(3000, seed=1103)
+    s2 = _rand_dna(3000, seed=1104)
+    in_fa = tmp_path / "multi.fa"
+    out_fa = tmp_path / "multi_out.fa"
+    in_fa.write_text(f">c1\n{s1}\n>c2\n{s2}\n", encoding="utf-8")
+    monkeypatch.setattr(postprocess, "locate_terl_start", lambda *_a, **_kw: None)
+
+    res = postprocess.reorient_genome_to_terl(
+        in_fa, out_fa,
+        circular_flags={"c1": True, "c2": True},
+        packaging_info={"strategy": "cos", "fwd_peak_pos": 500, "tau_fwd": 20.0},
+        packaging_by_contig={"c1": {"strategy": "cos", "fwd_peak_pos": 500, "tau_fwd": 20.0}},
+        prefer_dnaapler=False,
+    )
+    by_id = {d["contig"]: d for d in res["details"]}
+    assert by_id["c1"]["rotated"] is True
+    assert by_id["c2"]["rotated"] is False
+

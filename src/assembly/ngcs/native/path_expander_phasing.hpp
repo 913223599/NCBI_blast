@@ -93,8 +93,8 @@ public:
         KmerCodec<uint64_t> codec(KL);
         size_t total_bridged = 0;
 
-        // 最多 2 轮迭代，解锁连续双缺口 C1--C2--C3
-        for (int round = 0; round < 2; ++round) {
+        // Single bridging pass; caller drives round 2 after contract_linear_paths + incremental ReadPathStore refresh
+        for (int round = 0; round < 1; ++round) {
         std::vector<OrientNode> dead_ends;
         for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
             if (!g.nodes[u].active || g.nodes[u].is_circular) continue;
@@ -196,6 +196,19 @@ public:
                             if (!conflict && matched_ep2k != ENTRY_DUP && agree_seeds >= 2u && dead_set.count(matched_ep2k)) {
                                 OrientNode ep2{static_cast<uint32_t>(matched_ep2k >> 1), static_cast<uint8_t>(matched_ep2k & 1)};
                                 if (!(ep2.u == ep.u && (ep2.dir == ep.dir || Lu < 1000u))) {
+                                    // Verify overlap mismatch rate (<= 4%) between mate_fwd and ep2.rc() entry
+                                    const std::string s_in2 = g.orient_seq(ep2.rc());
+                                    size_t ov_cmp = 0u, ov_mm = 0u;
+                                    for (size_t mi = 0u; mi < lm; ++mi) {
+                                        const int64_t rpos = static_cast<int64_t>(mi) + matched_delta;
+                                        if (rpos >= 0 && static_cast<size_t>(rpos) < s_in2.size()) {
+                                            ov_cmp++;
+                                            if (mate_fwd[mi] != s_in2[static_cast<size_t>(rpos)]) ov_mm++;
+                                        }
+                                    }
+                                    const bool mm_ok = (ov_cmp >= static_cast<size_t>(KL)) &&
+                                                       (ov_mm * 25u <= ov_cmp); // <= 4% mismatch
+                                    if (!mm_ok) continue;
                                     const double dist2 = static_cast<double>(matched_delta) + static_cast<double>(lm);
                                     if (dist2 >= 0.0 && dist2 <= edge_win) {
                                         const double est_gap = rps.ins.mu - dist_out - dist2;
@@ -662,19 +675,20 @@ public:
         uint32_t cross_c() const noexcept { return c[0][1] + c[1][0]; }
     };
 
-    // 供中阶 k（如 metagenome k=77）提前解相长路径并优先注入高阶 k 的语义别名入口
+    // 供中阶 k（如 metagenome k=77）提前解相长路径：禁止无 PE 纯覆盖度强接防止 Switch Error 注入高阶
     static size_t phase_at_mid_tier(
         BidirectedUnitigGraph& g,
         const ReadPathStore& rps,
         const std::string& mode
     ) {
-        return phase_bubble_chains(g, rps, mode);
+        return phase_bubble_chains(g, rps, mode, /*allow_cov_bridge=*/false);
     }
 
     static size_t phase_bubble_chains(
         BidirectedUnitigGraph& g,
         const ReadPathStore& rps,
-        const std::string& mode
+        const std::string& mode,
+        bool allow_cov_bridge = true
     ) {
         const bool is_meta = (mode == "metagenome" || mode == "meta");
         const size_t max_bubble_len = std::max<size_t>(static_cast<size_t>(12 * g.k), 3000u);
@@ -1049,6 +1063,7 @@ public:
 
             std::unordered_set<uint32_t> visited_pairs;
             std::unordered_set<uint32_t> visited_slots;
+            std::unordered_set<uint32_t> visited_merged_pairs;
 
             for (size_t li = 0; li < S; ++li) {
                 const Site& st = all_sites[ch[li]];
@@ -1057,8 +1072,31 @@ public:
                     const int n_arm_nodes = (arm_nodes[1] != arm_nodes[0]) ? 2 : 1;
                     for (int ai = 0; ai < n_arm_nodes; ++ai) {
                     for (uint32_t slot : rps.slots_for_node(arm_nodes[ai])) {
-                        if (!rps.is_unique(slot) || rps.mappings[slot].mm > 1u || rps.is_merged_periodic(slot)) continue;
-                        if (visited_slots.insert(slot).second && rps.mappings[slot].mm == 0u) {
+                        // Consume clean merged pseudo-long read (mm==0, non-periodic) to bridge 180..260 bp shared nodes
+                        if (rps.has_r2) {
+                            const uint32_t mpid = slot >> 1;
+                            if (rps.has_clean_merged_pair(mpid) && visited_merged_pairs.insert(mpid).second) {
+                                const OrientNode* mp = rps.merged_path_data(mpid);
+                                const size_t mlen = rps.merged_path_size(mpid);
+                                std::vector<std::pair<size_t, uint8_t>> mhits;
+                                for (size_t j = 0; j < mlen; ++j) {
+                                    auto it = bmap.find(mp[j].u);
+                                    if (it != bmap.end() && it->second.cidx == ci) {
+                                        if (mhits.empty() || mhits.back().first != it->second.sidx ||
+                                            mhits.back().second != it->second.allele) {
+                                            mhits.emplace_back(it->second.sidx, it->second.allele);
+                                        }
+                                    }
+                                }
+                                for (size_t i1 = 0; i1 < mhits.size(); ++i1) {
+                                    for (size_t i2 = i1 + 1; i2 < mhits.size(); ++i2) {
+                                        add_link(mhits[i1].first, mhits[i1].second, mhits[i2].first, mhits[i2].second, 2.0);
+                                    }
+                                }
+                            }
+                        }
+                        if (!rps.is_unique(slot) || rps.mappings[slot].mm > 0u || rps.is_merged_periodic(slot)) continue;
+                        if (visited_slots.insert(slot).second) {
                             // Single-read multi-site evidence strictly requires mm==0 to prevent 1-SNP substrain bleed
                             const OrientNode* p = rps.path_data(slot);
                             size_t plen = rps.path_size(slot);
@@ -1081,14 +1119,14 @@ public:
                         }
                         if (!rps.has_r2) continue;
                         uint32_t pid = slot >> 1;
+                        if (rps.is_merged_periodic_pair(pid) || rps.has_clean_merged_pair(pid)) continue;
                         if (!visited_pairs.insert(pid).second) continue;
                         uint32_t s1 = pid << 1;
                         uint32_t s2 = s1 + 1u;
+                        // Strictly require mm==0 on both mates to prevent 1-SNP substrain bleed (A1 -> A2)
                         if (!rps.is_unique(s1) || !rps.is_unique(s2) ||
-                            rps.mappings[s1].mm > 1u || rps.mappings[s2].mm > 1u) continue;
-                        double q1 = (rps.mappings[s1].mm == 0u) ? 1.0 : 0.4;
-                        double q2 = (rps.mappings[s2].mm == 0u) ? 1.0 : 0.4;
-                        double q_pair = q1 * q2;
+                            rps.mappings[s1].mm > 0u || rps.mappings[s2].mm > 0u) continue;
+                        const double q_pair = 1.0;
                         // Gather chain site hits on r1 and r2
                         std::vector<std::tuple<size_t, uint8_t, uint8_t>> h1, h2;
                         auto gather = [&](uint32_t sl, auto& out) {
@@ -1296,7 +1334,7 @@ public:
             // 但双侧各含 >=3 个气泡且呈现一致的丰度分离（比值 >=1.6x、相对偏差 <=0.35）时，
             // 通过覆盖度对数似然势能将同丰度方向对齐合并；丰度相近（<1.4x）时势能严格归零以保证 0 switch error。
             std::vector<uint8_t> cov_bridged_cut(S, 0u);
-            if (comp_nodes.size() >= 2u) {
+            if (allow_cov_bridge && comp_nodes.size() >= 2u) {
                 struct BlockCovStat {
                     size_t n_sites = 0;
                     double mean_r = 1.0; // mean(log(cov_h0 / cov_h1))
@@ -1360,13 +1398,13 @@ public:
                     double rel_dev = std::fabs(sL.ratio - sR.ratio) / std::max(1e-6, r_hi);
                     if (rel_dev > 0.35) continue;
 
-                    // 覆盖度对数似然势能：比较同向对齐 (mean_rL * mean_rR > 0) vs 反向翻转
+                    // 覆盖度对数似然势能：先验证显著性 |ll_same| >= 1.0 再执行翻转，避免低置信强翻
                     double ll_same = (sL.mean_r * sR.mean_r) / std::max(0.04, sL.std_r * sL.std_r + sR.std_r * sR.std_r + 0.04);
+                    if (std::fabs(ll_same) < 1.0) continue;
                     if (ll_same < 0.0) {
                         for (size_t u : nR) phase[u] ^= 1;
                         sR.mean_r = -sR.mean_r;
                     }
-                    if (std::fabs(ll_same) < 1.0) continue;
 
                     // 合并 block_id 并记录该接缝由覆盖度-PE 联合势能放行
                     int target_bid = block_id[nL.front()];
@@ -1464,8 +1502,21 @@ public:
                 }
                 (void)c_x01;
                 (void)c_x10;
-                // 若存在外部侧枝且 hap1 丰度高于 hap0，交换归属使外部侧枝留在高丰度主单倍型原链上
-                const bool has_any_ext_branch = (g.in_deg(M_head) > 2 || g.out_deg(M_tail) > 2);
+                // Check external branches across the entire shared_chain (including M_head outgoing / M_tail incoming when len >= 2)
+                bool has_mid_ext_branch = false;
+                for (size_t si = 0u; si < shared_chain.size(); ++si) {
+                    const OrientNode mn = shared_chain[si];
+                    const int exp_in = (si == 0u) ? 2 : 1;
+                    const int exp_out = (si + 1u == shared_chain.size()) ? 2 : 1;
+                    if (g.in_deg(mn) > exp_in || g.out_deg(mn) > exp_out) {
+                        if (si > 0u && si + 1u < shared_chain.size()) {
+                            has_mid_ext_branch = true;
+                        } else if (shared_chain.size() >= 2u && ((si == 0u && g.out_deg(mn) > 1) || (si + 1u == shared_chain.size() && g.in_deg(mn) > 1))) {
+                            has_mid_ext_branch = true;
+                        }
+                    }
+                }
+                const bool has_any_ext_branch = has_mid_ext_branch || (g.in_deg(M_head) > 2 || g.out_deg(M_tail) > 2);
                 const bool swap_owner = has_any_ext_branch && (sL.cov[1 - pL] > sL.cov[pL]);
                 const int owner0 = swap_owner ? (1 - pL) : pL;
                 const int owner0_r = swap_owner ? (1 - pR) : pR;
@@ -1862,6 +1913,19 @@ public:
                         if (e.u == e.v && e.u_dir == 0 && e.v_dir == 0) {
                             num += nw[e.u] * (m0[e.u] - 0.5 * (in_f[e.u] + out_f[e.u]));
                             den += nw[e.u];
+                        } else if (e.u == e.v && e.u_dir == e.v_dir) {
+                            // Hairpin/inverted self-loop contributes 2x to one side (in or out) of e.u
+                            bool is_out_side = (e.u_dir == 0);
+                            double cur_s = is_out_side ? out_f[e.u] : in_f[e.u];
+                            double oth_s = is_out_side ? in_f[e.u] : out_f[e.u];
+                            bool intern = is_internal(e.u);
+                            double w_side = intern ? (0.5 * nw[e.u]) : nw[e.u];
+                            num += 2.0 * w_side * (m0[e.u] - cur_s);
+                            den += 4.0 * w_side;
+                            if (intern) {
+                                num += 2.0 * lam_bal * (oth_s - cur_s);
+                                den += 4.0 * lam_bal;
+                            }
                         } else {
                             add_node_term(e.u, e.u_dir == 0);
                             add_node_term(e.v, e.v_dir != 0);
@@ -2469,7 +2533,8 @@ public:
                         if (is_multi_copy[iu] || is_multi_copy[ou]) ok_nodes = false;
                         for (size_t j = 0; j < d && ok_nodes; ++j) {
                             if (i != j && (ins_r[i].u == ins_r[j].u || outs_r[i].u == outs_r[j].u)) ok_nodes = false;
-                            if (ins_r[i].u == outs_r[j].u) ok_nodes = false;
+                            // Oriented port disjointness: allow inverted repeats A -> R -> U -> R.rc -> B (where U.rc is in ins and U is in outs)
+                            if (ins_r[i] == outs_r[j]) ok_nodes = false;
                         }
                     }
                     if (!ok_nodes) continue;
@@ -2541,10 +2606,27 @@ public:
                     touched[r] = 1u;
                     for (size_t i = 0; i < d; ++i) {
                         OrientNode oi = outs_r[assign[i]];
-                        g.add_edge(ins_r[i], OrientNode{clone_ids[i], 0});
-                        g.add_edge(OrientNode{clone_ids[i], 0}, oi);
+                        OrientNode cn{clone_ids[i], 0};
+                        g.add_edge(ins_r[i], cn);
+                        g.add_edge(cn, oi);
                         touched[ins_r[i].u] = 1u;
                         touched[oi.u] = 1u;
+                        // Project port-consistent PE & sub3 evidence onto cloned node so downstream decide_next is not blinded
+                        auto it_s3 = sub3.find(Sub3Key{pkey(ins_r[i]), pkey(R), pkey(oi)});
+                        if (it_s3 != sub3.end()) {
+                            sub3[Sub3Key{pkey(ins_r[i]), pkey(cn), pkey(oi)}] += it_s3->second;
+                            sub3[Sub3Key{pkey(oi.rc()), pkey(cn.rc()), pkey(ins_r[i].rc())}] += it_s3->second;
+                        }
+                        auto copy_pe_port = [&](OrientNode src_old, OrientNode src_new) {
+                            auto it_p = pe_links.find(pkey(src_old));
+                            if (it_p == pe_links.end()) return;
+                            for (const auto& kv : it_p->second) {
+                                pe_links[pkey(src_new)][kv.first].merge_from(kv.second);
+                                pe_links[kv.first][pkey(src_new)].merge_from(kv.second);
+                            }
+                        };
+                        copy_pe_port(R, cn);
+                        copy_pe_port(R.rc(), cn.rc());
                     }
                     changed = true;
                 }
@@ -3202,7 +3284,6 @@ public:
                             if (!rps.is_unique(s1) || !rps.is_unique(s2)) continue;
                             if (rps.mappings[s1].mm > 0u || rps.mappings[s2].mm > 0u) continue;
                             if (rps.is_merged_periodic(s1) || rps.is_merged_periodic(s2)) continue;
-                            if (rps.is_merged_periodic(s1) || rps.is_merged_periodic(s2)) continue;
                             double d1 = 0.0, d2 = 0.0;
                             bool ok_pair = false;
                             if (map_slot_to_port(s1, up_port, false, d1) && map_slot_to_port(s2, dn_port, true, d2)) {
@@ -3573,11 +3654,12 @@ public:
                     const size_t d = I_ports.size();
 
                     bool ports_ok = true;
-                    // Distinct unitig IDs within I and O (forbid I containing both x and x.rc)
+                    // Distinct oriented ports & distinct unitig IDs within I and O;
+                    // allow inverted-repeat spacer U where U.rc in I and U in O (forbid identical oriented port pi == po).
                     if (i_units.size() != d || o_units.size() != d) ports_ok = false;
-                    // Pairwise disjointness: units(I), units(O), units(C) mutually disjoint (blocks inverted clamps!)
-                    for (uint32_t u : i_units) {
-                        if (o_units.count(u) || c_units.count(u)) { ports_ok = false; break; }
+                    for (const auto& pi_n : I_ports) {
+                        if (c_units.count(pi_n.u)) { ports_ok = false; break; }
+                        if (o_idx_map.count(pkey(pi_n))) { ports_ok = false; break; }
                     }
                     for (uint32_t u : o_units) {
                         if (c_units.count(u)) { ports_ok = false; break; }
@@ -3990,12 +4072,13 @@ public:
                         valid_perms++;
                         if (ll_tot > best_ll) {
                             sec_ll = best_ll;
-                            sec_ll_read = best_ll_read;
                             best_ll = ll_tot;
                             best_ll_read = ll_read;
                             best_perm = perm;
                         } else if (ll_tot > sec_ll) {
                             sec_ll = ll_tot;
+                        }
+                        if (ll_read > sec_ll_read && perm != best_perm) {
                             sec_ll_read = ll_read;
                         }
                     } while (std::next_permutation(perm.begin(), perm.end()));
@@ -6180,19 +6263,17 @@ inline GapScaffoldReport scaffold_contigs_with_pe_gaps(
         return rep;
     }
 
-    // Build unique 25-mer end index (head & tail windows of eligible contigs)
+    // Build unique 25-mer end index (head & tail windows of eligible contigs) using unified global contig coordinates
     KmerCodec<uint64_t> codec(SK);
     struct EndSeed {
         uint32_t eidx = 0;
-        uint32_t pos = 0;
-        uint8_t is_tail = 0;
+        uint32_t g_pos = 0; // unified global coordinate on contigs[elig[eidx]].seq
         uint8_t is_rc = 0;
     };
     static constexpr uint32_t DUP_MARK = UINT32_MAX;
     FlatRobinHoodMap<uint64_t, EndSeed> eidx_map(8192, 0.72f);
-    std::vector<size_t> win_sz(elig.size(), 0u);
 
-    auto index_win = [&](uint32_t ei, const std::string& s, size_t off, size_t len, uint8_t is_tail) {
+    auto index_win = [&](uint32_t ei, const std::string& s, size_t off, size_t len) {
         if (len < static_cast<size_t>(SK)) return;
         uint64_t curr = 0, rc = 0;
         int valid = 0;
@@ -6209,9 +6290,9 @@ inline GapScaffoldReport scaffold_contigs_with_pe_gaps(
             }
             uint64_t ck = (curr < rc) ? curr : rc;
             uint8_t irc = (curr < rc) ? 0u : 1u;
-            uint32_t p = static_cast<uint32_t>(i + 1u - static_cast<size_t>(SK));
+            uint32_t gp = static_cast<uint32_t>(off + i + 1u - static_cast<size_t>(SK));
             EndSeed* ptr = eidx_map.find(ck);
-            if (!ptr) eidx_map.set(ck, EndSeed{ei, p, is_tail, irc});
+            if (!ptr) eidx_map.set(ck, EndSeed{ei, gp, irc});
             else ptr->eidx = DUP_MARK;
         }
     };
@@ -6238,35 +6319,12 @@ inline GapScaffoldReport scaffold_contigs_with_pe_gaps(
     for (uint32_t ei = 0; ei < static_cast<uint32_t>(elig.size()); ++ei) {
         const std::string& s = contigs[elig[ei]].seq;
         size_t w = std::min(s.size(), win_len);
-        win_sz[ei] = w;
         if (w * 2u <= s.size()) {
-            index_win(ei, s, 0u, w, 0u);
-            index_win(ei, s, s.size() - w, w, 1u);
+            index_win(ei, s, 0u, w);
+            index_win(ei, s, s.size() - w, w);
         } else {
-            // Contig shorter than 2*win_len: index full sequence once with nearest-end tag per seed
-            size_t mid = s.size() / 2u;
-            uint64_t curr = 0, rc = 0;
-            int valid = 0;
-            for (size_t i = 0; i < s.size(); ++i) {
-                uint8_t b = char_to_2bit(s[i]);
-                if (b == 0xFF) { curr = 0; rc = 0; valid = 0; continue; }
-                if (valid < SK) {
-                    curr = codec.shift_left(curr, b);
-                    valid++;
-                    if (valid < SK) continue;
-                    rc = codec.rev_comp(curr);
-                } else {
-                    codec.shift_left_pair(curr, rc, b);
-                }
-                size_t p = i + 1u - static_cast<size_t>(SK);
-                uint8_t is_tail = (p >= mid) ? 1u : 0u;
-                uint32_t loc_p = is_tail ? static_cast<uint32_t>(p - (s.size() - w)) : static_cast<uint32_t>(p);
-                uint64_t ck = (curr < rc) ? curr : rc;
-                uint8_t irc = (curr < rc) ? 0u : 1u;
-                EndSeed* ptr = eidx_map.find(ck);
-                if (!ptr) eidx_map.set(ck, EndSeed{ei, loc_p, is_tail, irc});
-                else ptr->eidx = DUP_MARK;
-            }
+            // Contig shorter than 2*win_len: index full sequence once in unified coordinates (no midpoint split loss)
+            index_win(ei, s, 0u, s.size());
         }
     }
     // Genome-wide repeat masking: any 25-mer appearing in short (<500 bp) contigs, circular contigs,
@@ -6288,7 +6346,7 @@ inline GapScaffoldReport scaffold_contigs_with_pe_gaps(
 
     auto map_end = [&](std::string_view sv, uint32_t& out_ei, bool& out_fwd, double& out_dist_to_end) -> bool {
         if (sv.size() < static_cast<size_t>(SK) + 8u) return false;
-        struct Vote { uint32_t ei; uint8_t fwd; uint8_t is_tail; int64_t r_st; int hits; };
+        struct Vote { uint32_t ei; uint8_t fwd; int64_t g_st; int hits; };
         Vote vs[4]{};
         size_t nv = 0u;
         const size_t max_p = sv.size() - static_cast<size_t>(SK);
@@ -6302,25 +6360,23 @@ inline GapScaffoldReport scaffold_contigs_with_pe_gaps(
             const EndSeed* sp = eidx_map.find(ck);
             if (!sp || sp->eidx == DUP_MARK) return;
             bool fwd = (r_rc == sp->is_rc);
-            int64_t r_st = fwd
-                ? (static_cast<int64_t>(sp->pos) - static_cast<int64_t>(p))
-                : (static_cast<int64_t>(sp->pos + static_cast<uint32_t>(SK) + p) - static_cast<int64_t>(sv.size()));
+            int64_t g_st = fwd
+                ? (static_cast<int64_t>(sp->g_pos) - static_cast<int64_t>(p))
+                : (static_cast<int64_t>(sp->g_pos + static_cast<uint32_t>(SK) + p) - static_cast<int64_t>(sv.size()));
             for (size_t i = 0; i < nv; ++i) {
-                if (vs[i].ei == sp->eidx && vs[i].fwd == (fwd ? 1u : 0u) && vs[i].is_tail == sp->is_tail && vs[i].r_st == r_st) {
+                if (vs[i].ei == sp->eidx && vs[i].fwd == (fwd ? 1u : 0u) && vs[i].g_st == g_st) {
                     vs[i].hits++;
                     return;
                 }
             }
-            if (nv < 4u) vs[nv++] = Vote{sp->eidx, static_cast<uint8_t>(fwd ? 1u : 0u), sp->is_tail, r_st, 1};
+            if (nv < 4u) vs[nv++] = Vote{sp->eidx, static_cast<uint8_t>(fwd ? 1u : 0u), g_st, 1};
         };
         for (size_t p = 0; p <= max_p; p += step) probe(p);
         if (max_p > 0u && (max_p % step) != 0u) probe(max_p);
         if (nv != 1u || vs[0].hits < 2) return false;
         const auto& v = vs[0];
         const std::string& cseq = contigs[elig[v.ei]].seq;
-        const size_t w = win_sz[v.ei];
-        const int64_t c_off = v.is_tail ? static_cast<int64_t>(cseq.size() - w) : 0;
-        const int64_t g_st = c_off + v.r_st;
+        const int64_t g_st = v.g_st;
         if (g_st < 0 || static_cast<size_t>(g_st) + sv.size() > cseq.size()) return false;
         int mm = 0;
         bool fwd = (v.fwd != 0u);

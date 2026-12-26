@@ -712,6 +712,7 @@ class AssemblyPostProcessor:
 
         for rec in sorted_records:
             name, seq = rec[0], rec[1]
+            rec_circ = bool(rec[2]) if len(rec) >= 3 else False
             L = len(seq)
 
             if self.is_low_complexity(seq):
@@ -730,6 +731,10 @@ class AssemblyPostProcessor:
                 ret_name, ret_seq = ret_rec[0], ret_rec[1]
                 ret_circ = ret_rec[2] if len(ret_rec) >= 3 else False
                 L_ret = len(ret_seq)
+
+                # 独立闭环分子（如游离 50 kb 噬菌体 vs 含前噬菌体的 500 kb 宿主）仅允许与长度相近的重复闭环副本去重
+                if rec_circ and L_ret > int(L * 1.20):
+                    continue
 
                 # 1. 精确子串包含检测
                 if seq in ret_seq or rc_seq in ret_seq:

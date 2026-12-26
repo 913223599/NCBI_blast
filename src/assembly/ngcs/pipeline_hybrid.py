@@ -483,12 +483,19 @@ def _at_oriented_end(hit: Dict[str, Any], end: str, max_slack: int = 1500) -> bo
 
 
 def _dedup_contained_hits(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """移除读段坐标上被更优比对严重包裹的冗余重叠命中。"""
+    """移除读段坐标上被更优比对严重包裹的冗余重叠命中（优先主比对与高 AS/一致性）。"""
     if len(hits) <= 1:
         return hits
     ordered = sorted(
         hits,
-        key=lambda h: (-(h["aln_len"]), -(h["nmatch"] / max(1, h["aln_len"])), -h["mapq"], h["q_st"]),
+        key=lambda h: (
+            -(1 if h.get("is_primary", True) else 0),
+            -int(h.get("as_score", 0)),
+            -(h["nmatch"] / max(1, h["aln_len"])),
+            -h["aln_len"],
+            -h["mapq"],
+            h["q_st"],
+        ),
     )
     kept: List[Dict[str, Any]] = []
     for cand in ordered:
@@ -902,12 +909,19 @@ def _resolve_gap_with_dbg(
     if not read_gap_seqs:
         return None, "dbg_ambiguous_no_reads"
 
-    left_ctx = _oriented_seq(unitig_dict, src_node)[-150:]
-    right_ctx = _oriented_seq(unitig_dict, dst_node)[:150]
-    full_seqs = [
-        left_ctx + (_materialize_node_path(list(cp), unitig_dict, out_edges) if cp else "") + right_ctx
-        for cp in cand_paths
-    ]
+    def _materialize_context_seq(cp: Tuple[NodeOri, ...]) -> str:
+        full_path = [src_node, *cp, dst_node]
+        src_len = len(unitig_dict[src_node[0]])
+        dst_len = len(unitig_dict[dst_node[0]])
+        raw_full = _materialize_node_path(full_path, unitig_dict, out_edges)
+        left_drop = max(0, src_len - 150)
+        right_drop = max(0, dst_len - 150)
+        end_idx = len(raw_full) - right_drop if right_drop > 0 else len(raw_full)
+        if end_idx > left_drop:
+            return raw_full[left_drop:end_idx]
+        return raw_full
+
+    full_seqs = [_materialize_context_seq(cp) for cp in cand_paths]
     llr_scores, raw_scores, used_var = _score_candidates_variant_llr(full_seqs, read_gap_seqs, k=15)
 
     if used_var:
@@ -950,8 +964,8 @@ def _racon_consensus_gap(
     filtered.sort(key=lambda s: abs(len(s) - med_len))
     template = filtered[0]
     if len(template) < 60:
-        # 极短间隙直接用逐位保守共识或模板，避免 racon 窗口过小报错
-        return template
+        # 极短间隙走多读段多数投票共识，严禁直接返回未经纠错的单条裸 ONT 模板读段
+        return _consensus_short_gap(filtered)
 
     mm2_cmd, mm2_wsl = resolve_tool_runner("minimap2")
     racon_cmd, racon_wsl = resolve_tool_runner("racon")
@@ -1063,15 +1077,14 @@ def _extract_gap_seqs_from_cache(
     return out_seqs
 
 
-def _locate_anchor_cut_left(left_buf: str, cons: str, max_flank: int = 600) -> int:
-    """在 cons 首部定位 left_buf 尾部精确结束切口（返回 cons 中应跳过的左侧翼前缀长度）。"""
+def _locate_anchor_cut_left_checked(left_buf: str, cons: str, max_flank: int = 600) -> Tuple[int, bool]:
+    """在 cons 首部定位 left_buf 尾部精确结束切口，返回 (跳过前缀长度, 是否成功锚定)。"""
     lw = min(len(left_buf), max_flank)
     cw = min(len(cons), max_flank)
     if lw >= 25 and cw >= 25:
         exact_l, _ = find_overlap_edlib(left_buf[-lw:], cons[:cw], min_overlap=25, max_divergence=0.0)
         if exact_l > 0:
-            return exact_l
-    # 半全局定位 left_buf 尾端锚点在 cons 首部的精确结束坐标（容忍 ONT 侧翼 SNP 与 Indel 长度伸缩）
+            return exact_l, True
     for probe_len in (min(len(left_buf), 120), min(len(left_buf), 60)):
         search_len = min(len(cons), max_flank)
         if probe_len >= 25 and search_len >= probe_len:
@@ -1081,26 +1094,28 @@ def _locate_anchor_cut_left(left_buf: str, cons: str, max_flank: int = 600) -> i
             raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
             locs = aln.get("locations") if isinstance(aln, dict) else None
             if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
-                # 取最后一个最接近间隙侧的合法结束点 + 1
-                return min(len(cons), int(locs[-1][1]) + 1)
+                return min(len(cons), int(locs[-1][1]) + 1), True
     if lw >= 25 and cw >= 25:
         cand_l, _ = find_overlap_edlib(left_buf[-lw:], cons[:cw], min_overlap=25, max_divergence=0.08)
         if cand_l > 0:
-            return cand_l
-    return 0
+            return cand_l, True
+    return 0, False
 
 
-def _locate_anchor_cut_right(cons: str, right_seq: str, max_flank: int = 600) -> Tuple[int, int]:
-    """
-    在 cons 尾部定位 right_seq 首部的起始切口，始终裁除 cons 右端含错 ONT 侧翼并 100% 保留 0-Indel right_seq。
-    返回: (cons_keep_end, right_skip_start=0)
-    """
+def _locate_anchor_cut_left(left_buf: str, cons: str, max_flank: int = 600) -> int:
+    """在 cons 首部定位 left_buf 尾部精确结束切口（返回 cons 中应跳过的左侧翼前缀长度）。"""
+    cut_l, _ok = _locate_anchor_cut_left_checked(left_buf, cons, max_flank=max_flank)
+    return cut_l
+
+
+def _locate_anchor_cut_right_checked(cons: str, right_seq: str, max_flank: int = 600) -> Tuple[int, int, bool]:
+    """在 cons 尾部定位 right_seq 首部起始切口，返回 (cons_keep_end, right_skip_start=0, 是否成功锚定)。"""
     cw = min(len(cons), max_flank)
     rw = min(len(right_seq), max_flank)
     if cw >= 25 and rw >= 25:
         exact_r, _ = find_overlap_edlib(cons[-cw:], right_seq[:rw], min_overlap=25, max_divergence=0.0)
         if exact_r > 0:
-            return max(0, len(cons) - exact_r), 0
+            return max(0, len(cons) - exact_r), 0, True
     for probe_len in (min(len(right_seq), 120), min(len(right_seq), 60)):
         search_len = min(len(cons), max_flank)
         if probe_len >= 25 and search_len >= probe_len:
@@ -1111,12 +1126,53 @@ def _locate_anchor_cut_right(cons: str, right_seq: str, max_flank: int = 600) ->
             raw_ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
             locs = aln.get("locations") if isinstance(aln, dict) else None
             if isinstance(raw_ed, int) and 0 <= raw_ed <= max_ed and locs:
-                return tail_off + int(locs[0][0]), 0
+                return tail_off + int(locs[0][0]), 0, True
     if cw >= 25 and rw >= 25:
         cand_r, _ = find_overlap_edlib(cons[-cw:], right_seq[:rw], min_overlap=25, max_divergence=0.08)
         if cand_r > 0:
-            return max(0, len(cons) - cand_r), 0
-    return len(cons), 0
+            return max(0, len(cons) - cand_r), 0, True
+    return len(cons), 0, False
+
+
+def _locate_anchor_cut_right(cons: str, right_seq: str, max_flank: int = 600) -> Tuple[int, int]:
+    """
+    在 cons 尾部定位 right_seq 首部的起始切口，始终裁除 cons 右端含错 ONT 侧翼并 100% 保留 0-Indel right_seq。
+    返回: (cons_keep_end, right_skip_start=0)
+    """
+    cons_end, ov_r, _ok = _locate_anchor_cut_right_checked(cons, right_seq, max_flank=max_flank)
+    return cons_end, ov_r
+
+
+def _try_stitch_cons_into_pair(
+    left_buf: str,
+    cons: str,
+    right_seq: str,
+    is_last: bool,
+    skip_last_anchor: bool,
+    already_trimmed: bool = False,
+) -> Optional[Tuple[str, int]]:
+    """严格检查双侧锚点后缝合共识序列；任一侧锚点失配时返回 None 防止未裁侧翼造成巨型插入。"""
+    if already_trimmed:
+        if is_last and skip_last_anchor:
+            return left_buf + cons, 0
+        return left_buf + cons + right_seq, 0
+    if not cons:
+        return None
+    ov_l, ok_l = _locate_anchor_cut_left_checked(left_buf, cons, max_flank=600)
+    cons_end, ov_r, ok_r = _locate_anchor_cut_right_checked(cons, right_seq, max_flank=600)
+    if not (ok_l and ok_r):
+        return None
+    if cons_end < ov_l:
+        est_ov = ov_l - cons_end
+        micro_st, micro_ov, _ = _stitch_pair_micro_overlap(left_buf, right_seq, est_overlap=est_ov)
+        if micro_st:
+            return (left_buf, micro_ov) if (is_last and skip_last_anchor) else (micro_st, 0)
+        body = ""
+    else:
+        body = cons[ov_l:cons_end]
+    if is_last and skip_last_anchor:
+        return left_buf + body, ov_r
+    return left_buf + body + right_seq[ov_r:], 0
 
 
 def _stitch_cons_into_pair(
@@ -1128,28 +1184,15 @@ def _stitch_cons_into_pair(
     already_trimmed: bool = False,
 ) -> Tuple[str, int]:
     """将侧翼锚定共识补洞序列与左右短读锚点精确对齐修剪边界后无缝缝合，消除硬接缝 Indel 与侧翼污染。"""
-    if already_trimmed:
-        if is_last and skip_last_anchor:
-            return left_buf + cons, 0
-        return left_buf + cons + right_seq, 0
-    ov_l = 0
-    cons_end = len(cons)
-    ov_r = 0
-    if cons:
-        ov_l = _locate_anchor_cut_left(left_buf, cons, max_flank=600)
-        cons_end, ov_r = _locate_anchor_cut_right(cons, right_seq, max_flank=600)
-    if cons_end < ov_l:
-        # 锚点在 cons 内交叠表明左右短读 unitig 实际存在微重叠，优先在双侧 0-Indel 短读间直接微重叠闭合
-        est_ov = ov_l - cons_end
-        micro_st, micro_ov, _ = _stitch_pair_micro_overlap(left_buf, right_seq, est_overlap=est_ov)
-        if micro_st:
-            return (left_buf, micro_ov) if (is_last and skip_last_anchor) else (micro_st, 0)
-        body = ""
-    else:
-        body = cons[ov_l:cons_end]
+    res = _try_stitch_cons_into_pair(
+        left_buf, cons, right_seq, is_last, skip_last_anchor, already_trimmed=already_trimmed
+    )
+    if res is not None:
+        return res
+    n_pad = "N" * 20
     if is_last and skip_last_anchor:
-        return left_buf + body, ov_r
-    return left_buf + body + right_seq[ov_r:], 0
+        return left_buf + n_pad, 0
+    return left_buf + n_pad + right_seq, 0
 
 
 def _expand_edge_chain(
@@ -1278,10 +1321,12 @@ def _append_gap_hop(
         sub_seqs, cur_est_gap, threads, stats, enable_racon, left_anchor=cur_buf, right_anchor=seq_b
     )
     if cons is not None:
-        joined, dst_trim_c = _stitch_cons_into_pair(
+        stitched_cons = _try_stitch_cons_into_pair(
             cur_buf, cons, seq_b, is_last, skip_last_anchor, already_trimmed=is_trimmed
         )
-        return joined, (dst_trim_c if (is_last and skip_last_anchor) else 0), False
+        if stitched_cons is not None:
+            joined, dst_trim_c = stitched_cons
+            return joined, (dst_trim_c if (is_last and skip_last_anchor) else 0), False
 
     micro_fb, micro_fb_ov, _ = _stitch_pair_micro_overlap(cur_buf, seq_b, est_overlap=0)
     if micro_fb:
@@ -1363,17 +1408,7 @@ def _select_edge_with_consensus(
         )
         subgap_failed = subgap_failed or failed_hop
 
-    if subgap_failed and len(expanded_chain) > 2 and enable_racon and len(edge_gap_seqs) >= 3:
-        if round(median(len(s) for s in edge_gap_seqs)) >= 40:
-            full_cons = _racon_consensus_gap(edge_gap_seqs, threads=threads)
-            if full_cons:
-                src_seq = _oriented_seq(unitig_dict, src)
-                dst_seq = _oriented_seq(unitig_dict, dst)
-                joined, dst_trim_f = _stitch_cons_into_pair(src_seq, full_cons, dst_seq, skip_last_anchor, skip_last_anchor)
-                stats["racon_consensus_gaps_filled"] += 1
-                mid_out = joined[len(src_seq):] if skip_first_anchor else joined
-                return mid_out, all_reused, dst_trim_f
-
+    # 严禁在多跳短读 repeat 链（len(expanded_chain) > 2）因局部单缝失败时用 ONT 共识整段覆写 0-Indel 短读链
     if subgap_failed:
         stats["honest_n_gaps_left"] += 1
 
@@ -1529,6 +1564,14 @@ def _build_repeat_and_unique_sets(
     independent_circular: Set[str] = set()
     unique_nodes: Set[str] = set()
 
+    rec_by_name_all: Dict[str, Dict[str, Any]] = {rec_i["name"]: rec_i for rec_i in records}
+
+    def _node_depth(nm: str) -> float:
+        ri = rec_by_name_all.get(nm)
+        if ri is None:
+            return 0.0
+        return float(ri["sr_depth"]) if (ri["sr_depth"] is not None and ri["sr_depth"] > 0) else float(ont_depth.get(nm, 0.0))
+
     for r in records:
         name = r["name"]
         length = r["length"]
@@ -1577,10 +1620,32 @@ def _build_repeat_and_unique_sets(
             ):
                 high_depth = True
 
+        # Kirchhoff 双侧流守恒识别大型共享重复节点（如 host 40x + phage_c 25x = 65x 共享 25 kb 前噬菌体）
+        kirchhoff_repeat = False
+        if (dbg_out_max >= 2 and dbg_in_max >= 2) or (lr_out_max >= 2 and lr_in_max >= 2):
+            in_nbrs = {
+                nb[0] for s in ("+", "-") for nb in in_edges.get((name, s), {}) if nb[0] != name
+            } | {
+                nb[0] for s in ("+", "-") for nb in read_in_adj.get((name, s), set()) if nb[0] != name
+            }
+            out_nbrs = {
+                nb[0] for s in ("+", "-") for nb in out_edges.get((name, s), {}) if nb[0] != name
+            } | {
+                nb[0] for s in ("+", "-") for nb in read_pair_adj.get((name, s), set()) if nb[0] != name
+            }
+            in_depths = [_node_depth(nb) for nb in in_nbrs if _node_depth(nb) > 0.0]
+            out_depths = [_node_depth(nb) for nb in out_nbrs if _node_depth(nb) > 0.0]
+            if len(in_depths) >= 2 and len(out_depths) >= 2 and depth > 0.0:
+                sum_in = sum(in_depths)
+                sum_out = sum(out_depths)
+                max_nbr = max(max(in_depths), max(out_depths))
+                if depth >= 0.70 * min(sum_in, sum_out) and depth >= 1.30 * max_nbr:
+                    kirchhoff_repeat = True
+
         # 高深度孤立长 unitig（>=20kb 且无 dBG/LR 双向分叉）不因高深度误判为 repeat
-        if high_depth and length >= 20000 and not dbg_branch and not lr_branch:
+        if high_depth and length >= 20000 and not dbg_branch and not lr_branch and not kirchhoff_repeat:
             high_depth = False
-        if high_depth or (dbg_branch and length <= 15000) or (lr_branch and length <= 12000 and depth >= 1.35 * base_depth):
+        if kirchhoff_repeat or high_depth or (dbg_branch and length <= 15000) or (lr_branch and length <= 12000 and depth >= 1.35 * base_depth):
             repeat_nodes.add(name)
         else:
             unique_nodes.add(name)
@@ -1643,7 +1708,28 @@ def _map_and_parse_unitig_paf(
                     unitig_stats[t_name]["mapped_bases"] += aln_len
                     unitig_stats[t_name]["read_count"] += 1
                     unitig_stats[t_name]["length"] = t_len
-                    has_cigar = any(tok.startswith("cg:Z:") for tok in parts[12:])
+                    has_cigar = False
+                    tp_tag = ""
+                    as_score = 0
+                    dv_val = -1.0
+                    for tok in parts[12:]:
+                        if tok.startswith("cg:Z:"):
+                            has_cigar = True
+                        elif tok.startswith("tp:A:"):
+                            tp_tag = tok[5:]
+                        elif tok.startswith("AS:i:"):
+                            try:
+                                as_score = int(tok[5:])
+                            except ValueError:
+                                as_score = 0
+                        elif tok.startswith("dv:f:"):
+                            try:
+                                dv_val = float(tok[5:])
+                            except ValueError:
+                                dv_val = -1.0
+                    # 过滤 minimap2 次级比对，杜绝低相似旁系/亚株串扰
+                    if tp_tag == "S":
+                        continue
                     min_ident = 0.80 if has_cigar else 0.55
                     min_ident_edge = 0.85 if has_cigar else 0.60
                     ident = nmatch / max(1, aln_len)
@@ -1665,6 +1751,7 @@ def _map_and_parse_unitig_paf(
                             "q_st": q_st, "q_en": q_en, "q_len": q_len,
                             "target": t_name, "strand": strand, "t_len": t_len,
                             "t_st": t_st, "t_en": t_en, "nmatch": nmatch, "aln_len": aln_len, "mapq": mapq,
+                            "is_primary": tp_tag != "S", "as_score": as_score, "dv": dv_val,
                         })
     finally:
         shutil.rmtree(host_tmp_dir, ignore_errors=True)
@@ -1732,8 +1819,40 @@ def _anchored_gap_slice(
     return (anc_st, anc_en)
 
 
+def _is_bridge_depth_compatible(
+    src: NodeOri,
+    dst: NodeOri,
+    sup: int,
+    unitig_meta: Optional[Dict[str, Dict[str, Any]]],
+    out_edges: Optional[Dict[NodeOri, Dict[NodeOri, int]]],
+) -> bool:
+    """防止无 dBG 边且支持度偏低 (<5) 的跨丰度误桥接（如 A1 40x <-> A2 15x 或 B 6x）。"""
+    if sup >= 5 or unitig_meta is None:
+        return True
+    if out_edges is not None and dst in out_edges.get(src, {}):
+        return True
+    ra = unitig_meta.get(src[0])
+    rb = unitig_meta.get(dst[0])
+    if not ra or not rb:
+        return True
+    if int(ra.get("length", 0)) < 3000 or int(rb.get("length", 0)) < 3000:
+        return True
+    da = float(ra.get("sr_depth") or 0.0)
+    db = float(rb.get("sr_depth") or 0.0)
+    if da <= 0.0 or db <= 0.0:
+        return True
+    return (max(da, db) / min(da, db)) < 2.2
+
+
 def _solve_hybrid_bridges(
-    clean_chains, unique_nodes, repeat_nodes, independent_circular, circular_spanning_reads, unitig_dict
+    clean_chains,
+    unique_nodes,
+    repeat_nodes,
+    independent_circular,
+    circular_spanning_reads,
+    unitig_dict,
+    unitig_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+    out_edges: Optional[Dict[NodeOri, Dict[NodeOri, int]]] = None,
 ):
     def _collect_transitions():
         t_reads: Dict[NodeOri, Dict[NodeOri, Set[str]]] = defaultdict(lambda: defaultdict(set))
@@ -1790,6 +1909,11 @@ def _solve_hybrid_bridges(
         transition_midpaths, transition_gaps, transition_gap_slices, transitions = _collect_transitions()
 
     selected_bridges = select_reciprocal_bridges(transitions, min_support=3, dominance_ratio=2.0)
+    selected_bridges = {
+        src: dst
+        for src, dst in selected_bridges.items()
+        if _is_bridge_depth_compatible(src, dst, transitions.get(src, {}).get(dst, 0), unitig_meta, out_edges)
+    }
     for _prune_round in range(6):
         locked_out = {src: transitions.get(src, {}).get(dst, 0) for src, dst in selected_bridges.items()}
         locked_in = {dst: transitions.get(src, {}).get(dst, 0) for src, dst in selected_bridges.items()}
@@ -1833,7 +1957,7 @@ def _solve_hybrid_bridges(
         other_in = [dm.get(dst, 0) for s, dm in transitions.items() if s != src and dm.get(dst, 0) >= 2]
         out_clear = (not other_out) or (sup >= 2.5 * max(other_out))
         in_clear = (not other_in) or (sup >= 2.5 * max(other_in))
-        if out_clear and in_clear:
+        if out_clear and in_clear and _is_bridge_depth_compatible(src, dst, sup, unitig_meta, out_edges):
             selected_bridges[src] = dst
             used_in_sel.add(dst)
             rc_src, rc_dst = _rc_node(dst), _rc_node(src)
@@ -2264,7 +2388,7 @@ def _resolve_gfa_orig_names(unitigs_fa: str, gfa_records: List[Dict[str, Any]]) 
 
 
 def _try_load_gfa_graph(unitigs_fa: str, prefer_full_unitigs: bool):
-    """尝试加载同目录含真实 L 边的 assembly.gfa；无 L 边时记录日志并交由调用方回退。"""
+    """尝试加载同目录含真实 L 边的 assembly.gfa，并融合补救 assembly.fasta 中独有的低-k 伴生 contig。"""
     if not prefer_full_unitigs:
         return None
     gfa_path = os.path.join(os.path.dirname(os.path.abspath(unitigs_fa)), "assembly.gfa")
@@ -2273,6 +2397,33 @@ def _try_load_gfa_graph(unitigs_fa: str, prefer_full_unitigs: bool):
     gfa_records, gfa_out, gfa_in, gfa_k = _load_hybrid_gfa(gfa_path)
     if gfa_records and (gfa_out or gfa_in):
         orig_names = _resolve_gfa_orig_names(unitigs_fa, gfa_records)
+        # 融合 ExSpander 后 assembly.fasta 中独有的 >=1 kb 序列（如低-k 补救的 6x 伴生菌 contig）
+        orig_recs = _read_fasta_with_meta(unitigs_fa)
+        long_orig_cands = [r for r in orig_recs if r["length"] >= 1000]
+        if long_orig_cands:
+            k_val = 21
+            gfa_kmers: Set[str] = set()
+            for gr in gfa_records:
+                gseq = gr["sequence"]
+                if len(gseq) < k_val:
+                    continue
+                for i in range(0, len(gseq) - k_val + 1):
+                    gfa_kmers.add(gseq[i : i + k_val])
+                rc_g = reverse_complement(gseq)
+                for i in range(0, len(rc_g) - k_val + 1):
+                    gfa_kmers.add(rc_g[i : i + k_val])
+            existing_names = {r["name"] for r in gfa_records}
+            for orec in long_orig_cands:
+                frac = _compute_covered_fraction_kmer(orec["sequence"], gfa_kmers, k=k_val)
+                if frac < 0.50:
+                    add_name = orec["name"]
+                    if add_name in existing_names:
+                        add_name = f"rescued_{add_name}"
+                    existing_names.add(add_name)
+                    new_rec = dict(orec)
+                    new_rec["name"] = add_name
+                    gfa_records.append(new_rec)
+                    orig_names.add(add_name)
         gfa_tmp_dir = tempfile.mkdtemp(prefix="ngcs_gfa_fa_")
         active_fa = os.path.join(gfa_tmp_dir, "gfa_nodes.fasta")
         _write_gfa_nodes_fasta(active_fa, gfa_records)
@@ -2354,7 +2505,10 @@ def assemble_hybrid_from_unitigs(
     (
         selected_bridges, reverse_bridges, transition_midpaths, transition_gaps,
         transition_gap_slices, transitions, promoted_repeats,
-    ) = _solve_hybrid_bridges(clean_chains, unique_nodes, repeat_nodes, independent_circular, circular_spanning_reads, unitig_dict)
+    ) = _solve_hybrid_bridges(
+        clean_chains, unique_nodes, repeat_nodes, independent_circular, circular_spanning_reads, unitig_dict,
+        unitig_meta=unitig_meta, out_edges=out_edges,
+    )
     stage_timings["graph_bridging_s"] = round(time.time() - t_parse, 3)
 
     t_walk = time.time()
@@ -2533,7 +2687,7 @@ def _parse_unitig_header_lens_depths(unitigs_fa: str) -> List[Tuple[int, float]]
                 if s.startswith(">"):
                     if cur_hdr:
                         m_len = re.search(r"(?:length|len)=([0-9]+)", cur_hdr)
-                        m_dep = re.search(r"(?:depth|dp)=([0-9.]+)", cur_hdr)
+                        m_dep = re.search(r"(?:depth|dp|cov)=([0-9.]+)", cur_hdr)
                         u_len = int(m_len.group(1)) if m_len else cur_seq_len
                         u_dep = float(m_dep.group(1)) if m_dep else 0.0
                         if u_len > 0 and u_dep > 0.0:
@@ -2544,7 +2698,7 @@ def _parse_unitig_header_lens_depths(unitigs_fa: str) -> List[Tuple[int, float]]
                     cur_seq_len += len(s)
             if cur_hdr:
                 m_len = re.search(r"(?:length|len)=([0-9]+)", cur_hdr)
-                m_dep = re.search(r"(?:depth|dp)=([0-9.]+)", cur_hdr)
+                m_dep = re.search(r"(?:depth|dp|cov)=([0-9.]+)", cur_hdr)
                 u_len = int(m_len.group(1)) if m_len else cur_seq_len
                 u_dep = float(m_dep.group(1)) if m_dep else 0.0
                 if u_len > 0 and u_dep > 0.0:
@@ -2583,6 +2737,11 @@ def select_hybrid_strategy(
             [(u_len, u_dep) for u_len, u_dep in ld_items if u_len >= 20000 and u_dep > 0.0],
             key=lambda x: x[1],
         )
+        if len(large) < 2:
+            large = sorted(
+                [(u_len, u_dep) for u_len, u_dep in ld_items if u_len >= 5000 and u_dep > 0.0],
+                key=lambda x: x[1],
+            )
         if len(large) >= 2:
             tot_large_bp = sum(u_len for u_len, _ in large)
             acc_bp = 0

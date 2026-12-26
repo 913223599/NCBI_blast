@@ -643,12 +643,13 @@ def _resolve_dtr_tail_trim(
     *,
     dtr_len: int = 0,
     dtr_overhang_bp: int = 0,
+    dtr_head_overhang_bp: int = 0,
     dtr_tail_trim_bp: int = 0,
 ) -> int:
     """统一计算安全的尾部 DTR 精确裁剪长度，兼容精确 DTR 与含 indel/悬垂的近似 DTR。"""
     if dtr_tail_trim_bp >= 20 and dtr_tail_trim_bp < seq_len // 2:
         return dtr_tail_trim_bp
-    combined = dtr_len + max(0, dtr_overhang_bp)
+    combined = dtr_len + max(0, dtr_overhang_bp) + max(0, dtr_head_overhang_bp)
     if dtr_len >= 20 and combined < seq_len // 2:
         return combined
     if 20 <= dtr_len < seq_len // 2:
@@ -670,16 +671,18 @@ def verify_circularity_by_reads(
     *,
     dtr_len: int = 0,
     dtr_overhang_bp: int = 0,
+    dtr_head_overhang_bp: int = 0,
     dtr_tail_trim_bp: int = 0,
     threads: int = 0,
     prefer_minimap2: bool = True,
 ) -> Dict[str, Any]:
-    """通过跨接断裂点读段和双端反向跨越对验证环化闭合，并计算去冗余核心长度。"""
+    """通过越过整段末端重复的跨断点读段与双端反向跨越对验证环化闭合。"""
     clean_seq = (contig_seq or "").strip().upper()
     trimmed = _resolve_dtr_tail_trim(
         len(clean_seq),
         dtr_len=dtr_len,
         dtr_overhang_bp=dtr_overhang_bp,
+        dtr_head_overhang_bp=dtr_head_overhang_bp,
         dtr_tail_trim_bp=dtr_tail_trim_bp,
     )
     core_seq = _trim_dtr_tail(clean_seq, trimmed)
@@ -697,12 +700,19 @@ def verify_circularity_by_reads(
         }
 
     flank = min(1000, core_len // 3)
-    junction_seq = core_seq[core_len - flank :] + core_seq[:flank]
-    junction_break = flank
-    overhang = 20
+    # 存在末端 DTR 时，物理线性分子已天然携带 Body|DTR 交界；
+    # 必须检验读段同时越过 Body 尾端与整段 DTR 进入左端 Body，才能证实真实环化。
+    junc_right_need = min(core_len // 2, trimmed + flank) if trimmed >= 20 else flank
+    junction_seq = core_seq[core_len - flank :] + core_seq[:junc_right_need]
+    junc_left_cut = flank - 20
+    junc_right_cut = (flank + trimmed + 20) if trimmed >= 20 else (flank + 20)
+    body_start = trimmed if (trimmed >= 20 and trimmed < core_len // 3) else 0
 
     spanning_reads = 0
     spanning_pairs = 0
+    direct_span_ids: set[str] = set()
+    junc_bd_plus_ids: set[str] = set()
+    bd_right_cut = flank + 20
     method = "kmer_builtin"
 
     safe_threads = get_safe_cpu_budget(requested=threads, reserve_cores=2)
@@ -738,17 +748,25 @@ def verify_circularity_by_reads(
                     core_alns.extend(alns_cl)
             if mm2_ok:
                 method = "minimap2"
-                for _qname, _qlen, _strand, ts, te, _tname in junc_alns:
-                    if ts <= junction_break - overhang and te >= junction_break + overhang:
+                for qname, _qlen, strand, ts, te, _tname in junc_alns:
+                    if ts <= junc_left_cut and te >= junc_right_cut:
                         spanning_reads += 1
+                        direct_span_ids.add(qname)
+                    elif trimmed >= 20 and strand == "+" and ts <= junc_left_cut and te >= bd_right_cut:
+                        junc_bd_plus_ids.add(qname)
                 per_pair_hits: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
                 for qname, _qlen, strand, ts, te, _tname in core_alns:
                     per_pair_hits[qname].append((strand, ts, te))
-                for hits in per_pair_hits.values():
+                for qname, hits in per_pair_hits.items():
                     has_tail_plus = any(s == "+" and te >= core_len - 1000 for s, _ts, te in hits)
-                    has_head_minus = any(s == "-" and ts <= 1000 for s, ts, _te in hits)
-                    if has_tail_plus and has_head_minus:
+                    has_head_minus = any(
+                        s == "-" and ts >= body_start and ts <= body_start + 1000
+                        for s, ts, _te in hits
+                    )
+                    if (has_tail_plus or qname in junc_bd_plus_ids) and has_head_minus:
                         spanning_pairs += 1
+                        if qname in junc_bd_plus_ids and qname not in direct_span_ids:
+                            spanning_reads += 1
             else:
                 use_mm2 = False
 
@@ -761,19 +779,27 @@ def verify_circularity_by_reads(
         for rid, seq in (*sr1, *sr2, *lr):
             m_junc = _match_read_against_seq(seq, junction_seq, junc_idx, k=19)
             if m_junc is not None:
-                _, js, je = m_junc
-                if js <= junction_break - overhang and je >= junction_break + overhang:
+                j_strand, js, je = m_junc
+                if js <= junc_left_cut and je >= junc_right_cut:
                     spanning_reads += 1
+                    direct_span_ids.add(rid)
                     continue
+                if trimmed >= 20 and j_strand == "+" and js <= junc_left_cut and je >= bd_right_cut:
+                    junc_bd_plus_ids.add(rid)
             m_core = _match_read_against_seq(seq, core_seq, core_idx, k=19)
             if m_core is not None:
                 pair_core_pos[rid].append(m_core)
 
-        for hits in pair_core_pos.values():
+        for rid, hits in pair_core_pos.items():
             has_tail_plus = any(s == "+" and te >= core_len - 1000 for s, _ts, te in hits)
-            has_head_minus = any(s == "-" and ts <= 1000 for s, ts, _te in hits)
-            if has_tail_plus and has_head_minus:
+            has_head_minus = any(
+                s == "-" and ts >= body_start and ts <= body_start + 1000
+                for s, ts, _te in hits
+            )
+            if (has_tail_plus or rid in junc_bd_plus_ids) and has_head_minus:
                 spanning_pairs += 1
+                if rid in junc_bd_plus_ids and rid not in direct_span_ids:
+                    spanning_reads += 1
 
     # 存在测序读段输入时，禁止在零跨断点支持下仅凭 DTR 强判环化闭环
     verified = (
@@ -1048,14 +1074,22 @@ def infer_packaging_strategy(
     eval_seq = _trim_dtr_tail(clean_seq, cand_trim) if _is_approx_dtr_tail(clean_seq, cand_trim) else clean_seq
     eval_n = len(eval_seq)
 
-    fwd_starts, rev_starts, cov, mapped_reads = _collect_packaging_signals(
-        eval_seq,
+    # 中点循环旋转参考后再回帖，使原位于线形边界 0 与 L-1 的 DTR/cos 末端移至参考中段，
+    # 防止负链 5' 起始峰与 DTR 2x 覆盖平台被参考边界截断归零。
+    rot_shift = eval_n // 2
+    rot_seq = eval_seq[rot_shift:] + eval_seq[:rot_shift]
+    rot_fwd, rot_rev, rot_cov, mapped_reads = _collect_packaging_signals(
+        rot_seq,
         r1,
         r2,
         long_reads,
         threads=threads,
         prefer_minimap2=prefer_minimap2,
     )
+    tail_len = eval_n - rot_shift
+    fwd_starts = rot_fwd[tail_len:] + rot_fwd[:tail_len]
+    rev_starts = rot_rev[tail_len:] + rot_rev[:tail_len]
+    cov = rot_cov[tail_len:] + rot_cov[:tail_len]
 
     if mapped_reads < 10:
         rationale = (
@@ -1558,13 +1592,13 @@ def reorient_genome_to_terl(
                             "dtr_trimmed_bp": trim_map.get(cid, 0),
                         })
                     else:
-                        core, trim_bp = _get_trimmed_core(cid, seq)
-                        out_records.append((full_header, core))
+                        # 未证实环化的线性 contig 原样输出完整序列，不得擅自裁尾物理 DTR
+                        out_records.append((full_header, seq))
                         details.append({
                             "contig": cid,
                             "rotated": False,
                             "reason": "non_circular",
-                            "dtr_trimmed_bp": trim_bp,
+                            "dtr_trimmed_bp": 0,
                         })
                 tmp_out = output_fasta.with_name(f"{output_fasta.name}.tmp.{os.getpid()}")
                 tmp_out.write_text(_format_fasta(out_records), encoding="utf-8")
@@ -1584,8 +1618,8 @@ def reorient_genome_to_terl(
         is_circ = circular_flags.get(cid, False)
 
         if not is_circ:
-            out_records.append((full_header, core))
-            details.append({"contig": cid, "rotated": False, "reason": "non_circular"})
+            out_records.append((full_header, seq))
+            details.append({"contig": cid, "rotated": False, "reason": "non_circular", "dtr_trimmed_bp": 0})
             continue
 
         terl = locate_terl_start(core, project_root=project_root, threads=threads, circular=True)
@@ -1614,7 +1648,13 @@ def reorient_genome_to_terl(
             })
             continue
 
-        pkg_dict = packaging_by_contig.get(cid) or packaging_info or {}
+        # 多 contig 传入 packaging_by_contig 时严格按 contig 隔离，禁止串用主 contig 包装信息
+        if packaging_by_contig:
+            pkg_dict = packaging_by_contig.get(cid) or {}
+        elif len(records) == 1:
+            pkg_dict = packaging_info or {}
+        else:
+            pkg_dict = {}
         pkg_strategy = pkg_dict.get("strategy")
         fwd_peak = pkg_dict.get("fwd_peak_pos")
         rev_peak = pkg_dict.get("rev_peak_pos")
@@ -1626,9 +1666,9 @@ def reorient_genome_to_terl(
             and 0 <= rev_peak < len(core)
             and (fwd_peak is None or tau_rev > tau_fwd)
         )
-        if use_rev_peak:
+        if use_rev_peak and isinstance(rev_peak, int):
             rc_core = _rev_comp(core)
-            rc_start = (len(core) - 1 - int(rev_peak)) % len(core)
+            rc_start = (len(core) - 1 - rev_peak) % len(core)
             rotated_seq = rc_core[rc_start:] + rc_core[:rc_start]
             out_records.append((f"{full_header} reoriented=packaging_rev_peak_{rev_peak}", rotated_seq))
             rotated_count += 1
@@ -1637,7 +1677,7 @@ def reorient_genome_to_terl(
                 "rotated": True,
                 "method": "packaging_peak",
                 "strand": "-",
-                "offset_bp": int(rev_peak),
+                "offset_bp": rev_peak,
                 "dtr_trimmed_bp": dtr_trim,
             })
             continue

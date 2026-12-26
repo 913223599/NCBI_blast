@@ -682,6 +682,21 @@ public:
     bool next_seq(std::string& seq_out) {
         return next_seq_with_qual(seq_out, tmp_qual_);
     }
+
+    // Read full 4-line FASTQ record (header line, sequence, quality); returns false on EOF.
+    bool next_record(std::string& hdr_out, std::string& seq_out, std::string& qual_out) {
+        while (read_line(hdr_out)) {
+            if (hdr_out.empty()) continue;
+            if (!read_line(seq_out)) return false;
+            if (!skip_line()) {
+                qual_out.clear();
+                return (hdr_out[0] == '@' || hdr_out[0] == '>');
+            }
+            if (!read_line(qual_out)) qual_out.clear();
+            return true;
+        }
+        return false;
+    }
 };
 
 struct ReadLengthStats {
@@ -1923,15 +1938,12 @@ inline SnrEstimate estimate_spectral_snr_valley(
             est.min_cov = 2;
         }
     } else {
-        // Metagenome: raise to 3..4 when valley is genuinely deep (prevents high-depth valley>4 inversion back to 2)
-        if (est.has_clear_valley && est.main_peak >= 25 && best_v_bin > 0 && main_bin > 0) {
-            double v_for_ratio = ratio_curve[best_v_bin];
-            double m_for_ratio = main_val;
-            if (v_for_ratio < 0.05 * m_for_ratio) {
-                est.min_cov = std::clamp<uint32_t>(static_cast<uint32_t>(est.valley), 2u, 4u);
-            } else {
-                est.min_cov = 2u;
-            }
+        // Metagenome: protect low-abundance companions (e.g. 6x) by defaulting to min_cov=2;
+        // only raise up to 4 when the main peak is deep enough to produce a 2x-3x sequencing-error
+        // cloud (main_peak >= 120 -> lambda_err >= 0.2 at ~0.5% error) and the valley is deep (<5% of main).
+        if (est.has_clear_valley && est.main_peak >= 120 && best_v_bin > 0 && main_bin > 0 && main_val > 0.0 &&
+            ratio_curve[best_v_bin] < 0.05 * main_val) {
+            est.min_cov = std::clamp<uint32_t>(static_cast<uint32_t>(est.valley), 2u, 4u);
         } else {
             est.min_cov = 2u;
         }
@@ -3663,7 +3675,9 @@ public:
                     if (valley_cov >= 15u && best_v < 2u) continue;
                 } else {
                     if (!compat_pair) continue;
-                    if (cov_end < valley_cov && best_v < 2u) continue;
+                    // In metagenome mode, compatible low-coverage dead-end pairs (e.g. 6x companion)
+                    // naturally have 1x gaps with best_v == 1; only require >=2 votes on higher-depth backbones.
+                    if (cov_end >= valley_cov && best_v < 2u) continue;
                 }
             }
             // Reject extreme asymmetric error-tip-to-backbone junctions
@@ -4852,7 +4866,7 @@ public:
             // they are at least moderate coverage relative to the component median.
             double ref_cov = max_sib_cov;
             double eff_tip_ratio = (!is_meta && ref_cov < 6.0) ? 0.30 : tip_ratio;
-            bool is_err_tip = (c <= 1.5) || (c <= 2.1 && ref_cov >= 5.0);
+            bool is_err_tip = is_meta ? (c <= 1.2) : ((c <= 1.5) || (c <= 2.1 && ref_cov >= 5.0));
             bool is_low_ratio_tip = (ref_cov > 0.0 && c < eff_tip_ratio * ref_cov);
             bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 2.5 * local_med && c >= 0.50 * local_med && c >= 5.0);
             if (is_err_tip || (is_low_ratio_tip && !matches_real_comp)) {
@@ -6994,9 +7008,11 @@ inline size_t inject_prior_graph(
 
                     auto emit_seam = [&](OrientNode end_n, int hops, double path_min_cov) {
                         if (seam.size() < static_cast<size_t>(k)) return;
-                        // Canonical orientation deduplication between forward and mirror paths
-                        OrientNode end_rc = end_n.rc();
-                        if (end_rc.u < a.u || (end_rc.u == a.u && end_rc.dir < a.dir)) return;
+                        // Canonical orientation deduplication only for symmetric 1-hop seams
+                        if (hops == 1) {
+                            OrientNode end_rc = end_n.rc();
+                            if (end_rc.u < a.u || (end_rc.u == a.u && end_rc.dir < a.dir)) return;
+                        }
 
                         const bool strict_check = (hops > 1) || is_bifurc_first;
                         if (strict_check) {
@@ -7008,7 +7024,7 @@ inline size_t inject_prior_graph(
                                 return;
                             }
                         }
-                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), true, false);
+                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), strict_check, false);
                     };
 
                     std::function<void(OrientNode, int, size_t, double)> dfs =

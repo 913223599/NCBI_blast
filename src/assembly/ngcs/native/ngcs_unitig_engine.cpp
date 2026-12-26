@@ -601,6 +601,9 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string_view(argv[1]) == "--polypolish-sam") {
         return ngcs_v2::run_polypolish_sam_cli(argc, argv);
     }
+    if (argc >= 2 && std::string_view(argv[1]) == "--filter-fastq-regions") {
+        return ngcs_v2::run_filter_fastq_regions_cli(argc, argv);
+    }
     bool scaffold_gaps = false;
     std::string out_scaffolds;
     std::vector<std::string> pos_args;
@@ -840,9 +843,10 @@ int main(int argc, char** argv) {
             prev_k = k;
             prev_main_peak = ts.snr.main_peak;
             prev_min_cov = static_cast<double>(ts.snr.min_cov);
-            // Retain high-confidence long unitigs across all prior tiers (len >= 500, cov >= 5.0)
+            // Retain high-confidence long unitigs across all prior tiers by unified physical depth (>= 4.0x)
             for (const auto& u : prev_unitigs) {
-                if (u.active && u.seq.size() >= 500 && u.cov >= 5.0) {
+                if (u.active && u.seq.size() >= 500 &&
+                    kmer_cov_to_phys_depth(u.cov, rstats.mean_len, k) >= 4.0) {
                     historical_long_priors.push_back(PriorUnitig{u, k});
                 }
             }
@@ -876,18 +880,20 @@ int main(int argc, char** argv) {
         final_ins = rps.ins;
 
         std::cout << "[Stage] Dead-end local gap bridging...\n" << std::flush;
-        {
+        // Up to 2 dead-end bridging rounds with incremental ReadPathStore refresh between rounds
+        // so round 2 sees newly contracted bridge nodes and updated end coordinates.
+        for (int de_rd = 0; de_rd < 2; ++de_rd) {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
-            deadend_bridges = DeadEndLocalAssembler::bridge_dead_ends(
+            size_t round_bridges = DeadEndLocalAssembler::bridge_dead_ends(
                 final_graph, rps, pool.loaded ? &pool : nullptr, threads, mode
             );
-            if (deadend_bridges > 0) {
-                final_graph.contract_linear_paths();
-                rps.incremental_rebuild(
-                    final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
-                );
-                final_ins = rps.ins;
-            }
+            deadend_bridges += round_bridges;
+            if (round_bridges == 0u) break;
+            final_graph.contract_linear_paths();
+            rps.incremental_rebuild(
+                final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+            );
+            final_ins = rps.ins;
         }
 
         // Pre-phasing low-depth error micro-bubble cleanup clears noise before haplotype phasing

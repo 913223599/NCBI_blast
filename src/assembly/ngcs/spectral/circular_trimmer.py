@@ -131,7 +131,7 @@ def _trim_kmer_monomer(
     min_overhang: int,
     max_divergence: float,
 ) -> Tuple[str, bool, int]:
-    """基于 K-mer 频度谱探测基元多聚体单体周期并校验全长周期性。"""
+    """基于 K-mer 频度谱探测基元多聚体单体周期并严格校验全长周期性（防前端串联重复腰斩基因组）。"""
     L = len(seq)
     if L < min_period * 2:
         return seq, False, 0
@@ -141,18 +141,35 @@ def _trim_kmer_monomer(
     if p_kmer <= 0 or p_kmer > L - min_overhang:
         return seq, False, 0
     cand_sub = seq[:p_kmer]
+    cand_rc = reverse_complement(cand_sub)
     is_valid = False
     if p_kmer <= L // 2:
-        next_chunk = seq[p_kmer : 2 * p_kmer]
         max_ed_p = max(4, int(p_kmer * max(max_divergence, 0.08)))
-        ed_pf = _extract_edit_distance(edlib.align(cand_sub, next_chunk, mode='NW', task='distance', k=max_ed_p))
-        if ed_pf != -1 and ed_pf <= max_ed_p:
-            is_valid = True
-        else:
-            ed_pr = _extract_edit_distance(
-                edlib.align(cand_sub, reverse_complement(next_chunk), mode='NW', task='distance', k=max_ed_p)
-            )
-            is_valid = ed_pr != -1 and ed_pr <= max_ed_p
+        n_full = L // p_kmer
+        is_valid = True
+        for m in range(1, n_full):
+            chunk = seq[m * p_kmer : (m + 1) * p_kmer]
+            ed_pf = _extract_edit_distance(edlib.align(cand_sub, chunk, mode='NW', task='distance', k=max_ed_p))
+            if ed_pf != -1 and ed_pf <= max_ed_p:
+                continue
+            ed_pr = _extract_edit_distance(edlib.align(cand_rc, chunk, mode='NW', task='distance', k=max_ed_p))
+            if ed_pr == -1 or ed_pr > max_ed_p:
+                is_valid = False
+                break
+        if is_valid:
+            rem = L % p_kmer
+            if rem >= min_overhang:
+                tail_rem = seq[n_full * p_kmer :]
+                max_ed_rem = max(2, int(rem * max(max_divergence, 0.08)))
+                ed_rf = _extract_edit_distance(
+                    edlib.align(cand_sub[:rem], tail_rem, mode='NW', task='distance', k=max_ed_rem)
+                )
+                if ed_rf == -1 or ed_rf > max_ed_rem:
+                    ed_rr = _extract_edit_distance(
+                        edlib.align(cand_rc[:rem], tail_rem, mode='NW', task='distance', k=max_ed_rem)
+                    )
+                    if ed_rr == -1 or ed_rr > max_ed_rem:
+                        is_valid = False
     else:
         ovlp = L - p_kmer
         max_ed_ovlp = max(2, int(ovlp * max_divergence))
@@ -256,7 +273,7 @@ def trim_circular_wrap(
         inner_trimmed, inner_circ, inner_p = trim_circular_wrap(
             seq_fb, min_period=min_period, min_overhang=min_overhang, max_divergence=max_divergence
         )
-        return (inner_trimmed, True, inner_p) if inner_circ else (seq_fb, True, cut_p)
+        return (inner_trimmed, True, inner_p) if inner_circ else (seq_fb, False, cut_p)
 
     trimmed, is_circ, period = _trim_direct_overhangs(seq, min_period, min_overhang, max_divergence)
     if is_circ:

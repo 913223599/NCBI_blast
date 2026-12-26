@@ -458,3 +458,229 @@ def test_circular_seam_homopolymer_calibration():
     assert len(cal_seq) == len(draft_ring) - 1
 
 
+def test_circular_trimmer_start_tandem_repeat_not_truncated_and_hairpin_linear():
+    """Wave 11: 起始串联重复不得腰斩基因组；发卡折叠切开后单臂无自重叠须返回 linear。"""
+    from src.assembly.ngcs.spectral.backbone import reverse_complement
+    from src.assembly.ngcs.spectral.circular_trimmer import trim_circular_wrap
+
+    # 1) 前端 2 x 2.2 kb 串联重复 + 20 kb 唯一序列 (24.4 kb)，不得被腰斩成 2.2 kb
+    rep = _rand_seq(2200, seed=1111)
+    unique_tail = _rand_seq(20000, seed=1112)
+    tandem_front = rep + rep + unique_tail
+    out_seq, is_c, _p = trim_circular_wrap(tandem_front, min_period=2000, min_overhang=50)
+    assert is_c is False
+    assert len(out_seq) == len(tandem_front)
+
+    # 2) 不对称发卡折叠 U(8000) + RC(U[:5000]) -> 切开发卡后若单臂无闭环，不得强标 True
+    u = _rand_seq(8000, seed=1113)
+    hairpin = u + reverse_complement(u[3000:])
+    out_hp, is_c_hp, _p_hp = trim_circular_wrap(hairpin, min_period=2000, min_overhang=50)
+    assert is_c_hp is False
+    assert len(out_hp) < len(hairpin)
+
+
+def test_hierarchical_polisher_circ_mod_fold_and_long_del_and_6x():
+    """Wave 11: 环状 --secondary=yes 模 L 去重、>=6bp 缺失入分母、6x 双链一致救援与锚点全失配回退。"""
+    from src.assembly.ngcs.consensus.hierarchical_polisher import (
+        _calibrate_homopolymers_from_sam_stream,
+        _extract_interior_circular_monomer,
+    )
+
+    # 1) 环状双拷贝下同一读段在 pos=10 与 pos=10+orig_L 重复出现时须按模 orig_L 去重；
+    #    且 6x 低深双链一致（3 fwd + 3 rev，一致率 100%）应能成功校准 SNP。
+    ref_base = list(_rand_seq(1200, seed=1114))
+    ref_base[98:103] = list("ACGTA")
+    ref_core = "".join(ref_base)
+    ref_ext = ref_core + ref_core[:600]
+    alt_b = "G" if ref_core[100] != "G" else "T"
+    alt_read = ref_core[:100] + alt_b + ref_core[101:250]
+    qual = "I" * len(alt_read)
+    rows = []
+    for i in range(3):
+        rows.append(f"rf{i}\t0\tctg\t1\t60\t100=1X149=\t*\t0\t0\t{alt_read}\t{qual}\n")
+        rows.append(f"rf{i}\t256\tctg\t1201\t60\t100=1X149=\t*\t0\t0\t{alt_read}\t{qual}\n")
+        rows.append(f"rr{i}\t16\tctg\t1\t60\t100=1X149=\t*\t0\t0\t{alt_read}\t{qual}\n")
+        rows.append(f"rr{i}\t272\tctg\t1201\t60\t100=1X149=\t*\t0\t0\t{alt_read}\t{qual}\n")
+    cal_6x, n_6x = _calibrate_homopolymers_from_sam_stream(
+        ref_ext, io.StringIO("".join(rows)),
+        min_hp_len=2, enable_snp=True, enable_short_indel=True,
+        circular_orig_len=len(ref_core),
+    )
+    assert n_6x >= 1
+    assert cal_6x[100] == alt_b
+
+    # 2) >= 6 bp 缺失须计入 SNP 分母，防止 3x 假 SNP 反杀 12x 真实 8-bp 缺失
+    r_d = list(_rand_seq(800, seed=1115))
+    r_d[295:305] = list("TGCACGTACG")  # 避免 8D 内部恰含 2-bp 同聚物触发独立 HP 删除
+    ref_d = "".join(r_d)
+    d_rows = []
+    q_del = "I" * 292
+    q_snp = "I" * 300
+    for i in range(12):
+        st_f = 0 if i < 6 else 16
+        seq_del = ref_d[150:296] + ref_d[304:450]
+        d_rows.append(f"ld{i}\t{st_f}\tctg\t151\t60\t146=8D146=\t*\t0\t0\t{seq_del}\t{q_del}\n")
+    for i in range(3):
+        st_f = 0 if i < 2 else 16
+        seq_snp = ref_d[150:298] + ("T" if ref_d[298] != "T" else "A") + ref_d[299:450]
+        d_rows.append(f"ns{i}\t{st_f}\tctg\t151\t60\t148=1X151=\t*\t0\t0\t{seq_snp}\t{q_snp}\n")
+    cal_d, n_d = _calibrate_homopolymers_from_sam_stream(
+        ref_d, io.StringIO("".join(d_rows)),
+        min_hp_len=2, enable_snp=True, enable_short_indel=True,
+    )
+    assert n_d == 0
+    assert cal_d == ref_d
+
+    # 3) _extract_interior_circular_monomer 在全部锚点失配时须回退 fallback_orig_seq
+    orig_s = _rand_seq(5000, seed=1116)
+    garbled = _rand_seq(7000, seed=1117)
+    res_m = _extract_interior_circular_monomer(garbled, overhang_bp=2000, orig_len=5000, fallback_orig_seq=orig_s)
+    assert res_m == orig_s
+
+
+def test_bidirected_chimera_before_containment_dv_tr_and_norm_bubble():
+    """Wave 11: 先嵌合后包含防连坐、attP 跨断点不误杀、TR 单倍型 dv 守卫、气泡边均值打分。"""
+    sg = DirectedStringGraphAssembler(max_dv=0.15, is_metagenome=True, verbose=False)
+
+    # 1) _detect_chimeras: 若 >= 3 条独立长读跨越断点，不得误杀为嵌合体
+    ivs_attp = [
+        (0, 1200), (0, 1210), (1200, 3000), (1210, 3000),
+        (500, 2200), (600, 2300), (700, 2400),  # 3 条独立跨越断点 ~1200 的长读
+    ]
+    assert sg._detect_chimeras({"attp_r": 3000}, {"attp_r": ivs_attp}) == set()
+
+    # 2) _transitive_reduction: 直连低 dv 边 (v->x, dv=0.005) 不得被绕行高 dv 边 (v->w->x, dv=0.04) 误删
+    out_tr = {
+        ("v", 0): {
+            ("w", 0): {"edge_len": 500, "dv": 0.04, "score": 800.0},
+            ("x", 0): {"edge_len": 1000, "dv": 0.005, "score": 900.0},
+        },
+        ("w", 0): {
+            ("x", 0): {"edge_len": 500, "dv": 0.04, "score": 800.0},
+        },
+        ("x", 0): {},
+        ("x", 1): {("w", 1): {"edge_len": 500, "dv": 0.04, "score": 800.0}, ("v", 1): {"edge_len": 1000, "dv": 0.005, "score": 900.0}},
+        ("w", 1): {("v", 1): {"edge_len": 500, "dv": 0.04, "score": 800.0}},
+        ("v", 1): {},
+    }
+    in_tr = {
+        ("v", 0): {},
+        ("w", 0): {("v", 0): out_tr[("v", 0)][("w", 0)]},
+        ("x", 0): {("v", 0): out_tr[("v", 0)][("x", 0)], ("w", 0): out_tr[("w", 0)][("x", 0)]},
+        ("x", 1): {},
+        ("w", 1): {("x", 1): out_tr[("x", 1)][("w", 1)]},
+        ("v", 1): {("x", 1): out_tr[("x", 1)][("v", 1)], ("w", 1): out_tr[("w", 1)][("v", 1)]},
+    }
+    assert sg._transitive_reduction(out_tr, in_tr) == 0
+    assert ("x", 0) in out_tr[("v", 0)]
+
+    # 3) _run_pass1_screen: 嵌合宿主不得连坐销毁被其包裹的正常骨干读段
+    def _fake_stream(mm2_cmd, use_wsl, target_fq, extra_args, line_handler) -> None:
+        del mm2_cmd, use_wsl, target_fq, extra_args
+        for line in (
+            # chimera 包裹 good_read (q_cov=True, t=chim)
+            "good_read\t2000\t0\t2000\t+\tchim\t6000\t1000\t3000\t1980\t2000\t60\tdv:f:0.01\n",
+            # 给 chim 在 pos ~3000 制造双侧零覆盖嵌合断口 (>=2 支持)
+            "l1\t2000\t0\t2000\t+\tchim\t6000\t500\t2500\t1980\t2000\t60\tdv:f:0.01\n",
+            "l2\t2000\t0\t2000\t+\tchim\t6000\t700\t2700\t1980\t2000\t60\tdv:f:0.01\n",
+            "r1\t2000\t0\t2000\t+\tchim\t6000\t3200\t5200\t1980\t2000\t60\tdv:f:0.01\n",
+            "r2\t2000\t0\t2000\t+\tchim\t6000\t3300\t5300\t1980\t2000\t60\tdv:f:0.01\n",
+        ):
+            line_handler(line)
+
+    with patch.object(sg, "_run_ava_paf_stream", side_effect=_fake_stream):
+        cont, chims, _sp, _hits = sg._run_pass1_screen(
+            [], False, "", {"good_read": 2000, "chim": 6000, "l1": 2000, "l2": 2000, "r1": 2000, "r2": 2000}
+        )
+    assert "chim" in chims
+    assert "good_read" not in cont
+
+
+def test_post_processor_protects_independent_circular_and_user_id(tmp_path):
+    """Wave 11: 用户显式 min_containment_identity=0.99 不得被硬砍至 0.95；独立闭环噬菌体不得被前噬菌体宿主吞噬。"""
+    pp = AssemblyPostProcessor(min_containment_identity=0.99, min_length=500, platform="ont", verbose=False)
+    phage_50k = _rand_seq(50000, seed=1120)
+    host_500k = _rand_seq(200000, seed=1121) + phage_50k + _rand_seq(250000, seed=1122)
+    kept = pp.purge_contained_subsets([("host", host_500k, True), ("phage_circ", phage_50k, True)])
+    assert {r[0] for r in kept} == {"host", "phage_circ"}
+
+    asm = NGCSAssembler(mode="isolate", min_containment_identity=0.99, enable_hierarchical_polish=False, verbose=False)
+    captured: List[float] = []
+
+    def _cap(contigs, min_identity: float = 0.9):
+        captured.append(min_identity)
+        return contigs
+
+    with patch.object(AssemblyPostProcessor, "purge_contained_subsets", side_effect=_cap):
+        asm._curate_and_polish(
+            [{"id": 1, "name": "u1", "sequence": "ACGT" * 200, "circular": True, "reads": ["r1"]}],
+            used_string_graph=True, is_meta=False, total_clean_bases=5000,
+            polish_fq=str(tmp_path / "x.fq"), output_dir=str(tmp_path / "out"),
+            dv_mode=0.01, dv_sigma_l=0.003,
+        )
+    assert captured and captured[0] >= 0.97
+
+
+def test_transitive_reduction_dv_guard_uses_noise_distribution():
+    """传递边 dv 守卫须基于实测噪声分布：单峰随机波动严禁误留，双峰谷底或双侧显著高分歧须保留。"""
+    def _mk_tri(dv_vx: float, dv_vw: float, dv_wx: float):
+        out_e = {
+            ("v", 0): {
+                ("w", 0): {"edge_len": 500, "dv": dv_vw, "score": 800.0},
+                ("x", 0): {"edge_len": 1000, "dv": dv_vx, "score": 900.0},
+            },
+            ("w", 0): {("x", 0): {"edge_len": 500, "dv": dv_wx, "score": 800.0}},
+            ("x", 0): {},
+            ("x", 1): {
+                ("w", 1): {"edge_len": 500, "dv": dv_wx, "score": 800.0},
+                ("v", 1): {"edge_len": 1000, "dv": dv_vx, "score": 900.0},
+            },
+            ("w", 1): {("v", 1): {"edge_len": 500, "dv": dv_vw, "score": 800.0}},
+            ("v", 1): {},
+        }
+        in_e = {
+            ("v", 0): {},
+            ("w", 0): {("v", 0): out_e[("v", 0)][("w", 0)]},
+            ("x", 0): {("v", 0): out_e[("v", 0)][("x", 0)], ("w", 0): out_e[("w", 0)][("x", 0)]},
+            ("x", 1): {},
+            ("w", 1): {("x", 1): out_e[("x", 1)][("w", 1)]},
+            ("v", 1): {("x", 1): out_e[("x", 1)][("v", 1)], ("w", 1): out_e[("w", 1)][("v", 1)]},
+        }
+        return out_e, in_e
+
+    # 1) 单株单峰测序噪声（复现 s2_high_gc：dv_vx=0.050, dv_vw=0.067, dv_wx=0.063, mode=0.069, sigma=0.005）
+    sg_iso = DirectedStringGraphAssembler(max_dv=0.22, is_metagenome=False, verbose=False)
+    sg_iso._last_dv_mode = 0.069
+    sg_iso._last_dv_sigma_l = 0.005
+    sg_iso._last_dv_valley = None
+    out1, in1 = _mk_tri(0.050, 0.067, 0.063)
+    assert sg_iso._transitive_reduction(out1, in1) == 1
+    assert ("x", 0) not in out1[("v", 0)]
+
+    # 2) 宏基因组单峰随机波动（复现 s4_strain_meta：min(dv_vw, dv_wx) <= mode + 3*sigma）
+    sg_meta = DirectedStringGraphAssembler(max_dv=0.22, is_metagenome=True, verbose=False)
+    sg_meta._last_dv_mode = 0.069
+    sg_meta._last_dv_sigma_l = 0.005
+    sg_meta._last_dv_valley = None
+    out2, in2 = _mk_tri(0.057, 0.074, 0.069)
+    assert sg_meta._transitive_reduction(out2, in2) == 1
+    assert ("x", 0) not in out2[("v", 0)]
+
+    # 3) 双峰分歧谷底存在且直连 <= valley < min(dv_vw, dv_wx) 时必须保留直连同株边
+    sg_bi = DirectedStringGraphAssembler(max_dv=0.22, is_metagenome=True, verbose=False)
+    sg_bi._last_dv_mode = 0.010
+    sg_bi._last_dv_sigma_l = 0.003
+    sg_bi._last_dv_valley = 0.025
+    out3, in3 = _mk_tri(0.015, 0.045, 0.048)
+    assert sg_bi._transitive_reduction(out3, in3) == 0
+    assert ("x", 0) in out3[("v", 0)]
+
+    # 4) 未运行 Pass 1（_last_dv_mode is None）时，仅单侧异常高 dv 不得误留直连边
+    sg_raw = DirectedStringGraphAssembler(max_dv=0.15, is_metagenome=True, verbose=False)
+    out4, in4 = _mk_tri(0.005, 0.040, 0.006)
+    assert sg_raw._transitive_reduction(out4, in4) == 1
+    assert ("x", 0) not in out4[("v", 0)]
+
+
+
+
