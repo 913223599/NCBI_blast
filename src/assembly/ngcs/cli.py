@@ -190,6 +190,7 @@ def main():
     p_asm.add_argument("--no-error-correction", action="store_true", help="Disable SPAdes BayesHammer read error correction")
     p_asm.add_argument("--scaffold-gaps", action="store_true", help="Enable optional PE N-gap scaffolding (keeps gap-free contigs separately)")
     p_asm.add_argument("--polypolish", action="store_true", help="Enable optional Polypolish-lite short-read polishing when minimap2 is available")
+    p_asm.add_argument("--meta-consensus", action="store_true", help="Collapse high-similarity SNP bubbles in metagenome short-read mode while preserving SVs and exporting strain_variants.gfa")
     p_asm.add_argument("--quiet", action="store_true", help="Suppress verbose logging")
     
     # Subcommand: evaluate
@@ -213,6 +214,7 @@ def main():
         enable_ec = not getattr(args, "no_error_correction", False)
         scaffold_gaps = bool(getattr(args, "scaffold_gaps", False))
         enable_polypolish = bool(getattr(args, "polypolish", False))
+        meta_consensus = bool(getattr(args, "meta_consensus", False))
         min_identity = getattr(args, "min_containment_identity", None)
         min_contig_len = getattr(args, "min_contig_len", None)
         gold_target = getattr(args, "gold", None)
@@ -434,6 +436,7 @@ def main():
                 enable_qc=enable_qc,
                 enable_error_correction=enable_ec,
                 enable_polypolish=enable_polypolish,
+                meta_consensus=meta_consensus,
                 allow_gap_n=scaffold_gaps,
                 min_containment_identity=min_identity,
                 min_contig_len=min_contig_len,

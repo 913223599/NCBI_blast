@@ -44,6 +44,7 @@ const maxReads = ref<number | null>(null);
 const enableQC = ref<boolean>(true);
 const scaffoldGaps = ref<boolean>(false);
 const enablePolypolish = ref<boolean>(false);
+const metaConsensus = ref<boolean>(false);
 const enableHostFilter = ref<boolean>(false);
 const hostFastaFile = ref<FileSlotItem | null>(null);
 const enableDepthDownsample = ref<boolean>(false);
@@ -347,6 +348,7 @@ function resetForm() {
   enableHostFilter.value = false;
   scaffoldGaps.value = false;
   enablePolypolish.value = false;
+  metaConsensus.value = false;
   enableDepthDownsample.value = false;
   targetDepth.value = 300;
   estimatedGenomeBp.value = 50000;
@@ -418,6 +420,10 @@ async function onStartAssembly() {
     enable_qc: enableQC.value,
     scaffold_gaps: tech.value === 'ILLUMINA' ? scaffoldGaps.value : false,
     enable_polypolish: tech.value === 'ILLUMINA' ? enablePolypolish.value : false,
+    meta_consensus: (
+      tech.value === 'ILLUMINA' &&
+      (mode.value === 'metagenome' || mode.value === 'metagenome_deep' || mode.value === 'unconstrained')
+    ) ? metaConsensus.value : false,
     enable_host_filter: enableHostFilter.value && Boolean(hostFastaFile.value?.path),
     host_fasta: hostFastaFile.value?.path || undefined,
     host_fasta_name: hostFastaFile.value?.name || undefined,
@@ -657,6 +663,16 @@ async function onStartAssembly() {
             <span>启用短读精细抛光（需 minimap2）</span>
           </label>
           <span class="field-hint">回贴短读修正重复区与短插入缺失（耗时明显增加；未安装 minimap2 时自动跳过）</span>
+        </div>
+
+        <!-- 宏基因组保守气泡合并开关 -->
+        <div v-if="tech === 'ILLUMINA' && (mode === 'metagenome' || mode === 'metagenome_deep' || mode === 'unconstrained')"
+          class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input v-model="metaConsensus" type="checkbox" class="form-checkbox" data-testid="toggle-meta-consensus" />
+            <span>宏基因组保守气泡合并（输出变异图）</span>
+          </label>
+          <span class="field-hint">合并极高相似的单点微气泡以提升片段连续度，同时保留结构差异并导出 strain_variants.gfa；默认关闭以独立保留相近菌株</span>
         </div>
       </div>
     </div>

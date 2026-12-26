@@ -106,6 +106,7 @@ _SHORT_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[Stage] Read path mapping",), 66, "构建全读段图路径索引..."),
     (("[Stage] Dead-end local",), 72, "高 GC 死端缺口局部微重拼..."),
     (("[Stage] Multi-bubble haplotype",), 76, "多气泡单倍型解相..."),
+    (("[Stage] Meta consensus backbone:",), 78, "宏基因组高相似气泡合并与变异图导出..."),
     (("[Stage] Repeat resolution",), 82, "配对末端与路径展开重复解析..."),
     (("[Stage] Circularization",), 90, "末端重叠与配对闭环校验..."),
     (("[Stage] Final contig pileup polishing",), 92, "重叠群双链校验抛光中..."),
@@ -375,6 +376,8 @@ class AssemblerStep(BaseAssemblyStep):
                 cmd_list.append("--scaffold-gaps")
             if params.get("enable_polypolish"):
                 cmd_list.append("--polypolish")
+            if params.get("meta_consensus"):
+                cmd_list.append("--meta-consensus")
 
     @staticmethod
     def _build_ngcs_env(ngcs_cli: Path) -> Dict[str, str]:
@@ -433,6 +436,7 @@ class AssemblerStep(BaseAssemblyStep):
         shutil.copyfile(safe_fasta, assembly_fasta)
         for extra_name in (
             "assembly.gfa",
+            "strain_variants.gfa",
             "assembly.scaffolds.fasta",
             "assembly_manifest.json",
             "assembly_stats.json",

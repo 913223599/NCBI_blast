@@ -197,6 +197,7 @@ store_*.png
 !/scripts/generate_project_tree.ps1
 !/scripts/build_cdd_rps_index.py
 !/scripts/build_ngcs_native.py
+!/scripts/benchmark_public_truth.py
 !/scripts/build_ete4_ext.py
 !/scripts/build_downloaded_dbs.py
 !/scripts/sync_db_to_wsl_ext4.py

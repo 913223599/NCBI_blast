@@ -55,6 +55,7 @@ export interface AssemblyRunParams {
   enable_qc?: boolean;
   scaffold_gaps?: boolean;
   enable_polypolish?: boolean;
+  meta_consensus?: boolean;
   enable_host_filter?: boolean;
   host_fasta?: string;
   host_fasta_name?: string;

@@ -281,6 +281,7 @@ class NGCSSrAssembler:
         enable_error_correction: bool = False,
         enable_scaffolding: Optional[bool] = None,
         enable_polypolish: bool = False,
+        meta_consensus: bool = False,
         pe_max_pairs: int = 100000,
         pe_win_size: int = 600,
         engine: str = "native",
@@ -293,6 +294,7 @@ class NGCSSrAssembler:
         self.enable_error_correction = enable_error_correction
         self.enable_scaffolding = enable_scaffolding
         self.enable_polypolish = enable_polypolish
+        self.meta_consensus = bool(meta_consensus)
         self.k_tiers = k_tiers
         self.allow_gap_n = allow_gap_n
         self.pe_max_pairs = pe_max_pairs
@@ -338,6 +340,7 @@ class NGCSSrAssembler:
         out_repeat_json: str,
         max_reads: Optional[int],
         out_scaffolds_fasta: Optional[str] = None,
+        out_strain_variants_gfa: Optional[str] = None,
     ) -> Tuple[int, float, str]:
         has_r2 = bool(fq2 and fq2 != "-")
         max_pairs = (max(1, max_reads // 2) if has_r2 else max_reads) if (max_reads and max_reads > 0) else 0
@@ -366,6 +369,10 @@ class NGCSSrAssembler:
             cmd.append("--scaffold-gaps")
             if out_scaffolds_fasta:
                 cmd.extend(["--out-scaffolds", to_exec_path(out_scaffolds_fasta, use_wsl=use_wsl)])
+        if cxx_mode == "metagenome" and self.meta_consensus:
+            cmd.append("--meta-consensus")
+            if out_strain_variants_gfa:
+                cmd.extend(["--strain-variants-gfa", to_exec_path(out_strain_variants_gfa, use_wsl=use_wsl)])
 
         import subprocess
         import threading
@@ -484,6 +491,8 @@ class NGCSSrAssembler:
     ) -> Optional[dict]:
         self._log("[Phase 00b] Dispatching to Native C++20 v2 Compact Bidirected Unitig Engine...")
         scaffolds_path = os.path.join(output_dir, "assembly.scaffolds.fasta")
+        use_meta_consensus = bool(self.mode in ("metagenome", "metagenome_deep", "unconstrained") and self.meta_consensus)
+        strain_variants_gfa_path = os.path.join(output_dir, "strain_variants.gfa") if use_meta_consensus else ""
         rc, cxx_dur, cxx_err = self._run_native_cxx(
             cmd_prefix=cmd_prefix,
             use_wsl=use_wsl,
@@ -494,6 +503,7 @@ class NGCSSrAssembler:
             out_repeat_json=repeat_json_path,
             max_reads=max_reads,
             out_scaffolds_fasta=scaffolds_path if self.allow_gap_n else None,
+            out_strain_variants_gfa=strain_variants_gfa_path if use_meta_consensus else None,
         )
         if rc != 0 or not os.path.exists(unitigs_path) or os.path.getsize(unitigs_path) == 0:
             self._log(f"[!] Native binary returned rc={rc} ({cxx_err}), falling back to Python engine...")
@@ -610,6 +620,8 @@ class NGCSSrAssembler:
             "contigs_fasta": unitigs_path,
             "scaffolds_fasta": scaffolds_path if use_native_scaf else "",
             "scaffold_gaps_enabled": bool(self.allow_gap_n),
+            "meta_consensus_enabled": use_meta_consensus,
+            "strain_variants_gfa": strain_variants_gfa_path if use_meta_consensus else "",
             "gap_scaffolds_joined": int(cxx_manifest_data.get("gap_scaffolds_joined", 0)),
             "total_n_bases": int(cxx_manifest_data.get("total_n_bases", 0)),
             "polypolish_stats": polypolish_stats,
@@ -672,79 +684,6 @@ class NGCSSrAssembler:
                 0.0,
             )
 
-    def _try_paired_python_assembly(
-        self, fq1: str, fq2: str, active_fq1: str, active_fq2: str, output_dir: str,
-        fasta_path: str, unitigs_path: str, qc_result_dict: Dict[str, Any],
-        ec_result_dict: Dict[str, Any], max_reads: Optional[int], t_start: float,
-    ) -> Optional[dict]:
-        try:
-            from src.assembly.ngcs.shortread import assemble_paired_end
-
-            k_schedule = [int(value.strip()) for value in self.k_tiers.split(",") if value.strip()]
-            if not k_schedule or any(k < 2 for k in k_schedule):
-                raise ValueError(f"Invalid short-read k-mer schedule: {self.k_tiers!r}")
-            if self.mode in ["metagenome_deep", "unconstrained"]:
-                min_cov_schedule = [1] * len(k_schedule)
-            elif self.mode == "metagenome":
-                min_cov_schedule = [1 if i < 2 else 2 for i in range(len(k_schedule))]
-            else:
-                min_cov_schedule = [2 if i < 2 else 3 for i in range(len(k_schedule))]
-
-            self._log("[Phase 00b] Dispatching to paired-end multi-k DBG + physical-link solver...")
-            t_pair_start = time.time()
-            fq2_arg = active_fq2 if (active_fq2 and active_fq2 != "-") else None
-            paired_result = assemble_paired_end(
-                fq1_path=active_fq1, fq2_path=fq2_arg, output_fasta=fasta_path, output_contigs_fasta=unitigs_path,
-                max_reads=max_reads, threads=self.threads, mode=self.mode,
-                k_schedule=k_schedule, min_cov_schedule=min_cov_schedule, min_contig_len=self.min_contig_len,
-            )
-            if not paired_result.get("scaffolds"):
-                if self.engine == "paired":
-                    raise RuntimeError("Paired-end graph engine produced no scaffolds")
-                self._log("[Phase 00b] Paired-end graph engine produced no scaffolds; using residual-flow fallback.")
-                return None
-
-            paired_scaffolds = paired_result["scaffolds"]
-            d_map, depth_source = compute_contig_depths_from_reads(fasta_path=fasta_path, r1_path=active_fq1, r2_path=active_fq2, threads=self.threads)
-            has_depths = bool(d_map and any(v > 0 for v in d_map.values()))
-            if has_depths and os.path.exists(fasta_path):
-                _write_fasta_records(
-                    fasta_path,
-                    [(s["id"], s["sequence"], bool(s.get("circular", False)), round(float(d_map.get(s["id"], 0.0)), 1)) for s in paired_scaffolds],
-                )
-            contigs_meta = [
-                {
-                    "id": idx, "name": s["id"], "length": len(s["sequence"]),
-                    "gc": round((s["sequence"].upper().count("G") + s["sequence"].upper().count("C")) / float(max(1, len(s["sequence"]))) * 100.0, 2),
-                    "circular": bool(s.get("circular", False)),
-                    "depth": round(float(d_map.get(s["id"], 0.0)), 1) if has_depths else 0.0,
-                }
-                for idx, s in enumerate(paired_scaffolds, start=1)
-            ]
-            summary = compute_assembly_summary(contigs_meta)
-            manifest = {
-                "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "engine": "NGCSSrAssembler_PairedEndMultiKDBG",
-                "assembly_mode": self.mode, "input_fastq1": fq1, "input_fastq2": fq2,
-                "clean_fastq1": active_fq1, "clean_fastq2": active_fq2, "output_fasta": fasta_path,
-                "unitigs_fasta": unitigs_path if os.path.exists(unitigs_path) else "",
-                "total_contigs": summary["total_contigs"], "total_length_bp": summary["total_length_bp"],
-                "avg_depth": summary["avg_depth"], "n50": summary["n50"], "max_contig_length": summary["max_contig_length"],
-                "gc_percent": summary["gc_percent"], "is_circular": summary["is_circular"], "depth_source": depth_source,
-                "unitigs": paired_result.get("total_unitigs", 0), "duration_seconds": round(time.time() - t_start, 2),
-                "paired_engine_seconds": round(time.time() - t_pair_start, 2),
-                "qc_metrics": qc_result_dict, "error_correction": ec_result_dict, "contigs": contigs_meta,
-            }
-            with open(os.path.join(output_dir, "assembly_manifest.json"), "w", encoding="utf-8") as handle:
-                json.dump(manifest, handle, indent=2, ensure_ascii=False)
-            self._log(f"  [NGCS SR PAIRED GRAPH SUCCESS] Contigs: {manifest['total_contigs']} | Total bp: {manifest['total_length_bp']:,}")
-            return manifest
-        except Exception as exc:
-            if self.engine == "paired":
-                self._log(f"[Phase 00b] Paired-end graph engine failed ({exc}).")
-                raise
-            self._log(f"[Phase 00b] Paired-end graph engine fallback ({exc}); using residual-flow fallback.")
-            return None
-
     def assemble(self, fq1: str, fq2: str, output_dir: str, max_reads: Optional[int] = None) -> dict:
         t_start = time.time()
         output_dir = os.path.abspath(output_dir)
@@ -794,12 +733,8 @@ class NGCSSrAssembler:
             if native_res is not None:
                 return native_res
 
-        paired_res = self._try_paired_python_assembly(
-            fq1, fq2, active_fq1, active_fq2, output_dir, fasta_path, unitigs_path,
-            qc_result_dict, ec_result_dict, max_reads, t_start,
-        )
-        if paired_res is not None:
-            return paired_res
+        if self.engine == "paired":
+            self._log("[Phase 00b] Legacy paired Python prototype retired; routing to residual-flow fallback.")
 
         return self._run_residual_flow_fallback(
             fq1, fq2, active_fq1, active_fq2, output_dir, fasta_path, qc_result_dict, ec_result_dict, max_reads, t_start
@@ -964,6 +899,7 @@ def assemble_short_reads(
     enable_error_correction: bool = False,
     enable_scaffolding: Optional[bool] = None,
     enable_polypolish: bool = False,
+    meta_consensus: bool = False,
     min_containment_identity: Optional[float] = None,
     min_contig_len: Optional[int] = None,
     verbose: bool = True,
@@ -980,6 +916,7 @@ def assemble_short_reads(
         enable_error_correction=enable_error_correction,
         enable_scaffolding=enable_scaffolding,
         enable_polypolish=enable_polypolish,
+        meta_consensus=meta_consensus,
         k_tiers=k_tiers,
         min_containment_identity=min_containment_identity,
         min_contig_len=min_contig_len,

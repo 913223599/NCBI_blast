@@ -49,6 +49,7 @@ struct ECReport {
     uint32_t solid_threshold = 0;
     bool skipped = false;
     double elapsed_sec = 0.0;
+    std::vector<std::pair<uint64_t, std::string>> indel_fixes;
 };
 
 struct MergeReport {
@@ -905,9 +906,12 @@ public:
         // 8-ahead software prefetching on full-scan lookups.
         size_t total_bases_fixed = 0;
         size_t total_reads_fixed = 0;
+        std::vector<std::vector<std::pair<uint64_t, std::string>>> thread_indel_fixes(static_cast<size_t>(n_threads));
 
         #pragma omp parallel num_threads(n_threads) reduction(+:total_bases_fixed, total_reads_fixed)
         {
+            const int tid = omp_get_thread_num();
+            auto& my_indel_fixes = thread_indel_fixes[static_cast<size_t>(tid)];
             std::vector<uint8_t> bases;
             std::vector<uint8_t> quals;
             std::vector<uint32_t> kcov;
@@ -1378,11 +1382,165 @@ public:
                     }
                 }
 
+                // Local low-Q 1-2 bp Indel correction (strictly anchored by >=3 solid 25-mers on both sides)
+                if (!has_n && rlen >= static_cast<size_t>(K + 6) && has_candidate_qual) {
+                    const uint32_t min_indel_cov = std::max<uint32_t>(solid_thr * 2u, 6u);
+                    // Find a single contiguous run of non-solid k-mers flanked by >=3 solid k-mers on both sides
+                    size_t run_st = 0u, run_en = 0u, n_bad_runs = 0u;
+                    bool in_bad = false;
+                    for (size_t ki = 0u; ki < n_kmers; ++ki) {
+                        const bool solid = (kvalid[ki] != 0u && kcov[ki] >= solid_thr);
+                        if (!solid) {
+                            if (!in_bad) {
+                                in_bad = true;
+                                run_st = ki;
+                            }
+                            run_en = ki;
+                        } else if (in_bad) {
+                            in_bad = false;
+                            n_bad_runs++;
+                            if (n_bad_runs > 1u) break;
+                        }
+                    }
+                    if (in_bad) n_bad_runs++;
+                    const size_t bad_len = (n_bad_runs == 1u) ? (run_en - run_st + 1u) : 0u;
+                    if (n_bad_runs == 1u && bad_len >= 20u && bad_len <= 30u &&
+                        run_st >= 3u && run_en + 3u < n_kmers) {
+                        // Candidate edit locus lies near [run_en, run_st + K - 1]
+                        const size_t loc_lo = (run_en >= 2u) ? (run_en - 2u) : 0u;
+                        const size_t loc_hi = std::min<size_t>(rlen, run_st + static_cast<size_t>(K) + 2u);
+                        bool has_lq_in_locus = false;
+                        for (size_t p = loc_lo; p < loc_hi; ++p) {
+                            if (quals[p] == 1u || (!strict_q1_only && quals[p] == 2u)) {
+                                has_lq_in_locus = true;
+                                break;
+                            }
+                        }
+                        if (has_lq_in_locus) {
+                            auto eval_candidate = [&](const std::vector<uint8_t>& cand, uint32_t& med_cov_out) -> bool {
+                                const size_t clen = cand.size();
+                                if (clen < static_cast<size_t>(K)) return false;
+                                const size_t ck_lo = (run_st >= 2u) ? (run_st - 2u) : 0u;
+                                const size_t ck_hi = std::min<size_t>(clen - static_cast<size_t>(K), run_en + 4u);
+                                if (ck_hi < ck_lo) return false;
+                                std::vector<uint32_t> covs;
+                                covs.reserve(ck_hi - ck_lo + 1u);
+                                uint64_t cf = 0ULL;
+                                for (size_t ki = ck_lo; ki <= ck_hi; ++ki) {
+                                    if (ki == ck_lo) {
+                                        cf = 0ULL;
+                                        for (int j = 0; j < K; ++j) cf = (cf << 2) | static_cast<uint64_t>(cand[ki + static_cast<size_t>(j)]);
+                                    } else {
+                                        cf = codec.shift_left(cf, cand[ki + static_cast<size_t>(K - 1)]);
+                                    }
+                                    const uint64_t cr = codec.rev_comp(cf);
+                                    const uint32_t c = counter.get((cf < cr) ? cf : cr);
+                                    if (c < solid_thr) return false;
+                                    covs.push_back(c);
+                                }
+                                if (covs.size() < 20u) return false;
+                                std::sort(covs.begin(), covs.end());
+                                med_cov_out = covs[covs.size() / 2u];
+                                return med_cov_out >= min_indel_cov;
+                            };
+
+                            std::vector<uint8_t> cand;
+                            std::string best_seq;
+                            uint32_t best_cov = 0u;
+                            int n_indel_win = 0;
+                            auto record_win = [&](const std::vector<uint8_t>& cvec, uint32_t mcov) {
+                                std::string s;
+                                s.resize(cvec.size());
+                                for (size_t i = 0; i < cvec.size(); ++i) s[i] = bit2_to_char(cvec[i]);
+                                if (n_indel_win == 0) {
+                                    best_seq = std::move(s);
+                                    best_cov = mcov;
+                                    n_indel_win = 1;
+                                } else if (s != best_seq) {
+                                    n_indel_win++;
+                                } else if (mcov > best_cov) {
+                                    best_cov = mcov;
+                                }
+                            };
+
+                            // Test 1-bp and 2-bp deletions at low-Q positions within locus
+                            for (int dlen = 1; dlen <= 2 && n_indel_win <= 1; ++dlen) {
+                                for (size_t p = loc_lo; p + static_cast<size_t>(dlen) <= loc_hi && n_indel_win <= 1; ++p) {
+                                    bool lq = false;
+                                    for (int j = 0; j < dlen; ++j) {
+                                        if (quals[p + static_cast<size_t>(j)] == 1u || (!strict_q1_only && quals[p + static_cast<size_t>(j)] == 2u)) {
+                                            lq = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!lq) continue;
+                                    cand.clear();
+                                    cand.insert(cand.end(), bases.begin(), bases.begin() + static_cast<ptrdiff_t>(p));
+                                    cand.insert(cand.end(), bases.begin() + static_cast<ptrdiff_t>(p + static_cast<size_t>(dlen)), bases.end());
+                                    uint32_t mc = 0u;
+                                    if (eval_candidate(cand, mc)) record_win(cand, mc);
+                                }
+                            }
+                            // Test 1-bp and 2-bp insertions at low-Q positions within locus
+                            if (n_indel_win == 0) {
+                                for (size_t p = loc_lo; p <= loc_hi && n_indel_win <= 1; ++p) {
+                                    bool lq = (p < rlen && (quals[p] == 1u || (!strict_q1_only && quals[p] == 2u))) ||
+                                              (p > 0u && (quals[p - 1u] == 1u || (!strict_q1_only && quals[p - 1u] == 2u)));
+                                    if (!lq) continue;
+                                    for (uint8_t b0 = 0u; b0 < 4u && n_indel_win <= 1; ++b0) {
+                                        cand.clear();
+                                        cand.insert(cand.end(), bases.begin(), bases.begin() + static_cast<ptrdiff_t>(p));
+                                        cand.push_back(b0);
+                                        cand.insert(cand.end(), bases.begin() + static_cast<ptrdiff_t>(p), bases.end());
+                                        uint32_t mc = 0u;
+                                        if (eval_candidate(cand, mc)) record_win(cand, mc);
+                                    }
+                                }
+                            }
+                            if (n_indel_win == 0) {
+                                for (size_t p = loc_lo; p <= loc_hi && n_indel_win <= 1; ++p) {
+                                    bool lq = (p < rlen && (quals[p] == 1u || (!strict_q1_only && quals[p] == 2u))) ||
+                                              (p > 0u && (quals[p - 1u] == 1u || (!strict_q1_only && quals[p - 1u] == 2u)));
+                                    if (!lq) continue;
+                                    for (uint8_t b0 = 0u; b0 < 4u && n_indel_win <= 1; ++b0) {
+                                        for (uint8_t b1 = 0u; b1 < 4u && n_indel_win <= 1; ++b1) {
+                                            cand.clear();
+                                            cand.insert(cand.end(), bases.begin(), bases.begin() + static_cast<ptrdiff_t>(p));
+                                            cand.push_back(b0);
+                                            cand.push_back(b1);
+                                            cand.insert(cand.end(), bases.begin() + static_cast<ptrdiff_t>(p), bases.end());
+                                            uint32_t mc = 0u;
+                                            if (eval_candidate(cand, mc)) record_win(cand, mc);
+                                        }
+                                    }
+                                }
+                            }
+                            if (n_indel_win == 1 && !best_seq.empty()) {
+                                my_indel_fixes.emplace_back(static_cast<uint64_t>(slot), std::move(best_seq));
+                                read_fixes++;
+                                total_bases_fixed++;
+                            }
+                        }
+                    }
+                }
+
                 if (read_fixes > 0) {
                     ++total_reads_fixed;
                 }
             }
         }
+
+        for (auto& vec : thread_indel_fixes) {
+            if (!vec.empty()) {
+                report.indel_fixes.insert(
+                    report.indel_fixes.end(),
+                    std::make_move_iterator(vec.begin()),
+                    std::make_move_iterator(vec.end())
+                );
+            }
+        }
+        std::sort(report.indel_fixes.begin(), report.indel_fixes.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
 
         report.bases_corrected = total_bases_fixed;
         report.reads_corrected = total_reads_fixed;
