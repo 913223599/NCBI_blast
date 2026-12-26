@@ -96,6 +96,13 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_84_mercy_low_peak_guard_and_high_depth_filter();
     ngcs_test::test_85_low_cov_pe101_e2e_and_depth_scale();
     ngcs_test::test_86_low_cov_and_sys_error_tip_clipping();
-    std::cout << "\n[ALL 87 TEST SUITES PASSED]\n";
+    ngcs_test::test_87_anchor_walk_ec();
+    ngcs_test::test_88_spanning_read_deadend_bridge();
+    ngcs_test::test_89_clip_tips_merged_and_deadlocks();
+    ngcs_test::test_90_snr_low_expected_peak_guard();
+    ngcs_test::test_91_bilateral_weak_bridge_removal();
+    ngcs_test::test_92_spanning_raw_gap_mapped_and_exact_overlap();
+    ngcs_test::test_93_prior_projection_high_depth_chimera_seam_guard();
+    std::cout << "\n[ALL 94 TEST SUITES PASSED]\n";
     return 0;
 }

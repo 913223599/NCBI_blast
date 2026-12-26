@@ -226,10 +226,11 @@ inline SnrEstimate estimate_spectral_snr_valley(
     est.main_peak = (main_bin > 0) ? static_cast<int>(CoverageHistogram::bucket_rep(main_bin)) : 0;
 
     bool is_meta = (mode == "metagenome" || mode == "meta");
-    // Cross-tier expected single-copy peak guard: prevent locking onto 2x/4x repeat peaks at sparse high k
-    if (expected_peak >= 4.0 && !is_meta && static_cast<double>(est.main_peak) > 1.8 * expected_peak) {
+    // Cross-tier expected single-copy peak guard: prevent locking onto 2x/4x/7x repeat peaks at sparse high k
+    if (expected_peak >= 2.0 && !is_meta &&
+        static_cast<double>(est.main_peak) > std::max(6.0, 1.8 * expected_peak)) {
         size_t hi_exp_bin = CoverageHistogram::bucket_of(
-            static_cast<uint32_t>(std::max(3.0, std::ceil(1.5 * expected_peak)))
+            static_cast<uint32_t>(std::max(3.0, std::ceil(1.6 * expected_peak)))
         );
         size_t r_sig_b = 0, r_any_b = 0;
         double r_sig_m = 0.0, r_any_v = 0.0;
@@ -238,6 +239,10 @@ inline SnrEstimate estimate_spectral_snr_valley(
             main_bin = r_sig_b;
             main_mass = r_sig_m;
             est.main_peak = static_cast<int>(CoverageHistogram::bucket_rep(main_bin));
+        } else {
+            main_bin = 0;
+            main_mass = 0.0;
+            est.main_peak = static_cast<int>(std::llround(expected_peak));
         }
     }
 

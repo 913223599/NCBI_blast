@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
-#include <chrono>
+#include <chrono> // IWYU pragma: export
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -16,11 +16,11 @@
 #include <string>
 #include <vector>
 
-#include "../compact_dbg_v2.hpp"
-#include "../read_ec_merger.hpp"
-#include "../read_path_index.hpp"
-#include "../path_expander_phasing.hpp"
-#include "../contig_polisher.hpp"
+#include "../compact_dbg_v2.hpp" // IWYU pragma: export
+#include "../read_ec_merger.hpp" // IWYU pragma: export
+#include "../read_path_index.hpp" // IWYU pragma: export
+#include "../path_expander_phasing.hpp" // IWYU pragma: export
+#include "../contig_polisher.hpp" // IWYU pragma: export
 
 using namespace ngcs_v2;
 namespace fs = std::filesystem;
@@ -33,11 +33,11 @@ inline std::string resolve_engine_bin(const char* argv0) {
     if (const char* env_bin = std::getenv("NGCS_TEST_ENGINE_BIN")) {
         if (*env_bin) return std::string(env_bin);
     }
-    std::filesystem::path self_dir = std::filesystem::path(argv0).parent_path();
-    std::filesystem::path cand = self_dir / "ngcs_cxx_engine";
-    if (std::filesystem::exists(cand)) return cand.string();
-    std::filesystem::path cand_exe = self_dir / "ngcs_cxx_engine.exe";
-    if (std::filesystem::exists(cand_exe)) return cand_exe.string();
+    fs::path self_dir = fs::path(argv0).parent_path();
+    fs::path cand = self_dir / "ngcs_cxx_engine";
+    if (fs::exists(cand)) return cand.string();
+    fs::path cand_exe = self_dir / "ngcs_cxx_engine.exe";
+    if (fs::exists(cand_exe)) return cand_exe.string();
     return "./ngcs_cxx_engine";
 }
 
@@ -368,6 +368,13 @@ void test_83_poisson_left_tail_min_cov_guard();
 void test_84_mercy_low_peak_guard_and_high_depth_filter();
 void test_85_low_cov_pe101_e2e_and_depth_scale();
 void test_86_low_cov_and_sys_error_tip_clipping();
+void test_87_anchor_walk_ec();
+void test_88_spanning_read_deadend_bridge();
+void test_89_clip_tips_merged_and_deadlocks();
+void test_90_snr_low_expected_peak_guard();
+void test_91_bilateral_weak_bridge_removal();
+void test_92_spanning_raw_gap_mapped_and_exact_overlap();
+void test_93_prior_projection_high_depth_chimera_seam_guard();
 
 } // namespace ngcs_test
 

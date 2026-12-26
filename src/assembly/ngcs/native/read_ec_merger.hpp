@@ -543,8 +543,10 @@ public:
         const std::string& mode,
         int threads = 1,
         uint64_t* out_unique_entries = nullptr,
-        uint64_t* out_non_single = nullptr
+        uint64_t* out_non_single = nullptr,
+        size_t* out_peak_cov = nullptr
     ) const {
+        if (out_peak_cov) *out_peak_cov = 0u;
         const bool is_meta = (mode == "meta" || mode == "metagenome" || mode == "metaviral");
         const uint32_t min_thr = is_meta ? 2u : 4u;
 
@@ -694,6 +696,7 @@ public:
             }
         }
 
+        if (out_peak_cov) *out_peak_cov = peak_cov;
         uint32_t thr = static_cast<uint32_t>(std::max<size_t>(min_thr, valley));
         if (!is_meta && peak_cov >= 40) {
             const size_t capped_peak = peak_from_overflow ? std::min<size_t>(lin_peak_cov > 0 ? lin_peak_cov : 80u, 120u) : peak_cov;
@@ -878,7 +881,14 @@ public:
         // Parallel histogram + solid threshold estimation across all 64 shards
         uint64_t unique_entries = 0ULL;
         uint64_t non_single_entries = 0ULL;
-        const uint32_t solid_thr = counter.estimate_solid_threshold(mode, n_threads, &unique_entries, &non_single_entries);
+        size_t peak_cov = 0u;
+        const uint32_t solid_thr = counter.estimate_solid_threshold(
+            mode, n_threads, &unique_entries, &non_single_entries, &peak_cov
+        );
+        const uint32_t sys_min_alt = std::max<uint32_t>(
+            solid_thr + 2u,
+            std::min<uint32_t>(10u, std::max<uint32_t>(solid_thr * 2u, static_cast<uint32_t>(peak_cov / 2u)))
+        );
         report.solid_threshold = solid_thr;
         report.unique_k25 = static_cast<size_t>(unique_entries);
         if (use_bloom) {
@@ -1001,15 +1011,13 @@ public:
 
                 const size_t n_kmers = rlen - static_cast<size_t>(K) + 1;
 
-                // Pigeonhole stride-25 skip theorem (zero false negatives, 100% bit-exact):
-                // On an N-free read with all qt >= 3, any eligible high-Q systematic error requires
-                // 25 consecutive non-solid k-mers [pos-24, pos] (with pos in [25, n_kmers-2]), which
-                // must intersect {24, 49, 74, 99, 124, ...} (< n_kmers).
+                // Pigeonhole stride-25 skip theorem + explicit terminal k-mer probes (ki=0, ki=n_kmers-1)
+                // so errors inside the 5'/3' K-bp read ends are never skipped while clean reads still fast-skip.
                 if (!has_candidate_qual && !has_n) {
                     if (n_kmers <= static_cast<size_t>(K) + 1u) continue;
                     probe_c.clear();
                     probe_h.clear();
-                    for (size_t ki = static_cast<size_t>(K - 1); ki < n_kmers; ki += static_cast<size_t>(K)) {
+                    auto push_probe = [&](size_t ki) {
                         uint64_t pf = 0ULL;
                         for (int t = 0; t < K; ++t) {
                             pf = (pf << 2) | static_cast<uint64_t>(bases[ki + static_cast<size_t>(t)]);
@@ -1018,7 +1026,12 @@ public:
                         const uint64_t pc = (pf < pr) ? pf : pr;
                         probe_c.push_back(pc);
                         probe_h.push_back(splitmix64(pc));
+                    };
+                    push_probe(0u);
+                    for (size_t ki = static_cast<size_t>(K - 1); ki < n_kmers; ki += static_cast<size_t>(K)) {
+                        push_probe(ki);
                     }
+                    if (n_kmers > 1u) push_probe(n_kmers - 1u);
                     const size_t np = probe_c.size();
                     for (size_t pi = 0; pi < np; ++pi) {
                         counter.prefetch_slot(probe_h[pi]);
@@ -1133,7 +1146,9 @@ public:
 
                 size_t read_fixes = 0;
                 // Cap per-read edits to avoid over-editing divergent/contaminant reads
-                const size_t max_fixes_per_read = std::max<size_t>(1, rlen / 25);
+                const size_t max_fixes_per_read = is_meta
+                    ? std::max<size_t>(2u, rlen / 25u)
+                    : std::max<size_t>(4u, rlen / 12u);
 
                 for (size_t pos = 0; pos < rlen && read_fixes < max_fixes_per_read; ++pos) {
                     const uint8_t qt = quals[pos];
@@ -1177,7 +1192,7 @@ public:
 
                     const uint32_t base_orig = std::max<uint32_t>(1u, orig_med_cov);
                     const uint32_t min_alt_cov = (qt >= 3u)
-                        ? std::max<uint32_t>(std::max<uint32_t>(solid_thr * 2u, 10u), 8u * std::max<uint32_t>(1u, orig_avg_cov))
+                        ? std::max<uint32_t>(sys_min_alt, 8u * std::max<uint32_t>(1u, orig_avg_cov))
                         : std::max<uint32_t>(solid_thr + 2u, 4u * base_orig);
 
                     const uint8_t orig_b = bases[pos];
@@ -1227,7 +1242,7 @@ public:
                         const bool left_ok = (!has_left_kmer) || left_neighbor_solid;
                         const bool right_ok = (!has_right_kmer) || right_neighbor_solid;
                         const bool cov_ok = (qt >= 3u)
-                            ? (alt_avg_cov >= min_alt_cov && alt_min_cov >= std::max<uint32_t>(solid_thr * 2u, 10u))
+                            ? (alt_avg_cov >= min_alt_cov && alt_min_cov >= sys_min_alt)
                             : ((alt_avg_cov >= min_alt_cov) && (alt_min_cov >= solid_thr || (alt_solid + 1 >= alt_valid && alt_valid >= 6)));
 
                         if (ratio_ok && left_ok && right_ok && cov_ok) {
@@ -1378,6 +1393,228 @@ public:
                                 kcov[ki] = counter.get((kfwd[ki] < krc[ki]) ? kfwd[ki] : krc[ki]);
                             }
                             ++pos;
+                        }
+                    }
+                }
+
+                // Bidirectional Anchor-Walk EC: repairs clustered/phased tail and head errors
+                // (e.g. Illumina 3' GGC phasing errors spaced <25 bp apart) anchored from the longest solid run.
+                if (read_fixes < max_fixes_per_read && n_kmers >= 2u) {
+                    bool still_non_solid = false;
+                    for (size_t ki = 0u; ki < n_kmers; ++ki) {
+                        if (kvalid[ki] && kcov[ki] < solid_thr) {
+                            still_non_solid = true;
+                            break;
+                        }
+                    }
+                    if (still_non_solid) {
+                        size_t best_s = 0u, best_e = 0u, best_len = 0u;
+                        size_t cur_s = 0u, cur_len = 0u;
+                        for (size_t ki = 0u; ki < n_kmers; ++ki) {
+                            if (kvalid[ki] && kcov[ki] >= solid_thr) {
+                                if (cur_len == 0u) cur_s = ki;
+                                cur_len++;
+                                if (cur_len > best_len) {
+                                    best_len = cur_len;
+                                    best_s = cur_s;
+                                    best_e = ki;
+                                }
+                            } else {
+                                cur_len = 0u;
+                            }
+                        }
+                        const bool anchor_ok = (best_len >= 2u) || (
+                            !is_meta && best_len == 1u &&
+                            kcov[best_s] >= std::max<uint32_t>(solid_thr + 2u, 5u)
+                        );
+                        if (anchor_ok) {
+                            auto kmer_cov_window = [&](size_t start_pos, int dir) -> uint32_t {
+                                uint64_t wf = 0ULL;
+                                const size_t k_start = (dir > 0) ? (start_pos - static_cast<size_t>(K - 1)) : start_pos;
+                                for (int t = 0; t < K; ++t) {
+                                    wf = (wf << 2) | static_cast<uint64_t>(bases[k_start + static_cast<size_t>(t)]);
+                                }
+                                const uint64_t wr = codec.rev_comp(wf);
+                                return counter.get((wf < wr) ? wf : wr);
+                            };
+
+                            auto refresh_after_edit = [&](size_t pos, uint8_t old_b, uint8_t new_b) {
+                                const uint64_t xu = static_cast<uint64_t>(old_b ^ new_b);
+                                const size_t klo = (pos + 1u >= static_cast<size_t>(K)) ? (pos + 1u - static_cast<size_t>(K)) : 0u;
+                                const size_t khi = std::min(pos, n_kmers - 1u);
+                                for (size_t kj = klo; kj <= khi; ++kj) {
+                                    if (!kvalid[kj]) continue;
+                                    const size_t rel = pos - kj;
+                                    kfwd[kj] ^= (xu << (2u * (static_cast<size_t>(K - 1) - rel)));
+                                    krc[kj] ^= (xu << (2u * rel));
+                                    kcov[kj] = counter.get((kfwd[kj] < krc[kj]) ? kfwd[kj] : krc[kj]);
+                                }
+                            };
+
+                            auto lookahead_ok = [&](auto&& self, size_t cur_pos, int dir, size_t rem_steps, int edits_left) -> bool {
+                                if (rem_steps == 0u) return true;
+                                if (dir > 0 && cur_pos + 1u >= rlen) return true;
+                                if (dir < 0 && cur_pos == 0u) return true;
+                                const size_t npos = (dir > 0) ? (cur_pos + 1u) : (cur_pos - 1u);
+                                if (quals[npos] == 0u) return false;
+                                const uint32_t nc = kmer_cov_window(npos, dir);
+                                if (nc >= solid_thr) {
+                                    return self(self, npos, dir, rem_steps - 1u, edits_left);
+                                }
+                                if (edits_left <= 0) return false;
+                                const uint8_t qn = quals[npos];
+                                if (qn == 0u || qn == 4u) return false;
+                                if (strict_q1_only && qn != 1u) return false;
+                                if (is_meta && qn >= 3u) return false;
+                                const uint8_t save_b = bases[npos];
+                                uint32_t best_c = 0u, second_c = 0u;
+                                uint8_t best_b = 0u;
+                                int n_solid_alt = 0;
+                                for (uint8_t ab = 0u; ab < 4u; ++ab) {
+                                    if (ab == save_b) continue;
+                                    bases[npos] = ab;
+                                    const uint32_t ac = kmer_cov_window(npos, dir);
+                                    if (ac > best_c) { second_c = best_c; best_c = ac; best_b = ab; }
+                                    else if (ac > second_c) { second_c = ac; }
+                                    if (ac >= solid_thr) n_solid_alt++;
+                                }
+                                bases[npos] = save_b;
+                                if (n_solid_alt != 1 || best_c < solid_thr || second_c * 4u > best_c) {
+                                    return false;
+                                }
+                                bases[npos] = best_b;
+                                bool ok = self(self, npos, dir, rem_steps - 1u, edits_left - 1);
+                                bases[npos] = save_b;
+                                return ok;
+                            };
+
+                            auto walk_dir = [&](int dir) {
+                                size_t pos = (dir > 0) ? (best_e + static_cast<size_t>(K)) : best_s;
+                                while (read_fixes < max_fixes_per_read) {
+                                    if (dir > 0) {
+                                        if (pos >= rlen) break;
+                                    } else {
+                                        if (pos == 0u) break;
+                                        pos--;
+                                    }
+                                    const uint8_t qt = quals[pos];
+                                    if (qt == 0u) break;
+                                    const size_t ki = (dir > 0) ? (pos - static_cast<size_t>(K - 1)) : pos;
+                                    if (!kvalid[ki]) break;
+                                    const uint32_t cur_c = kmer_cov_window(pos, dir);
+                                    if (cur_c >= solid_thr) {
+                                        if (dir > 0) pos++;
+                                        continue;
+                                    }
+                                    // Trigger repair on non-solid k-mer (cur_c < solid_thr)
+                                    if (qt == 4u) break;
+                                    if (strict_q1_only && qt != 1u) break;
+                                    if (is_meta && qt >= 3u) break;
+                                    if (qt >= 3u) {
+                                        const uint32_t max_sys_orig = std::max<uint32_t>(3u, static_cast<uint32_t>(peak_cov / 30u));
+                                        if (cur_c > max_sys_orig) break;
+                                    }
+
+                                    const uint32_t req_cov = (qt >= 3u)
+                                        ? std::max<uint32_t>(
+                                              (peak_cov >= 14u) ? sys_min_alt : (solid_thr + 2u),
+                                              4u * std::max<uint32_t>(1u, cur_c))
+                                        : std::max<uint32_t>(solid_thr + 1u, 3u * std::max<uint32_t>(1u, cur_c));
+
+                                    const uint8_t orig_b = bases[pos];
+                                    std::array<uint32_t, 4> cand_c{};
+                                    cand_c[orig_b & 3u] = cur_c;
+                                    for (uint8_t ab = 0u; ab < 4u; ++ab) {
+                                        if (ab == orig_b) continue;
+                                        bases[pos] = ab;
+                                        cand_c[ab] = kmer_cov_window(pos, dir);
+                                    }
+                                    bases[pos] = orig_b;
+
+                                    const size_t rem = std::min<size_t>(
+                                        (dir > 0) ? (rlen - 1u - pos) : pos,
+                                        4u
+                                    );
+                                    int chosen = -1;
+                                    uint32_t chosen_cov = 0u;
+
+                                    if (rem <= 1u) {
+                                        uint8_t best_ab = orig_b;
+                                        uint32_t best_c = cand_c[orig_b & 3u];
+                                        uint32_t second_c = 0u;
+                                        for (uint8_t ab = 0u; ab < 4u; ++ab) {
+                                            if (ab == orig_b) continue;
+                                            if (cand_c[ab] > best_c) {
+                                                second_c = best_c;
+                                                best_c = cand_c[ab];
+                                                best_ab = ab;
+                                            } else if (cand_c[ab] > second_c) {
+                                                second_c = cand_c[ab];
+                                            }
+                                        }
+                                        if (best_ab != orig_b &&
+                                            best_c >= std::max<uint32_t>(req_cov, solid_thr + 2u) &&
+                                            second_c < solid_thr &&
+                                            second_c * 5u <= best_c &&
+                                            (qt < 3u || is_sys_err_context_safe(pos, best_ab))) {
+                                            chosen = static_cast<int>(best_ab);
+                                            chosen_cov = best_c;
+                                        }
+                                    } else {
+                                        int n_pass = 0;
+                                        uint32_t best_pass_c = 0u;
+                                        int best_pass_b = -1;
+                                        for (uint8_t ab = 0u; ab < 4u; ++ab) {
+                                            if (ab == orig_b) continue;
+                                            if (cand_c[ab] < req_cov) continue;
+                                            if (qt >= 3u && !is_sys_err_context_safe(pos, ab)) continue;
+                                            bases[pos] = ab;
+                                            bool pass = lookahead_ok(lookahead_ok, pos, dir, rem, 1);
+                                            bases[pos] = orig_b;
+                                            if (pass) {
+                                                n_pass++;
+                                                best_pass_b = static_cast<int>(ab);
+                                                best_pass_c = cand_c[ab];
+                                            }
+                                        }
+                                        if (n_pass == 1 && best_pass_b >= 0) {
+                                            bool rival_ok = true;
+                                            for (uint8_t ab = 0u; ab < 4u; ++ab) {
+                                                if (static_cast<int>(ab) == best_pass_b) continue;
+                                                if (cand_c[ab] >= solid_thr || cand_c[ab] * 4u >= best_pass_c) {
+                                                    rival_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if (rival_ok) {
+                                                chosen = best_pass_b;
+                                                chosen_cov = best_pass_c;
+                                            }
+                                        }
+                                    }
+
+                                    if (chosen < 0) break;
+                                    if (is_meta) {
+                                        const double p_err = (qt == 1u) ? 0.04 : 0.008;
+                                        const double tot_c = static_cast<double>(cur_c + chosen_cov);
+                                        const double e_err = tot_c * p_err;
+                                        if (cur_c >= 2u && static_cast<double>(cur_c) > e_err + 3.0 * std::sqrt(std::max(0.25, e_err))) {
+                                            break;
+                                        }
+                                    }
+                                    const uint8_t new_b = static_cast<uint8_t>(chosen);
+                                    bases[pos] = new_b;
+                                    quals[pos] = 4u;
+                                    detail_ec::write_corrected_base(pool, beg + static_cast<uint64_t>(pos), new_b);
+                                    read_fixes++;
+                                    total_bases_fixed++;
+                                    refresh_after_edit(pos, orig_b, new_b);
+                                    if (dir > 0) pos++;
+                                }
+                            };
+
+                            walk_dir(+1);
+                            walk_dir(-1);
                         }
                     }
                 }

@@ -259,7 +259,7 @@ public:
         std::vector<size_t>* comp_len_out = nullptr
     ) const;
     size_t prune_low_local_coverage_branches(const std::string& mode);
-    size_t clip_tips(const std::string& mode);
+    size_t clip_tips(const std::string& mode, double eff_read_len = 0.0);
     size_t pop_bubbles(const std::string& mode, bool post_pe = true, double mean_read_len = 0.0);
     size_t pop_superbubbles(const std::string& mode, bool post_pe = false, double mean_read_len = 0.0);
     size_t remove_weak_bridges(const std::string& mode);

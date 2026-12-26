@@ -17,6 +17,21 @@ public:
         return (static_cast<uint64_t>(n.u) << 1) | static_cast<uint64_t>(n.dir);
     }
 
+    static size_t bridge_dead_ends_by_spanning_reads(
+        BidirectedUnitigGraph& g,
+        const ReadPathStore& rps,
+        const ReadPairPool* pool,
+        const MergeReport* merged_pool,
+        int threads,
+        const std::string& mode = "isolate"
+    );
+
+    static size_t bridge_dead_ends_by_exact_overlap(
+        BidirectedUnitigGraph& g,
+        const ReadPathStore& rps,
+        const std::string& mode = "isolate"
+    );
+
     static size_t bridge_dead_ends(
         BidirectedUnitigGraph& g,
         const ReadPathStore& rps,

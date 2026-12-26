@@ -84,7 +84,16 @@ inline size_t inject_prior_graph(
         return true;
     };
 
-    auto count_seq_kmers_support = [&](std::string_view sv, size_t& total_km, size_t& hit_km) {
+    auto seam_min_support = [&](double path_min_cov) noexcept -> uint32_t {
+        if (min_cov < 3u) return 1u;
+        if (!is_meta) {
+            return (cur_main_peak >= 15) ? std::max<uint32_t>(2u, (min_cov + 1u) / 2u) : 1u;
+        }
+        // 宏基因组中低丰度伴生菌的 path_min_cov 可能远低于主峰，仅对高覆盖路径抬高分叉接缝门槛
+        return (path_min_cov >= 25.0) ? std::max<uint32_t>(2u, (min_cov + 1u) / 2u) : 1u;
+    };
+
+    auto count_seq_kmers_support = [&](std::string_view sv, uint32_t req_min_c, size_t& total_km, size_t& hit_km) {
         total_km = 0u;
         hit_km = 0u;
         if (sv.size() < static_cast<size_t>(k)) return;
@@ -107,13 +116,14 @@ inline size_t inject_prior_graph(
             const uint64_t h = KmerHasher<IntType>{}(ck);
             const int p = CanonicalKmerTable<IntType>::part_of_hash(h);
             const uint32_t* existing = table.parts[static_cast<size_t>(p)].find_by_hash(ck, h);
-            if ((existing && (*existing & max_mask) >= 1u) || table.bloom_test_only(p, h)) {
+            const uint32_t c_ex = existing ? (*existing & max_mask) : 0u;
+            if (c_ex >= req_min_c || (req_min_c <= 1u && table.bloom_test_only(p, h))) {
                 hit_km++;
             }
         }
     };
 
-    auto raise_seq_kmers = [&](std::string_view sv, uint32_t eff_cov, bool require_bloom_or_hit, bool lock_shards) -> size_t {
+    auto raise_seq_kmers = [&](std::string_view sv, uint32_t eff_cov, bool require_bloom_or_hit, bool lock_shards, uint32_t req_min_c = 1u) -> size_t {
         if (sv.size() < static_cast<size_t>(k)) return 0u;
         size_t local_raised = 0u;
         IntType fwd = table.codec.zero();
@@ -139,7 +149,7 @@ inline size_t inject_prior_graph(
                 uint32_t* existing = mp.find_by_hash(ck, h);
                 uint32_t cur_c = existing ? (*existing & max_mask) : 0u;
                 if (cur_c < min_cov) {
-                    if (require_bloom_or_hit && cur_c == 0u && !table.bloom_test_only(p, h)) {
+                    if (require_bloom_or_hit && cur_c < req_min_c && !(req_min_c <= 1u && table.bloom_test_only(p, h))) {
                         continue;
                     }
                     mp.raise_min_with_hash(ck, h, eff_cov);
@@ -149,7 +159,7 @@ inline size_t inject_prior_graph(
                 uint32_t* existing = mp.find_by_hash(ck, h);
                 uint32_t cur_c = existing ? (*existing & max_mask) : 0u;
                 if (cur_c < min_cov) {
-                    if (require_bloom_or_hit && cur_c == 0u && !table.bloom_test_only(p, h)) {
+                    if (require_bloom_or_hit && cur_c < req_min_c && !(req_min_c <= 1u && table.bloom_test_only(p, h))) {
                         continue;
                     }
                     mp.raise_min_with_hash(ck, h, eff_cov);
@@ -238,16 +248,17 @@ inline size_t inject_prior_graph(
                         }
 
                         const bool strict_check = (hops > 1) || is_bifurc_first;
+                        const uint32_t req_min_c = strict_check ? seam_min_support(path_min_cov) : 1u;
                         if (strict_check) {
                             size_t total_km = 0u;
                             size_t hit_km = 0u;
-                            count_seq_kmers_support(seam, total_km, hit_km);
+                            count_seq_kmers_support(seam, req_min_c, total_km, hit_km);
                             if (total_km == 0u || hit_km < 2u ||
                                 static_cast<double>(hit_km) < 0.60 * static_cast<double>(total_km)) {
                                 return;
                             }
                         }
-                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), strict_check, false);
+                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), strict_check, false, req_min_c);
                     };
 
                     std::function<void(OrientNode, int, size_t, double)> dfs =

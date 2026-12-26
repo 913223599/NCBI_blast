@@ -22,6 +22,7 @@ set(NGCS_TEST_SOURCES
     tests/test_wave8_to_11.cpp
     tests/test_wave12.cpp
     tests/test_wave14.cpp
+    tests/test_wave15.cpp
 )
 
 add_executable(ngcs_cxx_engine ngcs_unitig_engine.cpp ${NGCS_CORE_SOURCES})

@@ -3,9 +3,9 @@
 #ifndef NGCS_COMPACT_DBG_V2_HPP
 #define NGCS_COMPACT_DBG_V2_HPP
 
-#include "dbg_containers_io.hpp"
-#include "kmer_table_v2.hpp"
-#include "bidirected_graph_v2.hpp"
-#include "prior_projection_v2.hpp"
+#include "dbg_containers_io.hpp" // IWYU pragma: export
+#include "kmer_table_v2.hpp" // IWYU pragma: export
+#include "bidirected_graph_v2.hpp" // IWYU pragma: export
+#include "prior_projection_v2.hpp" // IWYU pragma: export
 
 #endif // NGCS_COMPACT_DBG_V2_HPP

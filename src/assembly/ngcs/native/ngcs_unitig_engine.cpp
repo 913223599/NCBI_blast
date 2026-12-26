@@ -296,7 +296,8 @@ BidirectedUnitigGraph run_single_tier(
     size_t est_unique_hint,
     size_t prev_distinct_kmers,
     TierStats& stats,
-    const std::vector<std::string>* extra_priors = nullptr
+    const std::vector<std::string>* extra_priors = nullptr,
+    int p75_merged_len = 0
 ) {
     auto t0 = std::chrono::steady_clock::now();
     stats.k = k;
@@ -416,7 +417,10 @@ BidirectedUnitigGraph run_single_tier(
     BidirectedUnitigGraph graph(k);
     graph.build_from_unitigs(std::move(raw_unitigs));
     // Defer aggressive bubble popping until after repeat resolution
-    graph.simplify_until_converged(mode, 16, /*post_pe=*/false, mean_read_len);
+    const double eff_tip_read_len = (k >= 77 && merged_pool != nullptr && p75_merged_len > static_cast<int>(mean_read_len))
+        ? std::max(mean_read_len, static_cast<double>(p75_merged_len))
+        : mean_read_len;
+    graph.simplify_until_converged(mode, 16, /*post_pe=*/false, eff_tip_read_len);
     if (is_final_tier) {
         graph.clean_short_isolated_noise(mode);
     }
@@ -454,27 +458,28 @@ BidirectedUnitigGraph dispatch_tier(
     size_t est_unique_hint,
     size_t prev_distinct_kmers,
     TierStats& stats,
-    const std::vector<std::string>* extra_priors = nullptr
+    const std::vector<std::string>* extra_priors = nullptr,
+    int p75_merged_len = 0
 ) {
     if (k <= 32) {
         return run_single_tier<uint64_t>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
         );
     } else if (k <= 96) {
         return run_single_tier<uint192_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
         );
     } else if (k <= 128) {
         return run_single_tier<uint256_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
         );
     } else {
         return run_single_tier<uint512_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
         );
     }
 }
@@ -915,7 +920,8 @@ int main(int argc, char** argv) {
             est_unique_hint,
             prev_distinct_kmers,
             ts,
-            pending_extra_priors.empty() ? nullptr : &pending_extra_priors
+            pending_extra_priors.empty() ? nullptr : &pending_extra_priors,
+            p75_merged_len
         );
         pending_extra_priors.clear();
         // Mid-tier phasing (meta k=77) and local dead-end extension (meta k=77; isolate/meta k=99)
@@ -1060,8 +1066,26 @@ int main(int argc, char** argv) {
         final_ins = rps.ins;
 
         std::cout << "[Stage] Dead-end local gap bridging...\n" << std::flush;
-        // Up to 2 dead-end bridging rounds with incremental ReadPathStore refresh between rounds
-        // so round 2 sees newly contracted bridge nodes and updated end coordinates.
+        const double final_eff_tip_read_len = (last_executed_k >= 77 && active_merged_ptr != nullptr && p75_merged_len > static_cast<int>(rstats.mean_len))
+            ? std::max(rstats.mean_len, static_cast<double>(p75_merged_len))
+            : rstats.mean_len;
+        // First pass: direct unmapped raw/merged spanning-read dead-end bridging (up to 2 rounds)
+        for (int sp_rd = 0; sp_rd < 2; ++sp_rd) {
+            GraphSnapshot snap = GraphSnapshot::capture(final_graph);
+            size_t sp_bridges = DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
+                final_graph, rps, pool.loaded ? &pool : nullptr, active_merged_ptr, threads, mode
+            );
+            deadend_bridges += sp_bridges;
+            if (sp_bridges == 0u) break;
+            final_graph.contract_linear_paths();
+            final_graph.clip_tips(mode, final_eff_tip_read_len);
+            final_graph.contract_linear_paths();
+            rps.incremental_rebuild(
+                final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+            );
+            final_ins = rps.ins;
+        }
+        // Second pass: PE-guided local dead-end bridging (up to 2 rounds)
         for (int de_rd = 0; de_rd < 2; ++de_rd) {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t round_bridges = DeadEndLocalAssembler::bridge_dead_ends(
@@ -1075,13 +1099,28 @@ int main(int argc, char** argv) {
             );
             final_ins = rps.ins;
         }
+        // Third pass: global-unique exact suffix-prefix overlap dead-end closure
+        {
+            GraphSnapshot snap = GraphSnapshot::capture(final_graph);
+            size_t ov_bridges = DeadEndLocalAssembler::bridge_dead_ends_by_exact_overlap(
+                final_graph, rps, mode
+            );
+            if (ov_bridges > 0u) {
+                deadend_bridges += ov_bridges;
+                final_graph.contract_linear_paths();
+                rps.incremental_rebuild(
+                    final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
+                final_ins = rps.ins;
+            }
+        }
 
         // Pre-phasing low-depth error micro-bubble cleanup clears noise before haplotype phasing
         {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t pre_sb = final_graph.pop_superbubbles(mode, /*post_pe=*/false, rstats.mean_len);
             if (pre_sb > 0u) {
-                final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, rstats.mean_len);
+                final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, final_eff_tip_read_len);
                 rps.incremental_rebuild(
                     final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
                 );
@@ -1096,6 +1135,7 @@ int main(int argc, char** argv) {
                 final_graph, rps, mode
             );
             if (phased_bubble_sites > 0) {
+                final_graph.clip_tips(mode, final_eff_tip_read_len);
                 final_graph.contract_linear_paths();
                 rps.incremental_rebuild(
                     final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr

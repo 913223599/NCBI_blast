@@ -396,10 +396,13 @@ size_t BidirectedUnitigGraph::prune_low_local_coverage_branches(const std::strin
     return pruned;
 }
 
-size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
+size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read_len) {
     bool is_meta = (mode == "metagenome" || mode == "meta");
     double tip_ratio = is_meta ? 0.30 : 0.50;
     size_t max_tip_len = static_cast<size_t>(std::max(2 * k + 20, 150));
+    size_t ext_tip_len = (eff_read_len > 0.0)
+        ? std::max<size_t>(max_tip_len, static_cast<size_t>(std::ceil(eff_read_len)) + 30u)
+        : max_tip_len;
     std::vector<uint32_t> comp_id;
     std::vector<double> comp_med = compute_component_median_cov(&comp_id);
     size_t clipped = 0;
@@ -412,7 +415,7 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
 
     for (uint32_t u = 0; u < static_cast<uint32_t>(nodes.size()); ++u) {
         if (!nodes[u].active || nodes[u].is_circular) continue;
-        if (nodes[u].seq.size() >= max_tip_len) continue;
+        if (nodes[u].seq.size() >= ext_tip_len) continue;
 
         OrientNode fwd{u, 0};
         int dl = in_deg(fwd);
@@ -420,25 +423,38 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
         if (!((dl == 0 && dr > 0) || (dr == 0 && dl > 0))) continue;
 
         double max_sib_cov = 0.0;
+        double max_anchor_cov = 0.0;
+        size_t max_anchor_len = 0u;
         bool has_sibling = false;
         bool has_strong_sib = false;
+        bool has_non_de_sib = false;
         const size_t u_len = nodes[u].seq.size();
         if (dl == 0 && dr > 0) {
             for (const auto& tgt : outs(fwd)) {
+                if (tgt.u != u && nodes[tgt.u].active) {
+                    max_anchor_cov = std::max(max_anchor_cov, nodes[tgt.u].cov);
+                    max_anchor_len = std::max(max_anchor_len, nodes[tgt.u].seq.size());
+                }
                 for (const auto& sib : ins(tgt)) {
                     if (sib.u == u || !nodes[sib.u].active) continue;
                     has_sibling = true;
                     if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
                     if (sib_is_strong(sib, sib.rc(), u_len)) has_strong_sib = true;
+                    if (nodes[sib.u].is_circular || out_deg(sib.rc()) > 0) has_non_de_sib = true;
                 }
             }
         } else {
             for (const auto& src : ins(fwd)) {
+                if (src.u != u && nodes[src.u].active) {
+                    max_anchor_cov = std::max(max_anchor_cov, nodes[src.u].cov);
+                    max_anchor_len = std::max(max_anchor_len, nodes[src.u].seq.size());
+                }
                 for (const auto& sib : outs(src)) {
                     if (sib.u == u || !nodes[sib.u].active) continue;
                     has_sibling = true;
                     if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
                     if (sib_is_strong(sib, sib, u_len)) has_strong_sib = true;
+                    if (nodes[sib.u].is_circular || out_deg(sib) > 0) has_non_de_sib = true;
                 }
             }
         }
@@ -448,9 +464,19 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
         double local_med = (cid != UINT32_MAX && cid < comp_med.size()) ? comp_med[cid] : 0.0;
         double c = nodes[u].cov;
         double ref_cov = max_sib_cov;
-        bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 2.5 * local_med && c >= 0.50 * local_med && c >= 5.0);
+        bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 1.6 * local_med && c >= 0.50 * local_med && c >= 5.0);
+        bool in_err_cov = (c <= 4.0) || (local_med > 0.0 && c < 0.25 * local_med);
         bool should_clip = false;
-        if (!is_meta) {
+        if (u_len >= max_tip_len) {
+            // Extended merged-read dead-end error tip zone [max_tip_len, ext_tip_len)
+            if (has_strong_sib && !matches_real_comp) {
+                if (!is_meta) {
+                    should_clip = (c <= 2.2) || (ref_cov > 0.0 && c < 0.38 * ref_cov);
+                } else {
+                    should_clip = (c <= 2.1 && ref_cov >= 2.5 * c);
+                }
+            }
+        } else if (!is_meta) {
             bool is_err_tip = (c <= 1.5) || (c <= 2.1 && (ref_cov >= 3.0 || has_strong_sib));
             bool is_low_ratio_tip = (ref_cov > 0.0 && c < tip_ratio * ref_cov);
             bool is_short_dom_tip = (
@@ -458,7 +484,15 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
                 has_strong_sib &&
                 (c < ref_cov || (u_len <= static_cast<size_t>(k + 25) && c <= ref_cov))
             );
-            should_clip = (is_err_tip || is_short_dom_tip || is_low_ratio_tip) && !matches_real_comp;
+            bool is_short_blind_end = (
+                u_len <= static_cast<size_t>(k + 25) &&
+                has_non_de_sib &&
+                in_err_cov &&
+                max_anchor_len >= static_cast<size_t>(2 * k) &&
+                max_anchor_cov > 0.0 &&
+                c < 0.65 * max_anchor_cov
+            );
+            should_clip = (is_err_tip || is_short_dom_tip || is_short_blind_end || is_low_ratio_tip) && !matches_real_comp;
         } else {
             bool is_err_tip = (c <= 1.2);
             bool is_low_ratio_tip = (ref_cov > 0.0 && c < tip_ratio * ref_cov);
@@ -503,7 +537,7 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
             if (!has_sibling || max_sib_cov <= 0.0) continue;
             bool is_err_root = (rc <= 1.5) || (rc <= 2.1 && (max_sib_cov >= 3.0 || (!is_meta && has_strong_sib)));
             bool is_low_root = (rc < tip_ratio * max_sib_cov);
-            bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 2.5 * local_med && rc >= 0.50 * local_med && rc >= 5.0);
+            bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 1.6 * local_med && rc >= 0.50 * local_med && rc >= 5.0);
             bool is_dom_root = (!is_meta && has_strong_sib && rc < max_sib_cov && ru_len <= static_cast<size_t>(2 * k));
             if (!(is_err_root || (is_low_root && !matches_real_comp) || (is_dom_root && !matches_real_comp))) continue;
             const bool strict_dom_mode = !(is_err_root || (is_low_root && !matches_real_comp));
@@ -574,12 +608,15 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
 
     // Break symmetric low-coverage short dead-end tip deadlocks at strong isolate trunk ends
     if (!is_meta) {
+        const size_t short_lim = static_cast<size_t>(k + 60);
         const size_t sym_max_len = static_cast<size_t>(2 * k);
         const size_t min_anchor_len = static_cast<size_t>(2 * k);
         for (uint32_t u = 0; u < static_cast<uint32_t>(n_nodes); ++u) {
             if (!nodes[u].active || nodes[u].is_circular) continue;
             if (nodes[u].seq.size() < min_anchor_len || nodes[u].cov < 4.0) continue;
             const double anc_cov = nodes[u].cov;
+            const uint32_t u_cid = comp_id[u];
+            const double local_med = (u_cid != UINT32_MAX && u_cid < comp_med.size()) ? comp_med[u_cid] : 0.0;
             for (uint8_t d = 0; d < 2; ++d) {
                 OrientNode anc{u, d};
                 const auto olist = outs(anc);
@@ -590,15 +627,23 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode) {
                     OrientNode t = olist[i];
                     if (t.u == u || !nodes[t.u].active || nodes[t.u].is_circular ||
                         nodes[t.u].seq.size() > sym_max_len ||
-                        out_deg(t) != 0 || in_deg(t) != 1 ||
-                        nodes[t.u].cov > 2.2 || nodes[t.u].cov > 0.50 * anc_cov) {
+                        out_deg(t) != 0 || in_deg(t) != 1) {
+                        all_short_tips = false;
+                        break;
+                    }
+                    const double tcov = nodes[t.u].cov;
+                    const bool in_err_cov = (tcov <= 4.0) || (local_med > 0.0 && tcov < 0.25 * local_med);
+                    const bool cov_ok = (nodes[t.u].seq.size() <= short_lim)
+                        ? (in_err_cov && tcov <= 0.60 * anc_cov)
+                        : (tcov <= 2.2 && tcov <= 0.50 * anc_cov);
+                    if (!cov_ok) {
                         all_short_tips = false;
                         break;
                     }
                     const auto& best_nd = nodes[olist[best_idx].u];
                     const auto& cur_nd = nodes[t.u];
-                    if (cur_nd.seq.size() > best_nd.seq.size() ||
-                        (cur_nd.seq.size() == best_nd.seq.size() && cur_nd.cov > best_nd.cov)) {
+                    if (cur_nd.cov > best_nd.cov + 0.05 ||
+                        (std::fabs(cur_nd.cov - best_nd.cov) <= 0.05 && cur_nd.seq.size() > best_nd.seq.size())) {
                         best_idx = i;
                     }
                 }
@@ -1242,9 +1287,17 @@ size_t BidirectedUnitigGraph::remove_weak_bridges(const std::string& mode) {
             if (has_right_comp) break;
         }
         if (!is_meta) {
-            // Protect unique high-GC bridges: require a competing higher-coverage branch on at least one flank
-            if ((has_left_comp || has_right_comp) &&
-                ref_cov >= 15.0 && c < 0.05 * ref_cov && (c <= 4.0 || ref_cov >= 100.0)) {
+            // Protect unique high-GC bridges: require a competing higher-coverage branch on at least one flank;
+            // also remove bilateral-competing short low-cov chimeric bridges (<=2*k+10, cov<=2.2, ref>=2.5*c).
+            bool is_bilateral_chimeric = (
+                has_left_comp && has_right_comp &&
+                l_ns.size() == 1u && r_ns.size() == 1u &&
+                nodes[u].seq.size() <= static_cast<size_t>(2 * k + 10) &&
+                c <= 2.2 && ref_cov >= 2.5 * c
+            );
+            if (is_bilateral_chimeric ||
+                ((has_left_comp || has_right_comp) &&
+                 ref_cov >= 15.0 && c < 0.05 * ref_cov && (c <= 4.0 || ref_cov >= 100.0))) {
                 is_weak = true;
             }
         } else {
@@ -1274,7 +1327,7 @@ size_t BidirectedUnitigGraph::simplify_until_converged(
         size_t ops = 0;
         ops += contract_linear_paths();
         ops += prune_low_local_coverage_branches(mode);
-        ops += clip_tips(mode);
+        ops += clip_tips(mode, mean_read_len);
         ops += remove_weak_bridges(mode);
         ops += pop_bubbles(mode, post_pe, mean_read_len);
         ops += contract_linear_paths();
