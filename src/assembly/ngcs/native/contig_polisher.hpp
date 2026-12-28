@@ -96,6 +96,15 @@ inline bool strand_support_ok(
     return true;
 }
 
+inline double strand_bias_zero_p(uint32_t tot_err, uint32_t depth, uint32_t ref_err) noexcept {
+    if (ref_err == 0u || tot_err < ref_err || depth < tot_err) return 1.0;
+    const double lp = std::lgamma(static_cast<double>(tot_err) + 1.0)
+                    - std::lgamma(static_cast<double>(tot_err - ref_err) + 1.0)
+                    - std::lgamma(static_cast<double>(depth) + 1.0)
+                    + std::lgamma(static_cast<double>(depth - ref_err) + 1.0);
+    return std::exp(lp);
+}
+
 struct IndelCall {
     bool valid = false;
     uint32_t pos = 0;
@@ -502,11 +511,14 @@ public:
         const ReadPairPool& pool,
         int threads,
         int seed_k = 25,
-        bool allow_indel = true
+        bool allow_indel = true,
+        const std::string& mode = "isolate",
+        int max_snp_passes = 2
     ) {
         auto t0 = std::chrono::steady_clock::now();
         PolishReport rep;
         if (contigs.empty() || !pool.loaded || pool.slot_count() == 0u) return rep;
+        const bool is_meta = (mode == "metagenome" || mode == "meta");
 
         const int sk = std::clamp(seed_k, 17, 31);
         const int n_threads = std::max(1, threads);
@@ -536,8 +548,12 @@ public:
         };
         static constexpr uint32_t DUP_MARK = UINT32_MAX;
 
-        size_t cursor = 0;
-        while (cursor < active_idxs.size()) {
+        const int n_passes = std::max(1, max_snp_passes);
+        for (int pass = 0; pass < n_passes; ++pass) {
+            const bool pass_allow_indel = (pass == 0) && allow_indel;
+            bool pass_modified = false;
+            size_t cursor = 0;
+            while (cursor < active_idxs.size()) {
             std::vector<size_t> batch;
             size_t batch_bases = 0;
             while (cursor < active_idxs.size()) {
@@ -901,38 +917,93 @@ public:
                     const size_t c_cnt_off = cnt_off[primary.local_ci];
                     const uint8_t* c2_base = batch_c2bit.data() + c_ext_off;
 
-                    // Try ungapped extension in 2-bit space when no strong same-contig indel hint overrides it
+                    // Try ungapped extension in 2-bit space (full-read with clustered multi-mm tolerance,
+                    // plus partial overhanging reads on non-circular contig terminals).
                     bool ungapped_ok = false;
                     bool skip_ref_pollute = false;
-                    if (!has_same_contig_indel_hint &&
-                        primary.r_start >= 0 &&
-                        static_cast<size_t>(primary.r_start) + rlen <= cseq.size()) {
-                        const size_t start_pos = static_cast<size_t>(primary.r_start);
-                        const uint8_t* c2_seg = c2_base + start_pos;
-                        const uint8_t* q2 = q2buf.data();
-                        if (std::memcmp(q2, c2_seg, rlen) == 0) {
-                            ungapped_ok = true;
-                        } else {
-                            int mm = 0;
-                            bool mm_near_left = false;
-                            bool mm_near_right = false;
-                            bool mm_interior = false;
-                            for (size_t i = 0; i < rlen; ++i) {
-                                if (q2[i] != c2_seg[i]) {
-                                    if (++mm > 2) break;
-                                    if (i < 5u) mm_near_left = true;
-                                    else if (i + 5u >= rlen) mm_near_right = true;
-                                    else mm_interior = true;
+                    bool partial_ov_ok = false;
+                    size_t ov_r_lo = 0u, ov_r_hi = 0u, ov_q_lo = 0u;
+                    const int max_mm_full = std::clamp<int>(static_cast<int>(rlen / 25u), 3, 5);
+                    int full_mm_cnt = 0;
+                    std::array<size_t, 5> mm_q_pos{};
+
+                    if (!has_same_contig_indel_hint) {
+                        if (primary.r_start >= 0 &&
+                            static_cast<size_t>(primary.r_start) + rlen <= cseq.size()) {
+                            const size_t start_pos = static_cast<size_t>(primary.r_start);
+                            const uint8_t* c2_seg = c2_base + start_pos;
+                            const uint8_t* q2 = q2buf.data();
+                            if (std::memcmp(q2, c2_seg, rlen) == 0) {
+                                ungapped_ok = true;
+                            } else {
+                                int mm = 0;
+                                bool mm_near_left = false;
+                                bool mm_near_right = false;
+                                bool mm_interior = false;
+                                for (size_t i = 0; i < rlen; ++i) {
+                                    if (q2[i] != c2_seg[i]) {
+                                        if (mm < 5) mm_q_pos[static_cast<size_t>(mm)] = i;
+                                        if (++mm > max_mm_full) break;
+                                        if (i < 5u) mm_near_left = true;
+                                        else if (i + 5u >= rlen) mm_near_right = true;
+                                        else mm_interior = true;
+                                    }
+                                }
+                                if (mm <= max_mm_full) {
+                                    // Reject dispersed mm>=3 reads (span > 30 bp) typical of paralogous repeats
+                                    bool dispersed_multi_mm = false;
+                                    if (mm >= 3) {
+                                        size_t min_mp = mm_q_pos[0];
+                                        size_t max_mp = mm_q_pos[0];
+                                        for (int mi = 1; mi < mm && mi < 5; ++mi) {
+                                            if (mm_q_pos[static_cast<size_t>(mi)] < min_mp) min_mp = mm_q_pos[static_cast<size_t>(mi)];
+                                            if (mm_q_pos[static_cast<size_t>(mi)] > max_mp) max_mp = mm_q_pos[static_cast<size_t>(mi)];
+                                        }
+                                        if (max_mp - min_mp > 30u) dispersed_multi_mm = true;
+                                    }
+                                    if (dispersed_multi_mm) {
+                                        skip_ref_pollute = true;
+                                    } else if (mm > 0 && mm <= 2 && !mm_interior &&
+                                        detail_polisher::terminal_mm_explained_by_indel_2bit(
+                                            c2_base, cseq.size(), q2, rlen, start_pos, mm_near_left, mm_near_right)) {
+                                        // Read end clips into a real indel edge: block from polluting ref counts
+                                        skip_ref_pollute = true;
+                                    } else {
+                                        ungapped_ok = true;
+                                        full_mm_cnt = mm;
+                                    }
                                 }
                             }
-                            if (mm <= 2) {
-                                if (mm > 0 && !mm_interior &&
+                        } else if (!circ_ci && primary.votes >= 2) {
+                            // Terminal overhanging read against non-circular contig ends
+                            const int64_t r_lo64 = std::max<int64_t>(0, primary.r_start);
+                            const int64_t r_hi64 = std::min<int64_t>(static_cast<int64_t>(orig_L), primary.r_start + static_cast<int64_t>(rlen));
+                            const int64_t ov_len64 = r_hi64 - r_lo64;
+                            const int64_t min_ov = std::max<int64_t>(static_cast<int64_t>(sk) + 15, static_cast<int64_t>(rlen / 2u));
+                            if (ov_len64 >= min_ov) {
+                                const size_t r_lo = static_cast<size_t>(r_lo64);
+                                const size_t r_hi = static_cast<size_t>(r_hi64);
+                                const size_t q_lo = static_cast<size_t>(r_lo64 - primary.r_start);
+                                const size_t ov_len = static_cast<size_t>(ov_len64);
+                                const uint8_t* c2_seg = c2_base + r_lo;
+                                const uint8_t* q2_seg = q2buf.data() + q_lo;
+                                int mm = 0;
+                                bool mm_near_l = false, mm_near_r = false, mm_int = false;
+                                for (size_t i = 0; i < ov_len; ++i) {
+                                    if (q2_seg[i] != c2_seg[i]) {
+                                        if (++mm > 2) break;
+                                        if (i < 5u) mm_near_l = true;
+                                        else if (i + 5u >= ov_len) mm_near_r = true;
+                                        else mm_int = true;
+                                    }
+                                }
+                                if (mm <= 2 && !(mm > 0 && !mm_int &&
                                     detail_polisher::terminal_mm_explained_by_indel_2bit(
-                                        c2_base, cseq.size(), q2, rlen, start_pos, mm_near_left, mm_near_right)) {
-                                    // Read end clips into a real indel edge: block from polluting ref counts
-                                    skip_ref_pollute = true;
-                                } else {
-                                    ungapped_ok = true;
+                                        c2_base, orig_L, q2_seg, ov_len, r_lo, mm_near_l, mm_near_r))) {
+                                    partial_ov_ok = true;
+                                    ov_r_lo = r_lo;
+                                    ov_r_hi = r_hi;
+                                    ov_q_lo = q_lo;
                                 }
                             }
                         }
@@ -943,9 +1014,18 @@ public:
                         if (primary.votes < 2) continue;
                         const size_t start_pos = static_cast<size_t>(primary.r_start);
                         const uint8_t* q2 = q2buf.data();
+                        auto skip_tail_mm = [&](size_t qi) noexcept -> bool {
+                            if (full_mm_cnt < 3) return false;
+                            if (qi >= 5u && qi + 5u < rlen) return false;
+                            for (int mi = 0; mi < full_mm_cnt && mi < 5; ++mi) {
+                                if (mm_q_pos[static_cast<size_t>(mi)] == qi) return true;
+                            }
+                            return false;
+                        };
                         if (use_thread_local_cnt) {
                             uint16_t* target_local = fwd ? local_fwd_ptr : local_rev_ptr;
                             for (size_t i = 0; i < rlen; ++i) {
+                                if (skip_tail_mm(i)) continue;
                                 size_t rp = start_pos + i;
                                 if (circ_ci && rp >= orig_L) rp -= orig_L;
                                 if (rp >= orig_L) continue;
@@ -957,6 +1037,7 @@ public:
                         } else {
                             auto& target = fwd ? fwd_cnt : rev_cnt;
                             for (size_t i = 0; i < rlen; ++i) {
+                                if (skip_tail_mm(i)) continue;
                                 size_t rp = start_pos + i;
                                 if (circ_ci && rp >= orig_L) rp -= orig_L;
                                 if (rp >= orig_L) continue;
@@ -970,11 +1051,32 @@ public:
                         continue;
                     }
 
+                    if (partial_ov_ok) {
+                        const uint8_t* q2 = q2buf.data();
+                        if (use_thread_local_cnt) {
+                            uint16_t* target_local = fwd ? local_fwd_ptr : local_rev_ptr;
+                            for (size_t rp = ov_r_lo, qi = ov_q_lo; rp < ov_r_hi; ++rp, ++qi) {
+                                uint16_t& cell = target_local[(c_cnt_off + rp) * 4u + static_cast<size_t>(q2[qi])];
+                                if (cell < std::numeric_limits<uint16_t>::max()) cell++;
+                            }
+                        } else {
+                            auto& target = fwd ? fwd_cnt : rev_cnt;
+                            for (size_t rp = ov_r_lo, qi = ov_q_lo; rp < ov_r_hi; ++rp, ++qi) {
+                                const size_t idx = (c_cnt_off + rp) * 4u + static_cast<size_t>(q2[qi]);
+                                if (target[idx].load(std::memory_order_relaxed) < 65000u) {
+                                    target[idx].fetch_add(1u, std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                        local_mapped++;
+                        continue;
+                    }
+
                     if (skip_ref_pollute) {
                         continue;
                     }
 
-                    if (!allow_indel) {
+                    if (!pass_allow_indel) {
                         continue;
                     }
 
@@ -1031,9 +1133,45 @@ public:
                 t_rev.clear();
             }
 
-            for (size_t c : t_mapped) rep.mapped_reads += c;
+            if (pass == 0) {
+                for (size_t c : t_mapped) rep.mapped_reads += c;
+            }
 
-            // 原地修正高置信 SNP：深度 >= 5x、严格双链校验、非参考最优占比 >= 0.80
+            // Estimate single-copy median depth across batch to protect collapsed multi-copy repeats
+            double genome_med_depth = 0.0;
+            if (batch_bases >= 50000ULL) {
+                std::vector<uint32_t> depth_samples;
+                depth_samples.reserve(4096u);
+                auto sample_at_step = [&](size_t min_len, size_t step_bp) {
+                    for (size_t bi = 0; bi < nb; ++bi) {
+                        const size_t L = orig_lens[bi];
+                        if (L < min_len) continue;
+                        const size_t c_off = cnt_off[bi];
+                        for (size_t p = 0; p < L; p += step_bp) {
+                            const size_t idx0 = (c_off + p) * 4u;
+                            uint32_t d = 0u;
+                            for (uint32_t b = 0; b < 4u; ++b) {
+                                d += fwd_cnt[idx0 + b].load(std::memory_order_relaxed)
+                                   + rev_cnt[idx0 + b].load(std::memory_order_relaxed);
+                            }
+                            if (d > 0u) depth_samples.push_back(d);
+                        }
+                    }
+                };
+                sample_at_step(2000u, 500u);
+                if (depth_samples.size() < 20u) {
+                    depth_samples.clear();
+                    sample_at_step(MIN_CONTIG_LEN, 200u);
+                }
+                if (depth_samples.size() >= 20u) {
+                    const size_t mid = depth_samples.size() / 2u;
+                    std::nth_element(depth_samples.begin(), depth_samples.begin() + static_cast<ptrdiff_t>(mid), depth_samples.end());
+                    genome_med_depth = static_cast<double>(depth_samples[mid]);
+                }
+            }
+
+            // 原地修正高置信 SNP：经典 >=0.80 双链共识 + 非宏基因组单链偏倚系统错精确 Fisher 检定
+            // 塌缩多拷贝重复位点（depth >= 1.65 * genome_med_depth）禁单链纠偏并收紧共识至 >=0.90
             for (size_t bi = 0; bi < nb; ++bi) {
                 std::string& cseq = contigs[batch[bi]].seq;
                 const size_t L = cseq.size();
@@ -1066,11 +1204,33 @@ public:
                             pool.has_r2, tot_f, tot_r, f_arr[best_b], r_arr[best_b], depth, best_cnt)) {
                         continue;
                     }
-                    // 非参考最优碱基占比 >= 0.80 且压倒参考碱基（防止等比例杂合位点误改）
-                    if (static_cast<double>(best_cnt) >= 0.80 * static_cast<double>(depth) &&
-                        best_cnt > tot_arr[ref_b] * 3u) {
+                    const bool collapsed_repeat_site = (
+                        genome_med_depth >= 8.0 &&
+                        static_cast<double>(depth) >= 1.65 * genome_med_depth
+                    );
+                    // 经典规则：单拷贝 >=0.80（>3x 参考），塌缩多拷贝重复收紧至 >=0.90（>6x 参考）
+                    bool fix_snp = collapsed_repeat_site
+                        ? (static_cast<double>(best_cnt) >= 0.90 * static_cast<double>(depth) &&
+                           best_cnt > tot_arr[ref_b] * 6u)
+                        : (static_cast<double>(best_cnt) >= 0.80 * static_cast<double>(depth) &&
+                           best_cnt > tot_arr[ref_b] * 3u);
+                    // 单链偏倚系统错纠偏（仅 isolate + PE 且非塌缩重复位点）：无错链全员支持 best_b 且 0 票支持 ref_b
+                    if (!fix_snp && !collapsed_repeat_site && !is_meta && pool.has_r2) {
+                        auto check_strand_bias = [&](uint32_t tot_clean, uint32_t ref_clean, uint32_t best_clean,
+                                                     uint32_t tot_err, uint32_t ref_err, uint32_t best_err) noexcept -> bool {
+                            if (ref_clean != 0u || tot_clean < 3u || best_clean != tot_clean) return false;
+                            if (ref_err < 2u || best_err < 2u) return false;
+                            if (best_cnt <= ref_err) return false;
+                            const double p_sb = detail_polisher::strand_bias_zero_p(tot_err, depth, ref_err);
+                            return (p_sb <= 0.05) || (best_cnt * 10u >= depth * 7u && best_cnt >= 2u * ref_err);
+                        };
+                        fix_snp = check_strand_bias(tot_f, f_arr[ref_b], f_arr[best_b], tot_r, r_arr[ref_b], r_arr[best_b]) ||
+                                  check_strand_bias(tot_r, r_arr[ref_b], r_arr[best_b], tot_f, f_arr[ref_b], f_arr[best_b]);
+                    }
+                    if (fix_snp) {
                         cseq[pos] = bit2_to_char(static_cast<uint8_t>(best_b));
                         rep.snps_corrected++;
+                        pass_modified = true;
                     }
                 }
             }
@@ -1143,7 +1303,6 @@ public:
                         per_contig[ik.local_ci].push_back(IndelCand{ik.pos, ik.del_len, ik.ins_seq, alt_tot, frac});
                     }
                 }
-                std::vector<size_t> indel_touched_global;
                 for (size_t bi = 0; bi < nb; ++bi) {
                     auto& cands = per_contig[bi];
                     if (cands.empty()) continue;
@@ -1167,33 +1326,17 @@ public:
                         return a.pos > b.pos;
                     });
                     std::string& cseq = contigs[batch[bi]].seq;
-                    bool mod_this = false;
                     for (const auto& s : selected) {
                         if (static_cast<size_t>(s.pos) + static_cast<size_t>(s.del_len) > cseq.size()) continue;
                         cseq.replace(static_cast<size_t>(s.pos), static_cast<size_t>(s.del_len), s.ins_seq);
                         rep.indels_corrected++;
-                        mod_this = true;
+                        pass_modified = true;
                     }
-                    if (mod_this) {
-                        indel_touched_global.push_back(batch[bi]);
-                    }
-                }
-                // Re-scan pure 2-bit SNPs ONLY on contigs modified by short indels so nearby SNPs
-                // previously masked within 150 bp of an indel (including across circular 0|L seams) are recovered.
-                if (allow_indel && !indel_touched_global.empty()) {
-                    std::vector<Unitig> sub_contigs;
-                    sub_contigs.reserve(indel_touched_global.size());
-                    for (size_t gi : indel_touched_global) {
-                        sub_contigs.push_back(contigs[gi]);
-                    }
-                    PolishReport sub_rep = polish_contigs(sub_contigs, pool, threads, seed_k, /*allow_indel=*/false);
-                    for (size_t k_i = 0; k_i < indel_touched_global.size(); ++k_i) {
-                        contigs[indel_touched_global[k_i]].seq = std::move(sub_contigs[k_i].seq);
-                    }
-                    rep.snps_corrected += sub_rep.snps_corrected;
                 }
             }
-        }
+            } // end while (cursor < active_idxs.size())
+            if (!pass_modified) break;
+        } // end for (pass)
 
         auto t1 = std::chrono::steady_clock::now();
         rep.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();

@@ -69,8 +69,9 @@ void test_77_adaptive_skip_and_pe250_dynamic_high_k() {
     assert(rc == 0);
     std::ifstream mf(man_p);
     std::string mtxt((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
-    // Must dynamically advance beyond k=141 for PE250 high-depth genome (k=165 or k=199)
-    assert(mtxt.find("\"k\": 165") != std::string::npos || mtxt.find("\"k\": 199") != std::string::npos);
+    // Must dynamically advance beyond k=141 for PE250 high-depth genome (k=165/185/199/215)
+    assert(mtxt.find("\"k\": 165") != std::string::npos || mtxt.find("\"k\": 185") != std::string::npos ||
+           mtxt.find("\"k\": 199") != std::string::npos || mtxt.find("\"k\": 215") != std::string::npos);
     assert(mtxt.find("\"circular_contigs\": 1") != std::string::npos);
     // High-depth isolate must skip at least one redundant intermediate tier (e.g. k=31 or k=77)
     size_t tier_cnt = 0;

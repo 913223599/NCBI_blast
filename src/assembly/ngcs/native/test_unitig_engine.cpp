@@ -103,6 +103,12 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_91_bilateral_weak_bridge_removal();
     ngcs_test::test_92_spanning_raw_gap_mapped_and_exact_overlap();
     ngcs_test::test_93_prior_projection_high_depth_chimera_seam_guard();
-    std::cout << "\n[ALL 94 TEST SUITES PASSED]\n";
+    ngcs_test::test_wave16_local_read_graph_bridge();
+    ngcs_test::test_wave16_spanning_pe_dual_confirm();
+    ngcs_test::test_wave16_high_q_restore_and_polisher();
+    ngcs_test::test_wave16_next_k_resolvable_branch_gate();
+    ngcs_test::test_wave16_merged_pool_hist_refresh_and_mercy();
+    ngcs_test::test_wave16_deterministic_deadend_order();
+    std::cout << "\n[ALL 100 TEST SUITES PASSED]\n";
     return 0;
 }

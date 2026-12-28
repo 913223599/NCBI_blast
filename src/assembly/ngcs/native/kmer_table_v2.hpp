@@ -675,7 +675,11 @@ public:
     // Zero-I/O, zero-copy ingestion directly from packed ReadPairPool with
     // branchless N-free fast path, 8-ahead Bloom read prefetching, L1/L2 write-combining cache,
     // and pre-hashed shard flush.
-    size_t ingest_pool(const ReadPairPool& pool) {
+    size_t ingest_pool(
+        const ReadPairPool& pool,
+        const std::vector<uint32_t>* skip_merged_pair_map = nullptr,
+        const std::vector<uint8_t>* periodic_ambig = nullptr
+    ) {
         const size_t nslots = pool.slot_count();
         if (!pool.loaded || nslots == 0) return 0;
         constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
@@ -809,6 +813,14 @@ public:
 
             #pragma omp for schedule(static, 2048)
             for (size_t slot = 0; slot < nslots; ++slot) {
+                if (skip_merged_pair_map != nullptr && pool.has_r2) {
+                    const size_t pair_idx = slot >> 1;
+                    if (pair_idx < skip_merged_pair_map->size()) {
+                        const uint32_t midx = (*skip_merged_pair_map)[pair_idx];
+                        const bool is_per = (periodic_ambig != nullptr && midx < periodic_ambig->size() && (*periodic_ambig)[midx] != 0u);
+                        if (midx != UINT32_MAX && !is_per) continue;
+                    }
+                }
                 const uint64_t b0 = pool.base_offsets[slot];
                 const uint64_t b1 = pool.base_offsets[slot + 1u];
                 if (b1 - b0 < static_cast<uint64_t>(k)) continue;
@@ -937,7 +949,7 @@ public:
     // MergedPoolT contract: size_t size() const, const std::vector<uint64_t>& base_offsets,
     // uint8_t base_2bit_at(uint64_t i) const (0xFF for N, else 0..3).
     template <typename MergedPoolT>
-    size_t ingest_merged_pool(const MergedPoolT& mp) {
+    size_t ingest_merged_pool(const MergedPoolT& mp, bool skip_periodic = false) {
         const size_t nslots = mp.size();
         if (nslots == 0u || mp.base_offsets.size() < nslots + 1u) return 0u;
         constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
@@ -1071,6 +1083,7 @@ public:
 
             #pragma omp for schedule(static, 2048)
             for (size_t slot = 0; slot < nslots; ++slot) {
+                if (skip_periodic && mp.is_periodic_or_indel(slot)) continue;
                 uint64_t b0 = mp.base_offsets[slot];
                 uint64_t b1 = mp.base_offsets[slot + 1u];
                 if (b1 - b0 < static_cast<uint64_t>(k)) continue;

@@ -133,9 +133,23 @@ inline double compute_phys_depth_scale(
         return fallback_scale;
     }
     uint64_t valid_kmers = 0u;
+    uint64_t active_bases = 0u;
+    const bool zero_dup_merged = (
+        include_merged &&
+        merged_pool != nullptr &&
+        merged_pool->size() > 0u &&
+        pool->has_r2 &&
+        merged_pool->pair_to_merged.size() == pool->pair_count()
+    );
     const size_t n_slots = pool->slot_count();
     for (size_t i = 0; i < n_slots; ++i) {
+        if (zero_dup_merged) {
+            const size_t pi = i >> 1;
+            const uint32_t midx = merged_pool->pair_to_merged[pi];
+            if (midx != UINT32_MAX && !merged_pool->is_periodic_or_indel(midx)) continue;
+        }
         uint64_t rlen = pool->base_offsets[i + 1u] - pool->base_offsets[i];
+        active_bases += rlen;
         if (rlen >= static_cast<uint64_t>(target_k)) {
             valid_kmers += rlen - static_cast<uint64_t>(target_k) + 1u;
         }
@@ -143,17 +157,19 @@ inline double compute_phys_depth_scale(
     if (include_merged && merged_pool != nullptr && merged_pool->size() > 0u) {
         const size_t n_m = merged_pool->size();
         for (size_t i = 0; i < n_m; ++i) {
+            if (zero_dup_merged && merged_pool->is_periodic_or_indel(i)) continue;
             uint64_t mlen = merged_pool->base_offsets[i + 1u] - merged_pool->base_offsets[i];
+            active_bases += mlen;
             if (mlen >= static_cast<uint64_t>(target_k)) {
                 valid_kmers += mlen - static_cast<uint64_t>(target_k) + 1u;
             }
         }
     }
-    if (valid_kmers == 0u || pool->total_bases == 0u) {
+    if (valid_kmers == 0u || active_bases == 0u) {
         return fallback_scale;
     }
     double max_scale = std::max(1.0, std::max(mean_read_len, static_cast<double>(p75_merged_len)) / 5.0);
-    double measured = static_cast<double>(pool->total_bases) / static_cast<double>(valid_kmers);
+    double measured = static_cast<double>(active_bases) / static_cast<double>(valid_kmers);
     return std::clamp(measured, 1.0, max_scale);
 }
 
@@ -204,78 +220,7 @@ inline bool should_skip_intermediate_k(
     return e_gaps < 0.5;
 }
 
-struct NextKStats {
-    double lambda_merged = 0.0;
-    double lambda_unmerged = 0.0;
-    double lambda_eff = 0.0;
-    double expected_gaps = 0.0;
-    size_t branch_cnt = 0;
-    bool has_repeat_node = false;
-    bool ok = false;
-};
-
-// Lander-Waterman / Poisson gap criterion for advancing to next_k using exact k'-mer counts.
-NextKStats evaluate_next_k_support(
-    int next_k,
-    const BidirectedUnitigGraph& cur_graph,
-    const ReadPairPool* pool,
-    const MergeReport& merged_pool,
-    double merged_frac,
-    int c_min,
-    bool require_merged_dominant
-) {
-    NextKStats res;
-    if (next_k <= 0) return res;
-    uint64_t g_total_bp = 0u;
-    for (const auto& nd : cur_graph.nodes) {
-        if (!nd.active) continue;
-        g_total_bp += nd.seq.size();
-        if (!nd.is_circular) {
-            int id = cur_graph.in_deg(OrientNode{nd.id, 0});
-            int od = cur_graph.out_deg(OrientNode{nd.id, 0});
-            if (id >= 2 || od >= 2) res.branch_cnt++;
-            if (id >= 2 && od >= 2) res.has_repeat_node = true;
-        }
-    }
-    if (g_total_bp == 0u) return res;
-
-    uint64_t merged_kmers = 0u;
-    for (size_t i = 0; i < merged_pool.size(); ++i) {
-        uint64_t mlen = merged_pool.base_offsets[i + 1] - merged_pool.base_offsets[i];
-        if (mlen >= static_cast<uint64_t>(next_k)) {
-            merged_kmers += mlen - static_cast<uint64_t>(next_k) + 1u;
-        }
-    }
-
-    double unmerged_kmers = 0.0;
-    if (pool && pool->loaded) {
-        uint64_t raw_kmers = 0u;
-        const size_t n_slots = pool->slot_count();
-        for (size_t i = 0; i < n_slots; ++i) {
-            uint64_t rlen = pool->base_offsets[i + 1] - pool->base_offsets[i];
-            if (rlen >= static_cast<uint64_t>(next_k)) {
-                raw_kmers += rlen - static_cast<uint64_t>(next_k) + 1u;
-            }
-        }
-        const double unmerged_frac = std::clamp(1.0 - merged_frac, 0.0, 1.0);
-        unmerged_kmers = unmerged_frac * static_cast<double>(raw_kmers);
-    }
-
-    const double g_bp = static_cast<double>(g_total_bp);
-    res.lambda_merged = static_cast<double>(merged_kmers) / g_bp;
-    res.lambda_unmerged = unmerged_kmers / g_bp;
-    res.lambda_eff = res.lambda_merged + res.lambda_unmerged;
-
-    const int eff_cmin = std::max(2, c_min);
-    const double p_drop = poisson_lower_tail(res.lambda_eff, eff_cmin);
-    res.expected_gaps = g_bp * p_drop;
-
-    const bool source_ok = !require_merged_dominant || (res.lambda_merged > 0.0 && res.lambda_merged >= res.lambda_unmerged);
-    const bool sep_ok = (res.lambda_eff - 3.0 * std::sqrt(std::max(0.0, res.lambda_eff))) >= static_cast<double>(eff_cmin);
-    const bool gap_ok = res.expected_gaps < std::max(1.0, static_cast<double>(res.branch_cnt));
-    res.ok = source_ok && sep_ok && gap_ok;
-    return res;
-}
+// evaluate_next_k_support & should_use_merged_in_tier live in bidirected_graph_v2.hpp for unit testability.
 
 template <typename IntType>
 BidirectedUnitigGraph run_single_tier(
@@ -302,6 +247,9 @@ BidirectedUnitigGraph run_single_tier(
     auto t0 = std::chrono::steady_clock::now();
     stats.k = k;
 
+    const bool use_merged_in_tier = should_use_merged_in_tier(k, mean_read_len, merged_pool);
+    (void)is_final_tier;
+
     std::vector<Unitig> raw_unitigs;
     {
         size_t bloom_bytes = 256ULL * 1024 * 1024;
@@ -320,7 +268,7 @@ BidirectedUnitigGraph run_single_tier(
             const double win_den = std::max(1.0, mean_read_len - static_cast<double>(bloom_prev_k) + 1.0);
             const double gamma = std::max(1.0, k_ratio * win_num / win_den);
             double n_est = std::ceil(static_cast<double>(prev_distinct_kmers) * gamma);
-            if (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u) {
+            if (use_merged_in_tier && merged_pool != nullptr && merged_pool->size() > 0u) {
                 uint64_t merged_kmers = 0u;
                 const size_t n_m = merged_pool->size();
                 for (size_t i = 0; i < n_m; ++i) {
@@ -344,10 +292,58 @@ BidirectedUnitigGraph run_single_tier(
             bloom_bytes = std::clamp<size_t>(raw_bytes, 256ULL * 1024, 512ULL * 1024 * 1024);
         }
         CanonicalKmerTable<IntType> table(k, threads, 8192, bloom_bytes, /*enable_bloom=*/true, est_unique_hint);
-        if (pool && pool->loaded) {
-            table.ingest_pool(*pool);
+        const bool zero_dup_merged = (
+            use_merged_in_tier &&
+            merged_pool != nullptr &&
+            merged_pool->size() > 0u &&
+            pool != nullptr &&
+            pool->loaded &&
+            pool->has_r2 &&
+            merged_pool->pair_to_merged.size() == pool->pair_count()
+        );
+        double eff_expected_peak = expected_peak;
+        if (zero_dup_merged) {
+            // Ingest each physical DNA molecule exactly once (unmerged/periodic raw R1+R2 + valid merged read)
+            // so single-molecule 1x errors never double-hit the Bloom filter and leak as 2x k-mers.
+            table.ingest_pool(*pool, &merged_pool->pair_to_merged, &merged_pool->periodic_ambig);
+            table.ingest_merged_pool(*merged_pool, /*skip_periodic=*/true);
+            if (expected_peak > 0.0) {
+                uint64_t all_raw_k = 0u;
+                uint64_t unm_raw_k = 0u;
+                const size_t ns = pool->slot_count();
+                for (size_t si = 0; si < ns; ++si) {
+                    const uint64_t rlen = pool->base_offsets[si + 1u] - pool->base_offsets[si];
+                    if (rlen >= static_cast<uint64_t>(k)) {
+                        const uint64_t kc = rlen - static_cast<uint64_t>(k) + 1u;
+                        all_raw_k += kc;
+                        const size_t pi = si >> 1;
+                        const uint32_t midx = merged_pool->pair_to_merged[pi];
+                        const bool is_valid_merged = (midx != UINT32_MAX && !merged_pool->is_periodic_or_indel(midx));
+                        if (!is_valid_merged) unm_raw_k += kc;
+                    }
+                }
+                if (all_raw_k == 0u) {
+                    eff_expected_peak = 0.0;
+                } else {
+                    uint64_t val_m_k = 0u;
+                    const size_t nm = merged_pool->size();
+                    for (size_t mi = 0; mi < nm; ++mi) {
+                        if (merged_pool->is_periodic_or_indel(mi)) continue;
+                        const uint64_t mlen = merged_pool->base_offsets[mi + 1u] - merged_pool->base_offsets[mi];
+                        if (mlen >= static_cast<uint64_t>(k)) val_m_k += mlen - static_cast<uint64_t>(k) + 1u;
+                    }
+                    eff_expected_peak = expected_peak * (static_cast<double>(unm_raw_k + val_m_k) / static_cast<double>(all_raw_k));
+                }
+            }
         } else {
-            table.ingest_fastq_files(fq1, fq2, max_pairs);
+            if (pool && pool->loaded) {
+                table.ingest_pool(*pool);
+            } else {
+                table.ingest_fastq_files(fq1, fq2, max_pairs);
+            }
+            if (use_merged_in_tier && merged_pool != nullptr && merged_pool->size() > 0u) {
+                table.ingest_merged_pool(*merged_pool);
+            }
         }
         stats.unique_canon_kmers = table.total_entries();
 
@@ -359,26 +355,7 @@ BidirectedUnitigGraph run_single_tier(
         stats.distinct_kmers = static_cast<size_t>(
             static_cast<uint64_t>(stats.unique_canon_kmers) + approx_1x_est
         );
-        stats.snr = estimate_spectral_snr_valley(hist, mode, expected_peak);
-
-        // Inject merged FR pseudo-long reads ONLY after SNR histogram estimation (avoids double-count peak skew)
-        // Refresh histogram if unmerged raw reads left < 25% of prior unique k-mers (merged-dominant high-k tier).
-        if (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u) {
-            table.ingest_merged_pool(*merged_pool);
-            if (est_unique_hint > 0u &&
-                static_cast<double>(stats.unique_canon_kmers) < 0.25 * static_cast<double>(est_unique_hint)) {
-                stats.unique_canon_kmers = table.total_entries();
-                auto hist_m = table.build_histogram();
-                uint64_t approx_1x_m = hist_m.bins[1];
-                if (approx_1x_m == 0ULL && table.bloom_enabled) {
-                    approx_1x_m = table.approx_1x_filtered_total();
-                }
-                stats.distinct_kmers = static_cast<size_t>(
-                    static_cast<uint64_t>(stats.unique_canon_kmers) + approx_1x_m
-                );
-                stats.snr = estimate_spectral_snr_valley(hist_m, mode, expected_peak);
-            }
-        }
+        stats.snr = estimate_spectral_snr_valley(hist, mode, eff_expected_peak);
 
         if (prev_graph != nullptr && prev_k > 0) {
             stats.prior_raised_kmers = inject_prior_graph(
@@ -402,7 +379,7 @@ BidirectedUnitigGraph run_single_tier(
         if (k >= 77 ||
             (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u) ||
             (k >= 31 && stats.snr.main_peak > 0 && stats.snr.main_peak <= 20 && stats.unique_canon_kmers < 8000000u)) {
-            const MergeReport* mercy_merged = (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u)
+            const MergeReport* mercy_merged = (k >= 31 && merged_pool != nullptr && merged_pool->size() > 0u)
                 ? merged_pool
                 : nullptr;
             stats.mercy_rescued_kmers += table.rescue_deadend_1x_mercy_kmers(
@@ -417,13 +394,10 @@ BidirectedUnitigGraph run_single_tier(
     BidirectedUnitigGraph graph(k);
     graph.build_from_unitigs(std::move(raw_unitigs));
     // Defer aggressive bubble popping until after repeat resolution
-    const double eff_tip_read_len = (k >= 77 && merged_pool != nullptr && p75_merged_len > static_cast<int>(mean_read_len))
+    const double eff_tip_read_len = (use_merged_in_tier && merged_pool != nullptr && p75_merged_len > static_cast<int>(mean_read_len))
         ? std::max(mean_read_len, static_cast<double>(p75_merged_len))
         : mean_read_len;
     graph.simplify_until_converged(mode, 16, /*post_pe=*/false, eff_tip_read_len);
-    if (is_final_tier) {
-        graph.clean_short_isolated_noise(mode);
-    }
     graph.clean_spectral_valley_isolated_noise(stats.snr, mode, mean_read_len);
     graph.compact_active_nodes();
 
@@ -750,8 +724,15 @@ int main(int argc, char** argv) {
     int user_threads = (pos_args.size() > 3u) ? std::stoi(pos_args[3]) : 0;
     size_t max_pairs = (pos_args.size() > 4u) ? static_cast<size_t>(std::stoull(pos_args[4])) : 0;
     std::string arg_k = (pos_args.size() > 5u) ? pos_args[5] : "";
-    bool user_custom_k = (!arg_k.empty() && arg_k != "auto" &&
-                          arg_k != "21,31,55,77,99,119");
+    auto is_auto_k_preset = [](const std::string& spec) noexcept -> bool {
+        return spec.empty() || spec == "auto" ||
+               spec == "21,31,55,77,99,119" ||
+               spec == "21,33,55,67" ||
+               spec == "21,33,55,77,85" ||
+               spec == "21,31,55,77,99,127,155" ||
+               spec == "21,31,55,77,99,127,155,185,215";
+    };
+    bool user_custom_k = !is_auto_k_preset(arg_k);
     std::string k_spec = (arg_k.empty() || arg_k == "auto") ? "21,31,55,77,99,119" : arg_k;
     std::string mode = (pos_args.size() > 6u && !pos_args[6].empty()) ? pos_args[6] : "isolate";
     std::string out_manifest = (pos_args.size() > 7u) ? pos_args[7] : "";
@@ -781,12 +762,19 @@ int main(int argc, char** argv) {
     int p75_merged_len = 0;
     int max_merged_len = 0;
     MergeReport merged_pool;
+    std::vector<HighQOrigBase> ec_hq_orig_bases;
+    std::vector<uint64_t> ec_indel_slots;
     if (pool.loaded) {
         std::cout << "[Stage] Quality-aware read error correction...\n" << std::flush;
         auto ec_rep = LightweightReadCorrector::correct_pool(pool, threads, 1024ULL * 1024 * 1024, mode);
         ec_bases_corrected = ec_rep.bases_corrected;
         ec_distinct_k25 = ec_rep.distinct_k25;
         ec_unique_k25 = ec_rep.unique_k25;
+        ec_hq_orig_bases = std::move(ec_rep.high_q_orig_bases);
+        ec_indel_slots.reserve(ec_rep.indel_fixes.size());
+        for (const auto& kv : ec_rep.indel_fixes) ec_indel_slots.push_back(kv.first);
+        std::sort(ec_indel_slots.begin(), ec_indel_slots.end());
+        ec_indel_slots.erase(std::unique(ec_indel_slots.begin(), ec_indel_slots.end()), ec_indel_slots.end());
         std::cout << "[Stage] Read EC done: fixed_bases=" << ec_rep.bases_corrected
                   << " fixed_reads=" << ec_rep.reads_corrected
                   << " distinct_k25=" << ec_rep.distinct_k25
@@ -831,6 +819,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (arg_k.empty() || arg_k == "auto") {
+        if (rstats.p90_len >= 240) {
+            k_spec = "21,31,55,77,99,127,155,185,215";
+        } else if (rstats.p90_len >= 180) {
+            k_spec = "21,31,55,77,99,127,155";
+        }
+    }
     auto raw_ks = parse_k_tiers(k_spec);
     int eff_merged_len = (merged_frac >= 0.50 && p75_merged_len > 0)
         ? std::min(p75_merged_len, rstats.p90_len + 80)
@@ -861,6 +856,10 @@ int main(int argc, char** argv) {
     BidirectedUnitigGraph prev_graph(ks.front());
     BidirectedUnitigGraph final_graph(ks.back());
 
+    const int max_read_k = std::min(
+        255,
+        std::max(rstats.p90_len, max_merged_len > 0 ? std::min(max_merged_len, rstats.p90_len + 80) : 0) - 15
+    );
     bool added_k127 = false;
     bool added_k141 = false;
     bool added_k165 = false;
@@ -892,7 +891,7 @@ int main(int argc, char** argv) {
             int c_min = std::max(2, static_cast<int>(prev_min_cov));
             bool beyond_raw = (k > rstats.p90_len - 15);
             auto nk = evaluate_next_k_support(
-                k, prev_graph, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, /*require_merged_dominant=*/beyond_raw
+                k, prev_graph, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, /*require_merged_dominant=*/beyond_raw, max_read_k
             );
             bool stop_here = beyond_raw
                 ? !nk.ok
@@ -992,7 +991,6 @@ int main(int argc, char** argv) {
         // Dynamically append high-k ladder (127 -> 141 -> 165 -> 199 -> 225) on auto ladder via exact
         // k'-mer Poisson gap expectation; require merged dominance only when next_k exceeds raw read length.
         if (is_final_tier && !user_custom_k) {
-            const int max_read_k = std::min(255, std::max(rstats.p90_len, max_merged_len > 0 ? std::min(max_merged_len, rstats.p90_len + 80) : 0) - 15);
             int next_k = 0;
             if (!added_k127 && k == 119) next_k = 127;
             else if (!added_k141 && k == 127) next_k = 141;
@@ -1004,9 +1002,9 @@ int main(int argc, char** argv) {
                 if (!need_merged || merged_pool.size() > 0u) {
                     int c_min = std::max(2, static_cast<int>(ts.snr.min_cov));
                     auto nk = evaluate_next_k_support(
-                        next_k, g, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, need_merged
+                        next_k, g, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, need_merged, max_read_k
                     );
-                    if (nk.ok && (nk.branch_cnt >= 2u || nk.has_repeat_node)) {
+                    if (nk.ok && (nk.resolvable_branches >= 2u || nk.has_resolvable_repeat)) {
                         ks.push_back(next_k);
                         if (next_k == 127) added_k127 = true;
                         else if (next_k == 141) added_k141 = true;
@@ -1020,7 +1018,9 @@ int main(int argc, char** argv) {
                                   << ", lambda_eff=" << nk.lambda_eff
                                   << ", E_gaps=" << nk.expected_gaps
                                   << ", c_min=" << c_min
-                                  << ", branches=" << nk.branch_cnt << ")\n" << std::flush;
+                                  << ", branches=" << nk.branch_cnt
+                                  << ", resolvable=" << nk.resolvable_branches
+                                  << ", has_rep=" << (nk.has_resolvable_repeat ? 1 : 0) << ")\n" << std::flush;
                     }
                 }
             }
@@ -1046,6 +1046,7 @@ int main(int argc, char** argv) {
         }
     }
     prev_graph = BidirectedUnitigGraph(1); // release prior graph memory before PE resolution
+    final_graph.clean_short_isolated_noise(mode);
 
     // Keep merged_pool alive through ReadPathStore / ExSpander for zero double-count slot replacement
     const MergeReport* active_merged_ptr = (
@@ -1070,10 +1071,10 @@ int main(int argc, char** argv) {
         final_ins = rps.ins;
 
         std::cout << "[Stage] Dead-end local gap bridging...\n" << std::flush;
-        const double final_eff_tip_read_len = (last_executed_k >= 77 && active_merged_ptr != nullptr && p75_merged_len > static_cast<int>(rstats.mean_len))
+        const double final_eff_tip_read_len = (should_use_merged_in_tier(last_executed_k, rstats.mean_len, active_merged_ptr) && p75_merged_len > static_cast<int>(rstats.mean_len))
             ? std::max(rstats.mean_len, static_cast<double>(p75_merged_len))
             : rstats.mean_len;
-        // First pass: direct unmapped raw/merged spanning-read dead-end bridging (up to 2 rounds)
+        // Pass 1: direct unmapped raw/merged spanning-read dead-end bridging (up to 2 rounds)
         for (int sp_rd = 0; sp_rd < 2; ++sp_rd) {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t sp_bridges = DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
@@ -1089,7 +1090,23 @@ int main(int argc, char** argv) {
             );
             final_ins = rps.ins;
         }
-        // Second pass: PE-guided local dead-end bridging (up to 2 rounds)
+        // Pass 2: global dead-end local k=21 read-graph bridging (up to 2 rounds)
+        for (int lg_rd = 0; lg_rd < 2; ++lg_rd) {
+            GraphSnapshot snap = GraphSnapshot::capture(final_graph);
+            size_t lg_bridges = DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
+                final_graph, rps, pool.loaded ? &pool : nullptr, active_merged_ptr, threads, mode
+            );
+            deadend_bridges += lg_bridges;
+            if (lg_bridges == 0u) break;
+            final_graph.contract_linear_paths();
+            final_graph.clip_tips(mode, final_eff_tip_read_len);
+            final_graph.contract_linear_paths();
+            rps.incremental_rebuild(
+                final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+            );
+            final_ins = rps.ins;
+        }
+        // Pass 3: PE-guided local dead-end bridging (up to 2 rounds)
         for (int de_rd = 0; de_rd < 2; ++de_rd) {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t round_bridges = DeadEndLocalAssembler::bridge_dead_ends(
@@ -1103,7 +1120,7 @@ int main(int argc, char** argv) {
             );
             final_ins = rps.ins;
         }
-        // Third pass: global-unique exact suffix-prefix overlap dead-end closure
+        // Pass 4: global-unique exact suffix-prefix overlap dead-end closure
         {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t ov_bridges = DeadEndLocalAssembler::bridge_dead_ends_by_exact_overlap(
@@ -1204,7 +1221,7 @@ int main(int argc, char** argv) {
         rstats.mean_len,
         pool.loaded ? &pool : nullptr,
         (merged_pool.size() > 0u) ? &merged_pool : nullptr,
-        /*include_merged=*/(last_executed_k >= 77),
+        /*include_merged=*/should_use_merged_in_tier(last_executed_k, rstats.mean_len, (merged_pool.size() > 0u) ? &merged_pool : nullptr),
         p75_merged_len
     );
 
@@ -1285,12 +1302,21 @@ int main(int argc, char** argv) {
         final_unitigs, last_executed_k, pool.loaded ? &pool : nullptr, fq1, fq2, max_pairs, threads, final_ins
     );
 
-    // Wave 5B/6A: Lightweight double-strand unique pileup SNP + short Indel polishing
+    // Wave 5B/6A/16: Restore EC-rewritten Q>=28 original bases before pileup polishing
+    // (prevents low-coverage single-strand systematic errors from polluting final consensus).
     size_t snps_polished = 0;
     size_t indels_polished = 0;
     if (pool.loaded && !final_unitigs.empty()) {
+        if (!ec_hq_orig_bases.empty()) {
+            size_t restored_hq = restore_high_q_orig_bases(pool, ec_hq_orig_bases, ec_indel_slots);
+            ec_hq_orig_bases.clear();
+            ec_hq_orig_bases.shrink_to_fit();
+            ec_indel_slots.clear();
+            ec_indel_slots.shrink_to_fit();
+            std::cout << "[Stage] Restored Q>=28 orig bases for polishing: count=" << restored_hq << "\n" << std::flush;
+        }
         std::cout << "[Stage] Final contig pileup polishing...\n" << std::flush;
-        auto pol_rep = ContigPolisher::polish_contigs(final_unitigs, pool, threads, 25);
+        auto pol_rep = ContigPolisher::polish_contigs(final_unitigs, pool, threads, 25, /*allow_indel=*/true, mode);
         snps_polished = pol_rep.snps_corrected;
         indels_polished = pol_rep.indels_corrected;
         std::cout << "[Stage] Polishing done: snps_fixed=" << pol_rep.snps_corrected

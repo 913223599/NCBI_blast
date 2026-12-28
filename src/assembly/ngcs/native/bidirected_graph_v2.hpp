@@ -3,6 +3,7 @@
 #define NGCS_BIDIRECTED_GRAPH_V2_HPP
 
 #include "kmer_table_v2.hpp"
+#include "read_ec_merger.hpp"
 
 namespace ngcs_v2 {
 
@@ -82,6 +83,18 @@ struct RepeatReport {
     int n_resolved_repeats = 0;
     int n_unresolved_repeats = 0;
     std::vector<RepeatNodeReport> nodes;
+};
+
+struct NextKStats {
+    double lambda_merged = 0.0;
+    double lambda_unmerged = 0.0;
+    double lambda_eff = 0.0;
+    double expected_gaps = 0.0;
+    size_t branch_cnt = 0;
+    size_t resolvable_branches = 0;
+    bool has_repeat_node = false;
+    bool has_resolvable_repeat = false;
+    bool ok = false;
 };
 
 // Bidirected Unitig Graph with iterative simplification and FR repeat resolution
@@ -291,6 +304,95 @@ public:
     std::vector<Unitig> collect_active_unitigs() const;
     bool write_gfa(const std::string& gfa_path, double mean_read_len = 0.0) const;
 };
+
+// Lander-Waterman / Poisson gap criterion for advancing to next_k using exact k'-mer counts.
+// Only branches shorter than target_max_k (default next_k) can be resolved by stepping up the ladder.
+inline NextKStats evaluate_next_k_support(
+    int next_k,
+    const BidirectedUnitigGraph& cur_graph,
+    const ReadPairPool* pool,
+    const MergeReport& merged_pool,
+    double merged_frac,
+    int c_min,
+    bool require_merged_dominant,
+    int target_max_k = 0
+) {
+    NextKStats res;
+    if (next_k <= 0) return res;
+    const size_t resolvable_len_cap = static_cast<size_t>(target_max_k > next_k ? target_max_k : next_k);
+    uint64_t g_total_bp = 0u;
+    for (const auto& nd : cur_graph.nodes) {
+        if (!nd.active) continue;
+        g_total_bp += nd.seq.size();
+        if (!nd.is_circular) {
+            int id = cur_graph.in_deg(OrientNode{nd.id, 0});
+            int od = cur_graph.out_deg(OrientNode{nd.id, 0});
+            const bool is_resolvable = (nd.seq.size() < resolvable_len_cap);
+            if (id >= 2 || od >= 2) {
+                res.branch_cnt++;
+                if (is_resolvable) {
+                    res.resolvable_branches++;
+                }
+            }
+            if (id >= 2 && od >= 2) {
+                res.has_repeat_node = true;
+                if (is_resolvable) {
+                    res.has_resolvable_repeat = true;
+                }
+            }
+        }
+    }
+    if (g_total_bp == 0u) return res;
+
+    uint64_t merged_kmers = 0u;
+    for (size_t i = 0; i < merged_pool.size(); ++i) {
+        uint64_t mlen = merged_pool.base_offsets[i + 1u] - merged_pool.base_offsets[i];
+        if (mlen >= static_cast<uint64_t>(next_k)) {
+            merged_kmers += mlen - static_cast<uint64_t>(next_k) + 1u;
+        }
+    }
+
+    double unmerged_kmers = 0.0;
+    if (pool && pool->loaded) {
+        uint64_t raw_kmers = 0u;
+        const size_t n_slots = pool->slot_count();
+        for (size_t i = 0; i < n_slots; ++i) {
+            uint64_t rlen = pool->base_offsets[i + 1u] - pool->base_offsets[i];
+            if (rlen >= static_cast<uint64_t>(next_k)) {
+                raw_kmers += rlen - static_cast<uint64_t>(next_k) + 1u;
+            }
+        }
+        const double unmerged_frac = std::clamp(1.0 - merged_frac, 0.0, 1.0);
+        unmerged_kmers = unmerged_frac * static_cast<double>(raw_kmers);
+    }
+
+    const double g_bp = static_cast<double>(g_total_bp);
+    res.lambda_merged = static_cast<double>(merged_kmers) / g_bp;
+    res.lambda_unmerged = unmerged_kmers / g_bp;
+    res.lambda_eff = res.lambda_merged + res.lambda_unmerged;
+
+    const int eff_cmin = std::max(2, c_min);
+    const double p_drop = poisson_lower_tail(res.lambda_eff, eff_cmin);
+    res.expected_gaps = g_bp * p_drop;
+
+    const bool source_ok = !require_merged_dominant || (res.lambda_merged > 0.0 && res.lambda_merged >= res.lambda_unmerged);
+    const bool sep_ok = (res.lambda_eff - 3.0 * std::sqrt(std::max(0.0, res.lambda_eff))) >= static_cast<double>(eff_cmin);
+    const bool has_resolvable_target = (res.resolvable_branches >= 2u) || res.has_resolvable_repeat;
+    const bool gap_ok = has_resolvable_target &&
+        (res.expected_gaps < std::max(1.0, 0.5 * static_cast<double>(res.resolvable_branches)));
+    res.ok = source_ok && sep_ok && gap_ok;
+    return res;
+}
+
+inline bool should_use_merged_in_tier(
+    int k,
+    double mean_read_len,
+    const MergeReport* merged_pool
+) noexcept {
+    if (merged_pool == nullptr || merged_pool->size() == 0u) return false;
+    if (k >= 77) return true;
+    return (k >= 55 && mean_read_len > 0.0 && static_cast<double>(k) >= 0.50 * mean_read_len);
+}
 
 } // namespace ngcs_v2
 

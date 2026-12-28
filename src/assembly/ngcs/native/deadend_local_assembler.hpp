@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "compact_dbg_v2.hpp"
+#include "bidirected_graph_v2.hpp"
 #include "read_path_index.hpp"
 
 namespace ngcs_v2 {
@@ -29,6 +29,15 @@ public:
     static size_t bridge_dead_ends_by_exact_overlap(
         BidirectedUnitigGraph& g,
         const ReadPathStore& rps,
+        const std::string& mode = "isolate"
+    );
+
+    static size_t bridge_dead_ends_by_local_read_graph(
+        BidirectedUnitigGraph& g,
+        const ReadPathStore& rps,
+        const ReadPairPool* pool,
+        const MergeReport* merged_pool,
+        int threads,
         const std::string& mode = "isolate"
     );
 

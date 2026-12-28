@@ -41,6 +41,12 @@
 
 namespace ngcs_v2 {
 
+struct HighQOrigBase {
+    uint32_t slot = 0;
+    uint16_t rel_pos = 0;
+    uint8_t orig_b2 = 0;
+};
+
 struct ECReport {
     size_t bases_corrected = 0;
     size_t reads_corrected = 0;
@@ -50,7 +56,44 @@ struct ECReport {
     bool skipped = false;
     double elapsed_sec = 0.0;
     std::vector<std::pair<uint64_t, std::string>> indel_fixes;
+    std::vector<HighQOrigBase> high_q_orig_bases;
 };
+
+// Restore original Q>=28 bases rewritten by EC before final pileup polishing.
+// Skips slots whose length was modified by EC indel_fixes to prevent coordinate shifts.
+template <typename PoolT>
+inline size_t restore_high_q_orig_bases(
+    PoolT& pool,
+    const std::vector<HighQOrigBase>& orig_bases,
+    const std::vector<uint64_t>& indel_slots
+) {
+    if (orig_bases.empty()) return 0u;
+    size_t restored = 0u;
+    const size_t n_slots = pool.slot_count();
+    for (const auto& rec : orig_bases) {
+        if (rec.slot >= n_slots) continue;
+        if (!indel_slots.empty() &&
+            std::binary_search(indel_slots.begin(), indel_slots.end(), static_cast<uint64_t>(rec.slot))) {
+            continue;
+        }
+        const uint64_t beg = pool.base_offsets[rec.slot];
+        const uint64_t end = pool.base_offsets[rec.slot + 1u];
+        if (beg + static_cast<uint64_t>(rec.rel_pos) >= end) continue;
+        pool.set_base_2bit_at(beg + static_cast<uint64_t>(rec.rel_pos), static_cast<uint8_t>(rec.orig_b2 & 3u), 3u);
+        restored++;
+    }
+    return restored;
+}
+
+template <typename PoolT>
+inline size_t restore_high_q_orig_bases(PoolT& pool, const ECReport& ec_rep) {
+    std::vector<uint64_t> indel_slots;
+    indel_slots.reserve(ec_rep.indel_fixes.size());
+    for (const auto& kv : ec_rep.indel_fixes) indel_slots.push_back(kv.first);
+    std::sort(indel_slots.begin(), indel_slots.end());
+    indel_slots.erase(std::unique(indel_slots.begin(), indel_slots.end()), indel_slots.end());
+    return restore_high_q_orig_bases(pool, ec_rep.high_q_orig_bases, indel_slots);
+}
 
 struct MergeReport {
     // 4-bit packed merged sequences (same bit convention as header top comment)
@@ -919,11 +962,13 @@ public:
         size_t total_bases_fixed = 0;
         size_t total_reads_fixed = 0;
         std::vector<std::vector<std::pair<uint64_t, std::string>>> thread_indel_fixes(static_cast<size_t>(n_threads));
+        std::vector<std::vector<HighQOrigBase>> thread_hq_orig(static_cast<size_t>(n_threads));
 
         #pragma omp parallel num_threads(n_threads) reduction(+:total_bases_fixed, total_reads_fixed)
         {
             const int tid = omp_get_thread_num();
             auto& my_indel_fixes = thread_indel_fixes[static_cast<size_t>(tid)];
+            auto& my_hq_orig = thread_hq_orig[static_cast<size_t>(tid)];
             std::vector<uint8_t> bases;
             std::vector<uint8_t> quals;
             std::vector<uint32_t> kcov;
@@ -1268,6 +1313,9 @@ public:
                         }
                         const uint8_t new_b = static_cast<uint8_t>(winner);
                         const uint64_t xor_u = static_cast<uint64_t>(orig_b ^ new_b);
+                        if (qt >= 3u && orig_med_cov >= 2u && pos <= 65535u) {
+                            my_hq_orig.push_back(HighQOrigBase{static_cast<uint32_t>(slot), static_cast<uint16_t>(pos), orig_b});
+                        }
                         bases[pos] = new_b;
                         quals[pos] = 4u; // non-reentrant marker prevents adjacent 2-bp pass from rewriting fixed site
                         detail_ec::write_corrected_base(pool, beg + static_cast<uint64_t>(pos), new_b);
@@ -1605,6 +1653,9 @@ public:
                                         }
                                     }
                                     const uint8_t new_b = static_cast<uint8_t>(chosen);
+                                    if (qt >= 3u && cur_c >= 2u && pos <= 65535u) {
+                                        my_hq_orig.push_back(HighQOrigBase{static_cast<uint32_t>(slot), static_cast<uint16_t>(pos), orig_b});
+                                    }
                                     bases[pos] = new_b;
                                     quals[pos] = 4u;
                                     detail_ec::write_corrected_base(pool, beg + static_cast<uint64_t>(pos), new_b);
@@ -1780,6 +1831,21 @@ public:
         }
         std::sort(report.indel_fixes.begin(), report.indel_fixes.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        for (auto& vec : thread_hq_orig) {
+            if (!vec.empty()) {
+                report.high_q_orig_bases.insert(
+                    report.high_q_orig_bases.end(),
+                    vec.begin(),
+                    vec.end()
+                );
+            }
+        }
+        std::sort(report.high_q_orig_bases.begin(), report.high_q_orig_bases.end(),
+            [](const HighQOrigBase& a, const HighQOrigBase& b) {
+                if (a.slot != b.slot) return a.slot < b.slot;
+                return a.rel_pos < b.rel_pos;
+            });
 
         report.bases_corrected = total_bases_fixed;
         report.reads_corrected = total_reads_fixed;
@@ -2042,6 +2108,7 @@ public:
                         const size_t off1 = l1 - static_cast<size_t>(ov);
 
                         int mm = 0;
+                        int hh_mm = 0;
                         int valid_cmp = 0;
                         double llr = 0.0;
                         bool rejected = false;
@@ -2054,8 +2121,10 @@ public:
                             const uint8_t qmin = (q1 < q2) ? q1 : q2;
                             if (r1_b[off1 + static_cast<size_t>(i)] != r2rc_b[static_cast<size_t>(i)]) {
                                 ++mm;
+                                if (q1 >= 3u && q2 >= 3u) ++hh_mm;
                                 llr += MM_LLR[qmin & 3u];
-                                if (mm > max_mm_allowed) {
+                                // Reject >=2 dual high-Q (Q>=28) conflicts to avoid merging distinct tandem copies
+                                if (mm > max_mm_allowed || hh_mm >= 2) {
                                     rejected = true;
                                     break;
                                 }
@@ -2176,10 +2245,13 @@ public:
                                                         merged.push_back(static_cast<uint8_t>((r1_b[i] & 3u) | ((r1_q[i] & 3u) << 2)));
                                                     }
                                                     for (size_t i = 0; i < bp; ++i) {
-                                                        const uint8_t q1 = r1_q[off1 + i], q2 = r2rc_q[i];
-                                                        merged.push_back((q2 > q1)
+                                                        const size_t i1 = off1 + i;
+                                                        const size_t cycle2 = (l2 - 1u) - i;
+                                                        const uint8_t q1 = r1_q[i1], q2 = r2rc_q[i];
+                                                        // 仅在质量衰减区 (Q<28) 按 5' 测序循环号择优；双 Q>=28 相悖保持 R1 相位一致防串联重复错位杂交
+                                                        merged.push_back((q2 > q1 || (q2 == q1 && q1 < 3u && cycle2 < i1))
                                                             ? static_cast<uint8_t>((r2rc_b[i] & 3u) | ((q2 & 3u) << 2))
-                                                            : static_cast<uint8_t>((r1_b[off1 + i] & 3u) | ((q1 & 3u) << 2)));
+                                                            : static_cast<uint8_t>((r1_b[i1] & 3u) | ((q1 & 3u) << 2)));
                                                     }
                                                     if (keep_extra) {
                                                         const uint8_t eb = extra_in_r1 ? r1_b[off1 + bp] : r2rc_b[bp];
@@ -2188,8 +2260,9 @@ public:
                                                     for (size_t i = bp; i < min_ov; ++i) {
                                                         const size_t i1 = off1 + i + (extra_in_r1 ? 1u : 0u);
                                                         const size_t i2 = i + (extra_in_r1 ? 0u : 1u);
+                                                        const size_t cycle2 = (l2 - 1u) - i2;
                                                         const uint8_t q1 = r1_q[i1], q2 = r2rc_q[i2];
-                                                        merged.push_back((q2 > q1)
+                                                        merged.push_back((q2 > q1 || (q2 == q1 && q1 < 3u && cycle2 < i1))
                                                             ? static_cast<uint8_t>((r2rc_b[i2] & 3u) | ((q2 & 3u) << 2))
                                                             : static_cast<uint8_t>((r1_b[i1] & 3u) | ((q1 & 3u) << 2)));
                                                     }
@@ -2246,9 +2319,11 @@ public:
                     for (int i = 0; i < best_ov; ++i) {
                         const size_t i1 = ov_start + static_cast<size_t>(i);
                         const size_t i2 = static_cast<size_t>(i);
+                        const size_t cycle2 = (l2 - 1u) - i2;
                         const uint8_t q1 = r1_q[i1];
                         const uint8_t q2 = r2rc_q[i2];
-                        if (q2 > q1) {
+                        // 仅在质量衰减区 (Q<28) 按 5' 测序循环号择优；双 Q>=28 相悖保持 R1 相位一致防串联重复错位杂交
+                        if (q2 > q1 || (q2 == q1 && q1 < 3u && cycle2 < i1)) {
                             out[i1] = static_cast<uint8_t>((r2rc_b[i2] & 3u) | ((q2 & 3u) << 2));
                         } else {
                             out[i1] = static_cast<uint8_t>((r1_b[i1] & 3u) | ((q1 & 3u) << 2));

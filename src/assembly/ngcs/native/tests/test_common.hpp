@@ -383,6 +383,12 @@ void test_90_snr_low_expected_peak_guard();
 void test_91_bilateral_weak_bridge_removal();
 void test_92_spanning_raw_gap_mapped_and_exact_overlap();
 void test_93_prior_projection_high_depth_chimera_seam_guard();
+void test_wave16_local_read_graph_bridge();
+void test_wave16_spanning_pe_dual_confirm();
+void test_wave16_high_q_restore_and_polisher();
+void test_wave16_next_k_resolvable_branch_gate();
+void test_wave16_merged_pool_hist_refresh_and_mercy();
+void test_wave16_deterministic_deadend_order();
 
 } // namespace ngcs_test
 

@@ -464,7 +464,14 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
         double local_med = (cid != UINT32_MAX && cid < comp_med.size()) ? comp_med[cid] : 0.0;
         double c = nodes[u].cov;
         double ref_cov = max_sib_cov;
-        bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 1.6 * local_med && c >= 0.50 * local_med && c >= 5.0);
+        const bool anchor_is_repeat = (local_med >= 4.0 && max_anchor_cov >= 1.55 * local_med);
+        const bool sib_is_repeat = (local_med >= 4.0 && max_sib_cov > 1.60 * local_med);
+        bool matches_real_comp = (
+            local_med >= 4.0 &&
+            (anchor_is_repeat || sib_is_repeat) &&
+            c >= 0.50 * local_med &&
+            c >= 3.5
+        );
         bool in_err_cov = (c <= 4.0) || (local_med > 0.0 && c < 0.25 * local_med);
         bool should_clip = false;
         if (u_len >= max_tip_len) {
@@ -479,7 +486,12 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
         } else if (!is_meta) {
             bool is_err_tip = (c <= 1.5) || (c <= 2.1 && (ref_cov >= 3.0 || has_strong_sib));
             bool is_low_ratio_tip = (ref_cov > 0.0 && c < tip_ratio * ref_cov);
+            bool protect_single_copy = (
+                local_med >= 4.0 && c >= 0.60 * local_med && c >= 4.0 &&
+                u_len > static_cast<size_t>(k + 25)
+            );
             bool is_short_dom_tip = (
+                !protect_single_copy &&
                 u_len <= static_cast<size_t>(2 * k) &&
                 has_strong_sib &&
                 (c < ref_cov || (u_len <= static_cast<size_t>(k + 25) && c <= ref_cov))
@@ -537,7 +549,14 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
             if (!has_sibling || max_sib_cov <= 0.0) continue;
             bool is_err_root = (rc <= 1.5) || (rc <= 2.1 && (max_sib_cov >= 3.0 || (!is_meta && has_strong_sib)));
             bool is_low_root = (rc < tip_ratio * max_sib_cov);
-            bool matches_real_comp = (local_med >= 8.0 && max_sib_cov > 1.6 * local_med && rc >= 0.50 * local_med && rc >= 5.0);
+            const bool anchor_is_repeat = (local_med >= 4.0 && nodes[anchor.u].cov >= 1.55 * local_med);
+            const bool sib_is_repeat = (local_med >= 4.0 && max_sib_cov > 1.60 * local_med);
+            bool matches_real_comp = (
+                local_med >= 4.0 &&
+                (anchor_is_repeat || sib_is_repeat) &&
+                rc >= 0.50 * local_med &&
+                rc >= 3.5
+            );
             bool is_dom_root = (!is_meta && has_strong_sib && rc < max_sib_cov && ru_len <= static_cast<size_t>(2 * k));
             if (!(is_err_root || (is_low_root && !matches_real_comp) || (is_dom_root && !matches_real_comp))) continue;
             const bool strict_dom_mode = !(is_err_root || (is_low_root && !matches_real_comp));
@@ -911,6 +930,12 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
     std::vector<int> dp_curr;
     size_t popped = 0;
 
+    std::vector<uint32_t> comp_id;
+    std::vector<double> comp_med;
+    if (!is_meta && post_pe) {
+        comp_med = compute_component_median_cov(&comp_id);
+    }
+
     for (uint32_t su = 0; su < static_cast<uint32_t>(n); ++su) {
         if (!nodes[su].active || nodes[su].is_circular || popped_mark[su]) continue;
         for (uint8_t sd = 0; sd < 2; ++sd) {
@@ -1132,12 +1157,22 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
                         lo.mids.size() <= 2u &&
                         lo.seq.size() <= max_sb_len &&
                         hi.seq.size() <= max_sb_len &&
-                        min_l <= static_cast<size_t>(2 * k) &&
-                        ratio < 0.22) {
-                        double flank_min = std::min(nodes[src.u].cov, nodes[exit_node.u].cov);
-                        double z_cov = (hi_cov - lo_cov) / std::sqrt(std::max(1.0, hi_cov + lo_cov));
-                        if (z_cov >= 3.0 && hi_cov >= 0.70 * flank_min) {
-                            should_pop = true;
+                        min_l <= static_cast<size_t>(2 * k)) {
+                        const uint32_t s_cid = (src.u < comp_id.size()) ? comp_id[src.u] : UINT32_MAX;
+                        const double comp_med_src = (s_cid != UINT32_MAX && s_cid < comp_med.size()) ? comp_med[s_cid] : 0.0;
+                        const double lambda_sc = (comp_med_src > 0.0) ? std::min(hi_cov, comp_med_src) : hi_cov;
+                        const bool poisson_sub_sc = (
+                            comp_med_src >= 15.0 &&
+                            ratio < 0.35 &&
+                            lo_cov < 0.35 * comp_med_src &&
+                            poisson_lower_tail(lambda_sc, static_cast<int>(std::floor(lo_cov)) + 1) < 1e-4
+                        );
+                        if (ratio < 0.22 || poisson_sub_sc) {
+                            double flank_min = std::min(nodes[src.u].cov, nodes[exit_node.u].cov);
+                            double z_cov = (hi_cov - lo_cov) / std::sqrt(std::max(1.0, hi_cov + lo_cov));
+                            if (z_cov >= 3.0 && hi_cov >= 0.70 * flank_min) {
+                                should_pop = true;
+                            }
                         }
                     }
 
