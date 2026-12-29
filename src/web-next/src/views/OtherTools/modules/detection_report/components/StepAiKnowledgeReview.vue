@@ -60,6 +60,7 @@ const emit = defineEmits<{
   (e: 'gateway-toggle-worker', provider: string, running: boolean): void
   (e: 'start-collab', draftProvider: string, reviewProvider: string): void
   (e: 'resume-collab', acknowledgeUncertain: boolean): void
+  (e: 'cancel-collab'): void
   (e: 'apply-collab'): void
 }>()
 
@@ -113,6 +114,21 @@ const selectableGatewayProviders = computed(() => {
 const needsAcknowledgeUncertain = computed(() => {
   const reqAck = props.collabRun?.run?.recovery?.requires_acknowledgement
   return Array.isArray(reqAck) && reqAck.length > 0
+})
+
+const stoppedRunningProviders = computed(() => {
+  if (!props.collabRun || props.collabRun.status !== 'running' || props.workerStates.length === 0) {
+    return [] as string[]
+  }
+  const stopped: string[] = []
+  for (const st of props.collabRun.run.steps) {
+    if (st.status !== 'running' || !st.provider || !st.provider.startsWith('web_')) continue
+    const w = props.workerStates.find((item) => item.provider === st.provider)
+    if (w && !w.running) {
+      stopped.push(w.label || st.provider)
+    }
+  }
+  return stopped
 })
 
 watch(
@@ -383,21 +399,40 @@ function submitApprove(approve: boolean): void {
         <div v-if="collabRun" class="dr-detail-card" data-testid="collab-run-status">
           <div class="dr-bar-between">
             <span>协同任务：<code>{{ collabRun.run_id.slice(0, 8) }}</code> · 状态：<strong>{{ collabRun.status }}</strong></span>
-            <button
-              v-if="collabRun.status === 'succeeded' && collabRun.parsed"
-              type="button"
-              class="dr-btn sm primary"
-              data-testid="apply-collab-btn"
-              @click="emit('apply-collab')"
-            >
-              一键填入草稿
-            </button>
+            <div class="dr-bar-right" style="gap: 6px">
+              <button
+                v-if="collabRun.status === 'queued' || collabRun.status === 'running'"
+                type="button"
+                class="dr-btn sm danger-outline"
+                data-testid="cancel-collab-btn"
+                @click="emit('cancel-collab')"
+              >
+                取消任务
+              </button>
+              <button
+                v-if="collabRun.status === 'succeeded' && collabRun.parsed"
+                type="button"
+                class="dr-btn sm primary"
+                data-testid="apply-collab-btn"
+                @click="emit('apply-collab')"
+              >
+                一键填入草稿
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="stoppedRunningProviders.length > 0"
+            class="dr-banner warn"
+            style="margin-top: 4px; padding: 6px 10px; font-size: 12px"
+            data-testid="collab-worker-stopped-warn"
+          >
+            {{ stoppedRunningProviders.join('、') }} 执行器已停止，可点击下方「启动」继续或点击「取消任务」。
           </div>
           <div v-for="st in collabRun.run.steps" :key="st.id" style="font-size: 12px">
             步骤 <strong>{{ st.id }}</strong> ({{ st.agent_id }})：{{ st.status }}
             <span v-if="st.error" style="color: #b91c1c"> · {{ st.error }}</span>
           </div>
-          <div v-if="collabRun.status === 'failed'" class="dr-bar-left" style="margin-top: 4px; flex-wrap: wrap">
+          <div v-if="collabRun.status === 'failed' || collabRun.status === 'cancelled'" class="dr-bar-left" style="margin-top: 4px; flex-wrap: wrap">
             <label v-if="needsAcknowledgeUncertain" class="dr-check-inline">
               <input v-model="ackUncertain" type="checkbox" data-testid="collab-ack-checkbox" />
               已确认外部网页未重复提交，允许从断点续跑

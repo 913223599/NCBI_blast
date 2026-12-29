@@ -43,7 +43,8 @@
   - `POST /api/other_tools/detection_report/ai/gateway-generate`（快速入队返回，最多等待 0.5 秒让瞬时通道直接完成）
   - `GET /api/other_tools/detection_report/ai/gateway-task/{task_id}`（异步查询网关任务状态并解析三节九段）
   - `POST /api/other_tools/detection_report/ai/collaborative-review`
-  - `GET /api/other_tools/detection_report/ai/collaborative-review/{run_id}`
+  - `GET /api/other_tools/detection_report/ai/collaborative-review/{run_id}`（查询前自动触发 `store.expire()` 与 `orchestrator.tick()` 推进收敛）
+  - `POST /api/other_tools/detection_report/ai/collaborative-review/{run_id}/cancel`（立即取消运行中的协同审校）
   - `POST /api/other_tools/detection_report/ai/collaborative-review/{run_id}/resume`
 
 ## 5. 静态资产与安全排除

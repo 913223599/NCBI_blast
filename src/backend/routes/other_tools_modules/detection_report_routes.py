@@ -604,7 +604,7 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
                 name="16S 报告起草员",
                 provider=req.draft_provider,
                 model=req.draft_model,
-                instructions="你是一位一线水产/畜禽检测技术员。请根据项目数据用平实、直白、口语化但不失严谨的中文撰写三节九段解读初稿，先说检出了什么、要紧不要紧、下一步具体查什么；禁止堆砌公文套话和重复免责声明，严格保留模板 JSON 与九主题结构。",
+                instructions="你负责撰写正式的 16S rRNA 检测报告解读。请根据项目数据采用简明、客观、精确的中文书面语完成三节九段初稿；既禁用空泛套话与重复免责声明，也禁止口语化表达（如「没跑通」「打折扣」「还得」「看吃料」）以及「测序失败/重测质控/重新送样」等内部沟通措辞。严格保留模板 JSON 与九主题结构。",
                 output_format="text",
             ),
         )
@@ -614,7 +614,7 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
                 name="16S 报告审校员",
                 provider=req.review_provider,
                 model=req.review_model,
-                instructions="请审校上游初稿：核对数据事实不越界（16S 只是候选线索、不编造症状和结论），同时把生硬的机器腔、重复免责和抽象黑话改写成一线技术员能直接看懂的平实短句，确保 JSON 键名与九主题格式完整无误，直接输出定稿。",
+                instructions="请审校上游初稿：核对数据事实不越界（16S 仅作候选线索，不编造症状或结论）；删去冗长 AI 套话与重复免责声明，并将口语化或内部沟通措辞（如「测序失败/没跑通/打折扣/重测质控/重新送样」）改写为简明、客观、精确的检测报告书面语（如「未获得有效可读序列」「暂不能作为有效阴性对照」）。确保 JSON 键名与九主题格式完整无误，直接输出定稿。",
                 output_format="text",
             ),
         )
@@ -645,8 +645,11 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
 
 @detection_report_router.get("/ai/collaborative-review/{run_id}")
 async def get_collaborative_review(run_id: str) -> Dict[str, Any]:
+    svc = get_ai_gateway_service()
+    svc.store.expire()
+    svc.orchestrator.tick()
     try:
-        run = get_ai_gateway_service().orchestrator.get_run(run_id)
+        run = svc.orchestrator.get_run(run_id)
     except GatewayNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     parsed: Optional[Dict[str, Any]] = None
@@ -658,6 +661,17 @@ async def get_collaborative_review(run_id: str) -> Dict[str, Any]:
         except ValueError as exc:
             logger.debug("协同审校输出未按三节九段解析: %s", exc)
     return {"run_id": run["id"], "status": run["status"], "run": run, "parsed": parsed}
+
+
+@detection_report_router.post("/ai/collaborative-review/{run_id}/cancel")
+async def cancel_collaborative_review(run_id: str) -> Dict[str, Any]:
+    svc = get_ai_gateway_service()
+    try:
+        run = svc.orchestrator.cancel(run_id)
+    except GatewayNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    svc.scheduler.notify()
+    return {"run_id": run["id"], "status": run["status"], "run": run}
 
 
 @detection_report_router.post("/ai/collaborative-review/{run_id}/resume")

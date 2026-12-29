@@ -777,4 +777,57 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(wrapper.emitted('start-collab')?.[0]).toEqual(['web_deepseek', 'web_qianwen'])
     wrapper.unmount()
   })
+
+  it('shows cancel button and stopped worker warning for running collaborative review', async () => {
+    const snap = makeSnapshot()
+    const wrapper = mount(StepAiKnowledgeReview, {
+      props: {
+        snapshot: snap,
+        providers: [{ id: 'deepseek', name: 'DeepSeek', url: 'https://chat.deepseek.com/' }],
+        aiChannel: 'electron_window',
+        busy: false,
+        inboxItems: [],
+        pairingCode: '',
+        probeState: null,
+        promptText: '',
+        animalKb: { records: [], memories: [], categories: ['淡水水产'], hosts: ['鳜鱼'], tags: ['重点关注'] },
+        workerStates: [
+          {
+            provider: 'web_deepseek',
+            label: 'DeepSeek',
+            url: 'https://chat.deepseek.com/',
+            running: false,
+            windowOpen: false,
+            activeTaskId: '',
+            needsAttention: false,
+            message: '已停止',
+            updatedAt: '',
+          },
+        ],
+        collabRun: {
+          run_id: '7b1cb96d-1234-5678',
+          status: 'running',
+          run: {
+            id: '7b1cb96d-1234-5678',
+            status: 'running',
+            objective: '16S 协同审校',
+            steps: [
+              { id: 'draft', agent_id: 'dr_drafter', status: 'running', provider: 'web_deepseek' },
+              { id: 'review', agent_id: 'dr_reviewer', status: 'pending', provider: 'web_qianwen' },
+            ],
+            recovery: null,
+          },
+          parsed: null,
+        },
+        collabBusy: true,
+      },
+    })
+
+    expect(wrapper.find('[data-testid="collab-worker-stopped-warn"]').exists()).toBe(true)
+    const cancelBtn = wrapper.find('[data-testid="cancel-collab-btn"]')
+    expect(cancelBtn.exists()).toBe(true)
+    await cancelBtn.trigger('click')
+    expect(wrapper.emitted('cancel-collab')).toBeTruthy()
+    wrapper.unmount()
+  })
 })

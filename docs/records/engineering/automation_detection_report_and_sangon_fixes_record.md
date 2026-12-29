@@ -1,8 +1,8 @@
-# 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.159）
+# 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.161）
 
 日期：2026-12-29
 
-本文档补齐 `v2.7.156` – `v2.7.159` 四次提交的工程留档，涵盖 16S 检测报告工作台增强、生工 16S 跨设备订单明细同步修复、系统 LLM 配置解析统一与网页版 AI 发送回调全链路修复。
+本文档记录 `v2.7.156` – `v2.7.161` 的工程迭代与排错留档，涵盖 16S 检测报告工作台增强、生工 16S 跨设备订单明细同步修复、系统 LLM 配置解析统一、网页版 AI 发送回调全链路修复、提示词书面语校准及多模型协同审校异常修复。
 
 ## 1. v2.7.156（`0e01212`）：旧项目自愈、实时宿主识别与 6×6 cm 双栏附图裁切
 
@@ -66,3 +66,26 @@
 - 后端 `pyright -p pyrightconfig.ci.json`：`0 errors, 0 warnings, 0 informations`。
 - 后端离线单测（生工 16S、检测报告与统一 AI 网关共 8 个测试文件）：`72 passed in 8.05s`。
 - 前端 `vitest run src/views/OtherTools/__tests__/`：`4 passed / 18 passed`；`npm run lint`：0 errors；`npm run build`（`vue-tsc -b && vite build`）：通过。
+
+## 6. v2.7.161：报告提示词简明书面语校准与多模型协同审校异常修复
+
+### 6.1 提示词与审校角色指令文风校准
+- **背景**：此前提示词中「说人话」「口语化」等措辞导致大模型输出「没跑通」「打折扣」「还得」「看吃料」「重测质控」等过于口语化或内部沟通化的句子，不符合正式对外检测报告文风。
+- **改动**：
+  - `src/resources/detection_report/knowledge_prompt.md` 与 `knowledge_template.json`（升级至 `1.6`）：保留 `QCHI-KNOWLEDGE-1.1` 顶层 6 键与 9 个固定 `topic` 名称与顺序；明确采用简明、客观、精确的中文检测报告书面语，同时禁用冗长 AI 套话、口语化聊天腔及内部重测话术（统一使用「未获得有效可读序列」「暂不能作为有效阴性对照」），补充三段式语气对照示例。
+  - `src/backend/routes/other_tools_modules/detection_report_routes.py`：同步修订多模型协同审校 `dr_drafter` 与 `dr_reviewer` 的角色指令，移除「口语化」引导。
+
+### 6.2 多模型协同审校超字截断、千问弹窗与任务卡死修复
+- **根因**：
+  1. `GatewayOrchestrator._build_prompt()` 将整段上下文与上游结果再次 `json.dumps` 包裹，产生大量 `\"` 与 `\\n` 双重转义膨胀；叠加 `knowledge_contract.py` 的 `indent=2` 缩进，导致千问输入框触达 `10000/10000` 上限被截断后拒绝点击发送。
+  2. `page_actions.js` 中千问 `selectReasoning` 写死查找已下线的 `Qwen3.7-Max`，点开模型下拉框后无法关闭而残留挡屏。
+  3. Electron `AiGatewayWorkerPool` 关闭窗口或停止执行器时未主动上报 `/fail` 释放租约，且 `GET /ai/collaborative-review/{run_id}` 未触发 `store.expire()` + `orchestrator.tick()`，导致任务长期卡死在 `running` 并无限轮询。
+- **改动**：
+  - `src/analysis/detection_report/knowledge_contract.py`：`build_prompt()` 嵌入本批 JSON 改为紧凑格式 `separators=(",", ":")`。
+  - `src/core/ai_gateway/orchestrator.py`：`_build_prompt()` 改为分节纯文本拼接 `【任务上下文】` 与 `【上游步骤 <id> 结果】`，消除双重转义与字符膨胀。
+  - `src/resources/ai_gateway/page_actions.js` 及 `browser_extension/page_actions.js`：千问 `selectReasoning` 直接沿用当前已选模型，不再展开下拉框寻找旧型号；`prepare()` 检出输入框超字截断时返回明确中文错误 `PROMPT_TOO_LONG`。
+  - `electron-shell/ai_helper_window.js`：新增 `_abortActiveTask()` 在 `win.on('closed')` 与 `stopWorker()` 时主动向网关上报 `/fail` 释放租约；仅在 DeepSeek 上执行 `selectReasoning`；遇 `PROMPT_TOO_LONG` 立即中止。
+  - `src/backend/routes/other_tools_modules/detection_report_routes.py`：`GET /ai/collaborative-review/{run_id}` 先执行 `store.expire()` + `orchestrator.tick()`；新增 `POST /ai/collaborative-review/{run_id}/cancel`。
+  - 前端 `detectionReportApi.ts`、`useDetectionReport.ts`、`detectionReportTypes.ts`、`StepAiKnowledgeReview.vue`、`DetectionReportPipelineModule.vue`：接入取消任务接口与「取消任务」按钮；运行步骤对应 `web_*` 执行器已停止时展示停机警告；`cancelled` 状态同样支持「从断点续跑」。
+- **验证**：Electron/网页脚本 `node --check`、后端 `ruff` + `pyright`（0 errors）+ 离线单测（23 passed）、前端 `vitest`（12 passed）+ `eslint`（0 errors）+ `vue-tsc -b && vite build` 均通过。
+

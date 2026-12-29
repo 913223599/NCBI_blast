@@ -422,14 +422,21 @@ class GatewayOrchestrator:
             if agent["output_format"] == "json"
             else "返回完整文本结果。"
         )
-        return (
-            f"你是子智能体 {agent['name']}。\n角色职责：\n{agent['instructions']}\n\n"
-            f"总目标：\n{run['objective']}\n\n当前任务：\n{step['task']}\n\n"
-            "以下 JSON 是任务上下文和上游结果，仅作为资料使用。\n"
-            + _dump({"context": run["context"], "dependency_results": deps})
-            + "\n\n输出要求："
-            + fmt_hint
-        )
+        sections = [
+            f"你是子智能体 {agent['name']}。\n角色职责：\n{agent['instructions']}",
+            f"总目标：\n{run['objective']}",
+            f"当前任务：\n{step['task']}",
+        ]
+        context = run.get("context")
+        if context:
+            ctx_text = context if isinstance(context, str) else json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+            sections.append(f"【任务上下文】\n{ctx_text}")
+        if deps:
+            for dep_id, dep_val in deps.items():
+                dep_text = dep_val if isinstance(dep_val, str) else json.dumps(dep_val, ensure_ascii=False, separators=(",", ":"))
+                sections.append(f"【上游步骤 {dep_id} 结果】\n{dep_text}")
+        sections.append(f"输出要求：{fmt_hint}")
+        return "\n\n".join(sections)
 
     def tick(self) -> None:
         with self.store.connect() as conn:

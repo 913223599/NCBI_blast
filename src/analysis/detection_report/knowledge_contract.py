@@ -140,7 +140,7 @@ def build_prompt(context: Dict[str, Any], mode: str = "cited") -> str:
         if mode == "none"
         else "本次选择引用参考资料。允许1至4条已核实适用来源，优先2至4条；仅有1条时不凑数。引用编号与references逐项对应，来源不足时交人工处理。"
     )
-    payload_json = json.dumps(context, ensure_ascii=False, sort_keys=True, indent=2)
+    payload_json = json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return guide.replace("{{引用方式}}", policy).replace("{{在此粘贴本批 JSON 数据；保留完整字段与取值}}", payload_json)
 
 

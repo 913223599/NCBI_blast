@@ -100,11 +100,18 @@ def test_photo_external_storage_and_no_prompt_leak(tmp_path) -> None:
     assert PH.read_photo_bytes(p["project_id"], photo, storage_root=tmp_path)
     PH.validate_photos(p, storage_root=tmp_path)
 
-    prompt = KC.build_prompt({"检测对象": "鳜鱼", "样本分组": []}, mode="cited")
+    prompt = KC.build_prompt({"检测对象": "鳜鱼", "样本分组": [{"id": "-1", "category": "水样", "scope": "include"}]}, mode="cited")
     assert "plate.jpg" not in prompt
     assert "base64" not in prompt.lower()
     assert "QCHI-KNOWLEDGE-1.1" in prompt
-    assert "平实" in prompt or "直白" in prompt or "一线" in prompt
+    assert "书面语" in prompt
+    assert "禁止口语化" in prompt
+    assert "要不要重测" not in prompt
+    assert "未获得有效可读序列" in prompt
+    # 嵌入 JSON 使用紧凑格式，无多余缩进空白
+    assert '{\n  "检测对象":' not in prompt
+    assert '"检测对象":"鳜鱼"' in prompt
+    assert '{"样本分组":[{"category":"水样","id":"-1","scope":"include"}],"检测对象":"鳜鱼"}' in prompt
 
 
 def test_knowledge_contract_validation_and_release_gate(tmp_path) -> None:

@@ -427,6 +427,7 @@ export interface GatewayWorkerState {
 export interface GatewayRunStep {
   id: string
   agent_id: string
+  provider?: string
   status: string
   depends_on?: string[]
   task_id?: string | null

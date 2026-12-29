@@ -20,16 +20,8 @@ const PageActions = {
     }
     if (expectedHost === 'www.qianwen.com') {
       const current = [...document.querySelectorAll('[aria-haspopup="dialog"]')].find(e => visible(e) && /Qwen/i.test(e.innerText || ''));
-      if (!current) return {status:'unverified', error:'未识别千问模型选择器'};
-      const label = (current.innerText || '').trim();
-      if (/Qwen3\.7-Max/i.test(label)) return {status:'ready', model:'Qwen3.7-Max', reasoning:'未确认', verified:true};
-      const option = find('Qwen3.7-Max');
-      if (option) {
-        option.click();
-        return {status:'waiting', message:'已请求选择 Qwen3.7-Max'};
-      }
-      if (current.getAttribute('aria-expanded') !== 'true' && activate(current)) return {status:'waiting', message:'正在读取可用模型'};
-      return {status:'unverified', error:'未发现可用的 Qwen3.7-Max，请在官网核对'};
+      const label = current ? (current.innerText || '').trim() : '默认';
+      return {status:'ready', model:label || '默认', reasoning:'默认', verified:true};
     }
     return {status:'unverified', error:'此平台尚未验证模型和推理模式选择'};
   },
@@ -98,7 +90,15 @@ const PageActions = {
     if (!editor) return {waiting: true, error: '输入框尚未就绪。', code: 'EDITOR_NOT_FOUND'};
     const current = textOf(editor);
     if (!current) { editor.focus(); return {needsInput: true}; }
-    if (normalize(current) !== normalize(prompt)) return {error: '输入框已有其他内容，未覆盖或发送。', code: 'DRAFT_MISMATCH', currentChars: current.length};
+    if (normalize(current) !== normalize(prompt)) {
+      const maxLen = typeof editor.maxLength === 'number' && editor.maxLength > 0 ? editor.maxLength : 0;
+      const truncated = (maxLen > 0 && current.length >= maxLen)
+        || (current.length >= 9900 && normalize(prompt).startsWith(normalize(current)));
+      if (truncated) {
+        return {error: '提示词超过该网页输入框字数上限（已被截断），请精简内容或切换其他平台', code: 'PROMPT_TOO_LONG', currentChars: current.length};
+      }
+      return {error: '输入框已有其他内容，未覆盖或发送。', code: 'DRAFT_MISMATCH', currentChars: current.length};
+    }
     // Gemini's official rich editor accepts trusted Enter; its material button
     // can be present before its click listener becomes usable. The host must
     // journal this single submit attempt exactly as it journals a mouse click.

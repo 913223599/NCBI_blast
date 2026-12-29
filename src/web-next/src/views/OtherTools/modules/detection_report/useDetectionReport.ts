@@ -7,6 +7,7 @@ import {
   applyGroups,
   approveKnowledge,
   archiveAnimalKbRecord,
+  cancelCollabRun,
   createAiTask,
   deletePhoto,
   deleteProject,
@@ -922,6 +923,21 @@ export function useDetectionReport() {
     }
   }
 
+  async function handleCancelCollabRun(): Promise<void> {
+    const runId = collabRun.value?.run_id
+    if (!runId) return
+    try {
+      stopCollabPolling()
+      const run = await cancelCollabRun(runId)
+      collabRun.value = run
+      collabBusy.value = false
+      setInfo('已取消当前协同审校任务')
+    } catch (err) {
+      collabBusy.value = false
+      setError(err)
+    }
+  }
+
   function handleApplyCollabDraft(): void {
     const parsed = collabRun.value?.parsed
     if (!parsed || !snapshot.value.project) return
@@ -956,7 +972,7 @@ export function useDetectionReport() {
     handleApplyGroups, handleUploadPhoto, handleUploadPhotos, handleRotatePhoto, handleUpdatePhoto, handleDeletePhoto,
     handleSaveConfig, handleRefreshPrompt, handleLlmGenerate,
     handleGatewayGenerate, handleGatewayOpenLogin, handleGatewayToggleWorker,
-    handleStartCollabReview, handleResumeCollabRun, handleApplyCollabDraft,
+    handleStartCollabReview, handleResumeCollabRun, handleCancelCollabRun, handleApplyCollabDraft,
     handleParseManualReply, handleApproveKnowledge, handlePairBridge,
     handleElectronOpenLogin, handleElectronRunTask, handleElectronProbe, handleUseInboxReply,
     handleSaveKbRecord, handleArchiveKbRecord, handleUpdateKbMemory, handleSeedKbMemories,

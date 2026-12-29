@@ -262,3 +262,60 @@ def test_web_qianwen_alias_and_gateway_task_parse(tmp_path: Path) -> None:
             assert run_res["parsed"]["complete"] is True
 
     asyncio.run(_scenario())
+
+
+def test_collab_prompt_no_double_escape_expire_tick_and_cancel(tmp_path: Path) -> None:
+    import time
+
+    from src.backend.services.ai_gateway_service import AiGatewayService
+    from src.core.ai_gateway.orchestrator import GatewayOrchestrator
+
+    raw_ctx = '样本说明\n{"topic": "重点检出解读", "text": "检出候选菌。"}'
+    raw_draft = '{\n  "topic": "重点检出解读",\n  "text": "初稿内容。"\n}'
+    built = GatewayOrchestrator._build_prompt(
+        run={"objective": "协同审校", "context": raw_ctx},
+        step={"task": "审校并输出定稿"},
+        agent={"name": "16S 报告审校员", "instructions": "核对事实", "output_format": "text"},
+        deps={"draft": raw_draft},
+    )
+    assert "【任务上下文】" in built
+    assert "【上游步骤 draft 结果】" in built
+    assert '\\"topic\\"' not in built
+    assert "\\n" not in built
+
+    svc = AiGatewayService(data_dir=tmp_path / "gw_exp")
+
+    async def _scenario() -> None:
+        from src.backend.routes.other_tools_modules import detection_report_routes as dr_routes
+        from src.backend.services.other_tools.detection_report_schemas import DetectionReportCollabRequest
+
+        with patch.object(dr_routes, "get_storage_root", return_value=tmp_path / "dr_exp"), patch(
+            "src.backend.routes.other_tools_modules.detection_report_routes.get_ai_gateway_service",
+            return_value=svc,
+        ):
+            demo = await dr_routes.load_demo_project()
+            pid = demo["project"]["project_id"]
+
+            # 1. 租约过期后查询协同任务应主动推进为 failed，不再无限停留在 running
+            collab = await dr_routes.start_collaborative_review(
+                DetectionReportCollabRequest(project_id=pid, draft_provider="web_deepseek", review_provider="web_qianwen")
+            )
+            run_id = collab["run_id"]
+            svc.orchestrator.tick()
+            claimed = svc.store.claim("web_deepseek", "w1")
+            assert claimed is not None
+            with svc.store.connect() as conn:
+                conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", (time.time() - 5, claimed["id"]))
+            polled = await dr_routes.get_collaborative_review(run_id)
+            assert polled["status"] == "failed"
+
+            # 2. 运行中协同任务支持显式取消
+            collab2 = await dr_routes.start_collaborative_review(
+                DetectionReportCollabRequest(project_id=pid, draft_provider="web_deepseek", review_provider="web_qianwen")
+            )
+            run_id2 = collab2["run_id"]
+            svc.orchestrator.tick()
+            cancelled = await dr_routes.cancel_collaborative_review(run_id2)
+            assert cancelled["status"] == "cancelled"
+
+    asyncio.run(_scenario())

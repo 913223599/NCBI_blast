@@ -499,6 +499,9 @@ class AiGatewayWorkerPool {
                 running: false,
                 loopPromise: null,
                 activeTaskId: '',
+                activeClaimToken: '',
+                activeApiPort: 0,
+                activeToken: '',
                 workerId: `electron-${provider}`,
                 message: '未启动',
                 needsAttention: false,
@@ -507,6 +510,26 @@ class AiGatewayWorkerPool {
             this.workers.set(provider, entry);
         }
         return entry;
+    }
+
+    _abortActiveTask(entry, reason) {
+        const taskId = entry.activeTaskId;
+        const claimToken = entry.activeClaimToken;
+        const apiPort = entry.activeApiPort;
+        const token = entry.activeToken;
+        entry.activeTaskId = '';
+        entry.activeClaimToken = '';
+        entry.activeApiPort = 0;
+        entry.activeToken = '';
+        if (taskId && claimToken && apiPort) {
+            postLocalJson(
+                apiPort,
+                `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
+                token,
+                { worker_id: entry.workerId, claim_token: claimToken, error: reason },
+                true
+            ).catch(() => null);
+        }
     }
 
     _updateState(entry, patch) {
@@ -543,6 +566,7 @@ class AiGatewayWorkerPool {
         win.on('closed', () => {
             entry.win = null;
             entry.running = false;
+            this._abortActiveTask(entry, '执行器窗口已关闭，任务中止');
             this._updateState(entry, { activeTaskId: '', message: '窗口已关闭' });
         });
         entry.win = win;
@@ -702,161 +726,177 @@ class AiGatewayWorkerPool {
         const host = entry.spec.host;
         const win = this._ensureWindow(entry, false);
 
+        entry.activeClaimToken = claimToken;
+        entry.activeApiPort = apiPort;
+        entry.activeToken = token;
         this._updateState(entry, { activeTaskId: taskId, needsAttention: false, message: '正在准备目标网页' });
         const prevJournal = this._readJournal(entry.provider);
         const alreadySending = Boolean(
             prevJournal && prevJournal.taskId === taskId && prevJournal.phase === 'sending'
         );
 
-        await this._ensurePageLoaded(entry, win, !alreadySending);
+        try {
+            await this._ensurePageLoaded(entry, win, !alreadySending);
 
-        if (!alreadySending) {
-            const ownedPrompts = prevJournal && prevJournal.wirePrompt && prevJournal.phase === 'done'
-                ? [prevJournal.wirePrompt]
-                : (prevJournal && prevJournal.prompt && prevJournal.phase === 'done' ? [prevJournal.prompt] : []);
-            const readyRes = await this._waitGatewayPageReady(entry, win, apiPort, token, taskId, claimToken, ownedPrompts);
-            if (!readyRes.ready) {
-                const reason = readyRes.error || '需要人工处理登录或验证';
-                this._updateState(entry, { needsAttention: true, message: reason });
-                await postLocalJson(
-                    apiPort,
-                    `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
-                    token,
-                    { worker_id: entry.workerId, claim_token: claimToken, error: reason },
-                    true
-                );
-                return;
-            }
-
-            await win.webContents.executeJavaScript(
-                `PageActions.selectReasoning(${JSON.stringify(host)})`,
-                true
-            ).catch(() => null);
-
-            let sent = false;
-            let lastReason = '输入框或发送按钮未就绪';
-            for (let attempt = 0; attempt < 6; attempt += 1) {
-                await this._ensurePageActions(win).catch(() => null);
-                const plan = await win.webContents.executeJavaScript(
-                    `PageActions.prepare(${JSON.stringify(wirePrompt)}, ${JSON.stringify(host)})`,
-                    true
-                ).catch((err) => ({ error: err && err.message ? err.message : '页面准备失败' }));
-                if (plan && plan.needsInput) {
-                    await this._dispatchCdpAction(win, { type: 'insertText', text: wirePrompt });
-                    await sleepMs(500);
-                    continue;
-                }
-                if (plan && plan.readyToClick) {
-                    // 发送前先落盘 Write-Ahead Journal，崩溃重启后只观测不重发
-                    this._writeJournal(entry.provider, {
-                        taskId,
-                        claimToken,
-                        prompt,
-                        wirePrompt,
-                        marker,
-                        phase: 'sending',
-                        startedAt: new Date().toISOString(),
-                    });
-                    if (plan.submitKey === 'Enter') {
-                        await this._dispatchCdpAction(win, { type: 'enter' });
-                    } else {
-                        await this._dispatchCdpAction(win, { type: 'click', x: plan.x, y: plan.y });
-                    }
-                    this._writeJournal(entry.provider, {
-                        taskId,
-                        claimToken,
-                        prompt,
-                        wirePrompt,
-                        marker,
-                        phase: 'waiting',
-                        startedAt: new Date().toISOString(),
-                    });
-                    sent = true;
-                    break;
-                }
-                if (plan && plan.error) lastReason = plan.error;
-                if (plan && plan.waiting) {
-                    await sleepMs(500);
-                    continue;
-                }
-                await sleepMs(500);
-            }
-            if (!sent) {
-                this._updateState(entry, { needsAttention: true, message: lastReason });
-                await postLocalJson(
-                    apiPort,
-                    `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
-                    token,
-                    { worker_id: entry.workerId, claim_token: claimToken, error: lastReason },
-                    true
-                );
-                return;
-            }
-        } else {
-            this._updateState(entry, { message: '检测到未完结发送记录，进入只读观测模式' });
-        }
-
-        const started = Date.now();
-        let lastHeartbeat = 0;
-        let lastAnswer = '';
-        let stableSince = 0;
-        const timeoutMs = Math.min(Math.max(Number(task.timeout_seconds || 180) * 1000, 30000), 10 * 60 * 1000);
-
-        while (entry.running && Date.now() - started < timeoutMs) {
-            if (!entry.win || entry.win.isDestroyed()) {
-                throw new Error('执行器窗口已关闭');
-            }
-            if (Date.now() - lastHeartbeat >= GATEWAY_HEARTBEAT_MS) {
-                lastHeartbeat = Date.now();
-                await this._heartbeatTask(apiPort, token, entry, taskId, claimToken);
-            }
-            await sleepMs(POLL_INTERVAL_MS);
-            await this._ensurePageActions(win).catch(() => null);
-            const inspected = await win.webContents.executeJavaScript(
-                `PageActions.inspect(${JSON.stringify(marker)}, ${JSON.stringify(host)}, false)`,
-                true
-            ).catch(() => null);
-            if (!inspected) continue;
-            if (inspected.status === 'blocked') {
-                win.show();
-                win.focus();
-                this._updateState(entry, { needsAttention: true, message: inspected.error || '等待人工处理' });
-                continue;
-            }
-            if (inspected.status === 'answer' && inspected.text) {
-                const text = String(inspected.text);
-                if (text !== lastAnswer) {
-                    lastAnswer = text;
-                    stableSince = Date.now();
-                    this._updateState(entry, { message: `正在稳定采样回复 (${text.length} 字符)` });
-                    continue;
-                }
-                if (Date.now() - stableSince >= GATEWAY_STABLE_MS) {
-                    const comp = await postLocalJson(
+            if (!alreadySending) {
+                const ownedPrompts = prevJournal && prevJournal.wirePrompt && prevJournal.phase === 'done'
+                    ? [prevJournal.wirePrompt]
+                    : (prevJournal && prevJournal.prompt && prevJournal.phase === 'done' ? [prevJournal.prompt] : []);
+                const readyRes = await this._waitGatewayPageReady(entry, win, apiPort, token, taskId, claimToken, ownedPrompts);
+                if (!readyRes.ready) {
+                    const reason = readyRes.error || '需要人工处理登录或验证';
+                    this._updateState(entry, { needsAttention: true, message: reason });
+                    await postLocalJson(
                         apiPort,
-                        `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/complete`,
+                        `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
                         token,
-                        { worker_id: entry.workerId, claim_token: claimToken, result: text },
+                        { worker_id: entry.workerId, claim_token: claimToken, error: reason },
                         true
                     );
-                    this._writeJournal(entry.provider, {
-                        taskId,
-                        claimToken,
-                        prompt,
-                        wirePrompt,
-                        marker,
-                        phase: 'done',
-                        completedAt: new Date().toISOString(),
-                    });
-                    this._updateState(entry, {
-                        activeTaskId: '',
-                        message: comp.status >= 200 && comp.status < 300 ? '已完成最近任务回传' : '回传冲突或租约过期',
-                    });
                     return;
                 }
+
+                if (host === 'chat.deepseek.com') {
+                    await win.webContents.executeJavaScript(
+                        `PageActions.selectReasoning(${JSON.stringify(host)})`,
+                        true
+                    ).catch(() => null);
+                }
+
+                let sent = false;
+                let lastReason = '输入框或发送按钮未就绪';
+                for (let attempt = 0; attempt < 6; attempt += 1) {
+                    await this._ensurePageActions(win).catch(() => null);
+                    const plan = await win.webContents.executeJavaScript(
+                        `PageActions.prepare(${JSON.stringify(wirePrompt)}, ${JSON.stringify(host)})`,
+                        true
+                    ).catch((err) => ({ error: err && err.message ? err.message : '页面准备失败' }));
+                    if (plan && plan.needsInput) {
+                        await this._dispatchCdpAction(win, { type: 'insertText', text: wirePrompt });
+                        await sleepMs(500);
+                        continue;
+                    }
+                    if (plan && plan.code === 'PROMPT_TOO_LONG') {
+                        lastReason = plan.error;
+                        break;
+                    }
+                    if (plan && plan.readyToClick) {
+                        // 发送前先落盘 Write-Ahead Journal，崩溃重启后只观测不重发
+                        this._writeJournal(entry.provider, {
+                            taskId,
+                            claimToken,
+                            prompt,
+                            wirePrompt,
+                            marker,
+                            phase: 'sending',
+                            startedAt: new Date().toISOString(),
+                        });
+                        if (plan.submitKey === 'Enter') {
+                            await this._dispatchCdpAction(win, { type: 'enter' });
+                        } else {
+                            await this._dispatchCdpAction(win, { type: 'click', x: plan.x, y: plan.y });
+                        }
+                        this._writeJournal(entry.provider, {
+                            taskId,
+                            claimToken,
+                            prompt,
+                            wirePrompt,
+                            marker,
+                            phase: 'waiting',
+                            startedAt: new Date().toISOString(),
+                        });
+                        sent = true;
+                        break;
+                    }
+                    if (plan && plan.error) lastReason = plan.error;
+                    if (plan && plan.waiting) {
+                        await sleepMs(500);
+                        continue;
+                    }
+                    await sleepMs(500);
+                }
+                if (!sent) {
+                    this._updateState(entry, { needsAttention: true, message: lastReason });
+                    await postLocalJson(
+                        apiPort,
+                        `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
+                        token,
+                        { worker_id: entry.workerId, claim_token: claimToken, error: lastReason },
+                        true
+                    );
+                    return;
+                }
+            } else {
+                this._updateState(entry, { message: '检测到未完结发送记录，进入只读观测模式' });
             }
+
+            const started = Date.now();
+            let lastHeartbeat = 0;
+            let lastAnswer = '';
+            let stableSince = 0;
+            const timeoutMs = Math.min(Math.max(Number(task.timeout_seconds || 180) * 1000, 30000), 10 * 60 * 1000);
+
+            while (entry.running && Date.now() - started < timeoutMs) {
+                if (!entry.win || entry.win.isDestroyed()) {
+                    throw new Error('执行器窗口已关闭');
+                }
+                if (Date.now() - lastHeartbeat >= GATEWAY_HEARTBEAT_MS) {
+                    lastHeartbeat = Date.now();
+                    await this._heartbeatTask(apiPort, token, entry, taskId, claimToken);
+                }
+                await sleepMs(POLL_INTERVAL_MS);
+                await this._ensurePageActions(win).catch(() => null);
+                const inspected = await win.webContents.executeJavaScript(
+                    `PageActions.inspect(${JSON.stringify(marker)}, ${JSON.stringify(host)}, false)`,
+                    true
+                ).catch(() => null);
+                if (!inspected) continue;
+                if (inspected.status === 'blocked') {
+                    win.show();
+                    win.focus();
+                    this._updateState(entry, { needsAttention: true, message: inspected.error || '等待人工处理' });
+                    continue;
+                }
+                if (inspected.status === 'answer' && inspected.text) {
+                    const text = String(inspected.text);
+                    if (text !== lastAnswer) {
+                        lastAnswer = text;
+                        stableSince = Date.now();
+                        this._updateState(entry, { message: `正在稳定采样回复 (${text.length} 字符)` });
+                        continue;
+                    }
+                    if (Date.now() - stableSince >= GATEWAY_STABLE_MS) {
+                        const comp = await postLocalJson(
+                            apiPort,
+                            `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/complete`,
+                            token,
+                            { worker_id: entry.workerId, claim_token: claimToken, result: text },
+                            true
+                        );
+                        this._writeJournal(entry.provider, {
+                            taskId,
+                            claimToken,
+                            prompt,
+                            wirePrompt,
+                            marker,
+                            phase: 'done',
+                            completedAt: new Date().toISOString(),
+                        });
+                        this._updateState(entry, {
+                            activeTaskId: '',
+                            message: comp.status >= 200 && comp.status < 300 ? '已完成最近任务回传' : '回传冲突或租约过期',
+                        });
+                        return;
+                    }
+                }
+            }
+            this._updateState(entry, { activeTaskId: '', message: '等待回复超时，已保留发送记录待核对' });
+        } finally {
+            entry.activeTaskId = '';
+            entry.activeClaimToken = '';
+            entry.activeApiPort = 0;
+            entry.activeToken = '';
         }
-        this._updateState(entry, { activeTaskId: '', message: '等待回复超时，已保留发送记录待核对' });
     }
 
     async _runLoop(entry) {
@@ -919,6 +959,7 @@ class AiGatewayWorkerPool {
         const entry = this.workers.get(provider);
         if (!entry) return { ok: true, status: this.getStatus() };
         entry.running = false;
+        this._abortActiveTask(entry, '执行器已手动停止，任务中止');
         this._updateState(entry, { activeTaskId: '', message: '正在停止' });
         return { ok: true, status: this.getStatus() };
     }

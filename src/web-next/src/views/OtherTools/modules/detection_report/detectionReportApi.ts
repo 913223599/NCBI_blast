@@ -417,3 +417,9 @@ export function resumeCollabRun(runId: string, acknowledgeUncertain: boolean): P
     body: JSON.stringify({ acknowledge_uncertain: acknowledgeUncertain }),
   })
 }
+
+export function cancelCollabRun(runId: string): Promise<GatewayCollabRun> {
+  return requestJson(`/ai/collaborative-review/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+  })
+}

@@ -166,6 +166,7 @@ onMounted(async () => {
       @gateway-toggle-worker="dr.handleGatewayToggleWorker"
       @start-collab="dr.handleStartCollabReview"
       @resume-collab="dr.handleResumeCollabRun"
+      @cancel-collab="dr.handleCancelCollabRun"
       @apply-collab="dr.handleApplyCollabDraft"
     />
 
