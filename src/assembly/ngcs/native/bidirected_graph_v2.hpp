@@ -285,6 +285,7 @@ public:
         bool post_pe = true,
         double mean_read_len = 0.0
     );
+    size_t purify_low_cov_1x_graph(const SnrEstimate& snr, double mean_read_len = 0.0);
     size_t clean_short_isolated_noise(const std::string& mode);
     size_t clean_spectral_valley_isolated_noise(
         const SnrEstimate& snr,
@@ -307,6 +308,26 @@ public:
     std::vector<Unitig> collect_active_unitigs() const;
     bool write_gfa(const std::string& gfa_path, double mean_read_len = 0.0) const;
 };
+
+// Wave 18.1: Poisson-derived gate deciding whether tier-1 k=21 should retain 1x k-mers
+// (bypassing Bloom >=2x cutoff) followed by topology-driven graph purification.
+inline bool should_use_low_cov_1x_k21(
+    const std::string& mode,
+    int k,
+    bool has_prev_graph,
+    uint64_t total_bases,
+    size_t ec_peak_k25,
+    double mean_read_len
+) noexcept {
+    if (mode != "isolate" || k != 21 || has_prev_graph) return false;
+    if (total_bases == 0ULL || total_bases > 350ULL * 1024ULL * 1024ULL) return false;
+    if (ec_peak_k25 == 0u) return false;
+    const double est_k21 = (mean_read_len > 25.0)
+        ? (static_cast<double>(ec_peak_k25) * (mean_read_len - 20.0) / std::max(1.0, mean_read_len - 24.0))
+        : static_cast<double>(ec_peak_k25);
+    // Activate when a 0.5x local coverage valley has non-negligible Poisson P(X < 2) gap risk.
+    return poisson_lower_tail(0.5 * est_k21, 2) > 1e-4;
+}
 
 // Lander-Waterman / Poisson gap criterion for advancing to next_k using exact k'-mer counts.
 // Only branches shorter than target_max_k (default next_k) can be resolved by stepping up the ladder.

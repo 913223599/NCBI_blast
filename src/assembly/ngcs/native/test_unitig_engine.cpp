@@ -114,6 +114,9 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_wave17_contracted_cyclic_cluster_resolver();
     ngcs_test::test_wave17_short_tip_mass_and_brush_deadend_bridging();
     ngcs_test::test_wave17_closed_1in_1out_cyclic_cluster_ml();
-    std::cout << "\n[ALL 105 TEST SUITES PASSED]\n";
+    ngcs_test::test_wave18_low_cov_1x_k21_purification();
+    ngcs_test::test_wave18_graph_guided_low_depth_ec();
+    ngcs_test::test_wave18_multiport_1loop_and_lowpeak_seam();
+    std::cout << "\n[ALL 108 TEST SUITES PASSED]\n";
     return 0;
 }

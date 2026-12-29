@@ -3890,7 +3890,33 @@ RepeatReport ExSpanderPathResolver::resolve(
                 for (const auto& p : O_ports) if (is_long_sc_port(p)) has_long_o = true;
                 if (!has_long_i || !has_long_o) continue;
 
-                // 4) Bounded simple-path DFS inside cyclic G[C] (net_bp < ins.p99, hops <= 12, cap <= 32 per pair)
+                // 4) Bounded revisit DFS inside cyclic G[C] (net_bp < ins.p99, hops <= 14, cap <= 32 per pair)
+                // Multi-port clusters allow high-coverage repeat hubs (>= 1.65x single-copy port cov) to be
+                // revisited once (1-loop traversal), while single-copy loop arms remain capped at 1 visit.
+                double port_cov_ref = std::numeric_limits<double>::max();
+                for (const auto& p : I_ports) {
+                    if (is_long_sc_port(p) && g.nodes[p.u].cov > 0.0) {
+                        port_cov_ref = std::min(port_cov_ref, g.nodes[p.u].cov);
+                    }
+                }
+                for (const auto& p : O_ports) {
+                    if (is_long_sc_port(p) && g.nodes[p.u].cov > 0.0) {
+                        port_cov_ref = std::min(port_cov_ref, g.nodes[p.u].cov);
+                    }
+                }
+                if (port_cov_ref == std::numeric_limits<double>::max()) {
+                    port_cov_ref = (!C.empty() && C[0].u < comp_base_cov.size()) ? comp_base_cov[C[0].u] : 0.0;
+                }
+                const bool allow_multiport_1loop = (nI > 1u || nO > 1u);
+                std::vector<uint8_t> max_vis(nc_sz, 1u);
+                if (allow_multiport_1loop && port_cov_ref > 0.0) {
+                    for (size_t ci = 0; ci < nc_sz; ++ci) {
+                        if (g.nodes[C[ci].u].cov >= 1.65 * port_cov_ref) {
+                            max_vis[ci] = 2u;
+                        }
+                    }
+                }
+
                 struct InnerPath {
                     std::vector<size_t> c_nodes;
                     double net_bp = 0.0;
@@ -3900,14 +3926,16 @@ RepeatReport ExSpanderPathResolver::resolve(
                 );
                 for (size_t ii = 0; ii < nI; ++ii) {
                     std::vector<size_t> cur_path;
-                    std::vector<uint8_t> in_path(nc_sz, 0u);
+                    std::vector<uint8_t> vis_cnt(nc_sz, 0u);
                     bool pair_overflow = false;
+                    size_t dfs_steps = 0u;
                     std::function<void(size_t, double)> dfs = [&](size_t u_ci, double acc_net) {
-                        if (pair_overflow || cur_path.size() >= 12u) return;
+                        if (pair_overflow || cur_path.size() >= 14u) return;
+                        if (++dfs_steps > 25000u) { pair_overflow = true; return; }
                         double step_u = static_cast<double>(g.nodes[C[u_ci].u].seq.size() > ol ? (g.nodes[C[u_ci].u].seq.size() - ol) : 1u);
                         double new_net = acc_net + step_u;
                         if (new_net >= rps.ins.p99) return;
-                        in_path[u_ci] = 1u;
+                        vis_cnt[u_ci]++;
                         cur_path.push_back(u_ci);
                         for (const auto& nx : g.outs(C[u_ci])) {
                             uint64_t nk = pkey(nx);
@@ -3921,13 +3949,13 @@ RepeatReport ExSpanderPathResolver::resolve(
                                 }
                             } else {
                                 auto it_c = c_idx_map.find(nk);
-                                if (it_c != c_idx_map.end() && !in_path[it_c->second]) {
+                                if (it_c != c_idx_map.end() && vis_cnt[it_c->second] < max_vis[it_c->second]) {
                                     dfs(it_c->second, new_net);
                                 }
                             }
                         }
                         cur_path.pop_back();
-                        in_path[u_ci] = 0u;
+                        vis_cnt[u_ci]--;
                     };
                     for (const auto& nx : g.outs(I_ports[ii])) {
                         auto it_c = c_idx_map.find(pkey(nx));
@@ -4005,14 +4033,14 @@ RepeatReport ExSpanderPathResolver::resolve(
                     if (!seen_l1_slots.insert(slot).second) return;
                     if (!rps.is_unique(slot) || rps.mappings[slot].mm > 0u || rps.is_merged_periodic(slot)) return;
                     const size_t plen = rps.path_size(slot);
-                    if (plen < 4u) return;
+                    if (plen < 3u) return;
                     const OrientNode* p_raw = rps.path_data(slot);
                     auto check_dir = [&](bool rev) -> bool {
                         tmp_seq.resize(plen);
                         for (size_t k_i = 0; k_i < plen; ++k_i) {
                             tmp_seq[k_i] = rev ? p_raw[plen - 1u - k_i].rc() : p_raw[k_i];
                         }
-                        for (size_t a = 0; a + 3u < plen; ++a) {
+                        for (size_t a = 0; a + 2u < plen; ++a) {
                             auto it_i = i_idx_map.find(pkey(tmp_seq[a]));
                             if (it_i == i_idx_map.end()) continue;
                             size_t ii = it_i->second;

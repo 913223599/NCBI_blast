@@ -20,6 +20,7 @@
 
 #include "compact_dbg_v2.hpp"
 #include "read_ec_merger.hpp"
+#include "graph_guided_ec.hpp"
 #include "read_path_index.hpp"
 #include "path_expander_phasing.hpp"
 #include "contig_polisher.hpp"
@@ -109,6 +110,7 @@ struct TierStats {
     size_t raw_unitigs = 0;
     size_t simplified_unitigs = 0;
     size_t circular_unitigs = 0;
+    bool used_low_cov_1x = false;
     double elapsed_sec = 0.0;
 };
 
@@ -242,7 +244,8 @@ BidirectedUnitigGraph run_single_tier(
     size_t prev_distinct_kmers,
     TierStats& stats,
     const std::vector<std::string>* extra_priors = nullptr,
-    int p75_merged_len = 0
+    int p75_merged_len = 0,
+    size_t ec_peak_k25 = 0u
 ) {
     auto t0 = std::chrono::steady_clock::now();
     stats.k = k;
@@ -250,48 +253,67 @@ BidirectedUnitigGraph run_single_tier(
     const bool use_merged_in_tier = should_use_merged_in_tier(k, mean_read_len, merged_pool);
     (void)is_final_tier;
 
+    const bool low_cov_1x_k21 = should_use_low_cov_1x_k21(
+        mode,
+        k,
+        prev_graph != nullptr,
+        (pool && pool->loaded) ? pool->total_bases : 0ULL,
+        ec_peak_k25,
+        mean_read_len
+    );
+    stats.used_low_cov_1x = low_cov_1x_k21;
+
     std::vector<Unitig> raw_unitigs;
     {
-        size_t bloom_bytes = 256ULL * 1024 * 1024;
-        const int bloom_prev_k = (prev_k > 0) ? prev_k : ((prev_distinct_kmers > 0u) ? 25 : 0);
-        if (prev_distinct_kmers == 0u || bloom_prev_k <= 0) {
-            if (pool && pool->loaded) {
-                bloom_bytes = std::clamp<size_t>(
-                    pool->total_bases / 2u,
-                    16ULL * 1024 * 1024,
-                    512ULL * 1024 * 1024
-                );
-            }
+        size_t bloom_bytes = 0u;
+        size_t table_unique_hint = est_unique_hint;
+        if (low_cov_1x_k21) {
+            bloom_bytes = 0u;
+            table_unique_hint = std::max(est_unique_hint, prev_distinct_kmers);
         } else {
-            const double k_ratio = static_cast<double>(k) / static_cast<double>(bloom_prev_k);
-            const double win_num = std::max(1.0, mean_read_len - static_cast<double>(k) + 1.0);
-            const double win_den = std::max(1.0, mean_read_len - static_cast<double>(bloom_prev_k) + 1.0);
-            const double gamma = std::max(1.0, k_ratio * win_num / win_den);
-            double n_est = std::ceil(static_cast<double>(prev_distinct_kmers) * gamma);
-            if (use_merged_in_tier && merged_pool != nullptr && merged_pool->size() > 0u) {
-                uint64_t merged_kmers = 0u;
-                const size_t n_m = merged_pool->size();
-                for (size_t i = 0; i < n_m; ++i) {
-                    const uint64_t mlen = merged_pool->base_offsets[i + 1u] - merged_pool->base_offsets[i];
-                    if (mlen >= static_cast<uint64_t>(k)) {
-                        merged_kmers += mlen - static_cast<uint64_t>(k) + 1u;
+            bloom_bytes = 256ULL * 1024 * 1024;
+            const int bloom_prev_k = (prev_k > 0) ? prev_k : ((prev_distinct_kmers > 0u) ? 25 : 0);
+            if (prev_distinct_kmers == 0u || bloom_prev_k <= 0) {
+                if (pool && pool->loaded) {
+                    bloom_bytes = std::clamp<size_t>(
+                        pool->total_bases / 2u,
+                        16ULL * 1024 * 1024,
+                        512ULL * 1024 * 1024
+                    );
+                }
+            } else {
+                const double k_ratio = static_cast<double>(k) / static_cast<double>(bloom_prev_k);
+                const double win_num = std::max(1.0, mean_read_len - static_cast<double>(k) + 1.0);
+                const double win_den = std::max(1.0, mean_read_len - static_cast<double>(bloom_prev_k) + 1.0);
+                const double gamma = std::max(1.0, k_ratio * win_num / win_den);
+                double n_est = std::ceil(static_cast<double>(prev_distinct_kmers) * gamma);
+                if (use_merged_in_tier && merged_pool != nullptr && merged_pool->size() > 0u) {
+                    uint64_t merged_kmers = 0u;
+                    const size_t n_m = merged_pool->size();
+                    for (size_t i = 0; i < n_m; ++i) {
+                        const uint64_t mlen = merged_pool->base_offsets[i + 1u] - merged_pool->base_offsets[i];
+                        if (mlen >= static_cast<uint64_t>(k)) {
+                            merged_kmers += mlen - static_cast<uint64_t>(k) + 1u;
+                        }
                     }
+                    double scaled_merged = static_cast<double>(merged_kmers) / std::max(1.0, expected_peak);
+                    if (pool && pool->loaded && pool->total_bases > 0u) {
+                        const double by_ratio = static_cast<double>(prev_distinct_kmers) *
+                            (static_cast<double>(merged_pool->total_bases()) / static_cast<double>(pool->total_bases));
+                        scaled_merged = std::max(scaled_merged, by_ratio);
+                    }
+                    n_est += std::ceil(std::min(static_cast<double>(merged_kmers), scaled_merged));
                 }
-                double scaled_merged = static_cast<double>(merged_kmers) / std::max(1.0, expected_peak);
-                if (pool && pool->loaded && pool->total_bases > 0u) {
-                    const double by_ratio = static_cast<double>(prev_distinct_kmers) *
-                        (static_cast<double>(merged_pool->total_bases()) / static_cast<double>(pool->total_bases));
-                    scaled_merged = std::max(scaled_merged, by_ratio);
-                }
-                n_est += std::ceil(std::min(static_cast<double>(merged_kmers), scaled_merged));
+                // Single-word 3-bit Poisson blocked Bloom exact bit budget at eps=0.02, S=1.25:
+                // c0 = -ln(1 - 0.02^(1/3)) ~= 0.316688; bits/item = S*(3/c0)*(1 + 3/(64*c0)) ~= 13.6
+                const double m_bits = 13.6 * std::max(1.0, n_est);
+                const size_t raw_bytes = static_cast<size_t>(std::ceil(m_bits / 8.0));
+                bloom_bytes = std::clamp<size_t>(raw_bytes, 256ULL * 1024, 512ULL * 1024 * 1024);
             }
-            // Single-word 3-bit Poisson blocked Bloom exact bit budget at eps=0.02, S=1.25:
-            // c0 = -ln(1 - 0.02^(1/3)) ~= 0.316688; bits/item = S*(3/c0)*(1 + 3/(64*c0)) ~= 13.6
-            const double m_bits = 13.6 * std::max(1.0, n_est);
-            const size_t raw_bytes = static_cast<size_t>(std::ceil(m_bits / 8.0));
-            bloom_bytes = std::clamp<size_t>(raw_bytes, 256ULL * 1024, 512ULL * 1024 * 1024);
         }
-        CanonicalKmerTable<IntType> table(k, threads, 8192, bloom_bytes, /*enable_bloom=*/true, est_unique_hint);
+        CanonicalKmerTable<IntType> table(
+            k, threads, 8192, bloom_bytes, /*enable_bloom=*/!low_cov_1x_k21, table_unique_hint
+        );
         const bool zero_dup_merged = (
             use_merged_in_tier &&
             merged_pool != nullptr &&
@@ -348,13 +370,17 @@ BidirectedUnitigGraph run_single_tier(
         stats.unique_canon_kmers = table.total_entries();
 
         auto hist = table.build_histogram();
-        uint64_t approx_1x_est = hist.bins[1];
-        if (approx_1x_est == 0ULL && table.bloom_enabled) {
-            approx_1x_est = table.approx_1x_filtered_total();
+        if (table.bloom_enabled) {
+            uint64_t approx_1x_est = hist.bins[1];
+            if (approx_1x_est == 0ULL) {
+                approx_1x_est = table.approx_1x_filtered_total();
+            }
+            stats.distinct_kmers = static_cast<size_t>(
+                static_cast<uint64_t>(stats.unique_canon_kmers) + approx_1x_est
+            );
+        } else {
+            stats.distinct_kmers = stats.unique_canon_kmers;
         }
-        stats.distinct_kmers = static_cast<size_t>(
-            static_cast<uint64_t>(stats.unique_canon_kmers) + approx_1x_est
-        );
         stats.snr = estimate_spectral_snr_valley(hist, mode, eff_expected_peak);
 
         if (prev_graph != nullptr && prev_k > 0) {
@@ -370,24 +396,26 @@ BidirectedUnitigGraph run_single_tier(
         // Release main Bloom filter immediately after ingest + histogram + prior injection
         table.release_bloom();
 
-        // Mercy k-mer rescue: classic mercy for low-peak non-meta; dead-end-guided 1x gap rescue with explosion guard
-        if (k >= 77 && stats.snr.main_peak < 500 && mode != "metagenome" && mode != "meta") {
-            stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
-                fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
-            );
-        }
-        if (k >= 77 ||
-            (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u) ||
-            (k >= 31 && stats.snr.main_peak > 0 && stats.snr.main_peak <= 20 && stats.unique_canon_kmers < 8000000u)) {
-            const MergeReport* mercy_merged = (k >= 31 && merged_pool != nullptr && merged_pool->size() > 0u)
-                ? merged_pool
-                : nullptr;
-            stats.mercy_rescued_kmers += table.rescue_deadend_1x_mercy_kmers(
-                fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak, mean_read_len, &stats.snr, mercy_merged
-            );
+        if (!low_cov_1x_k21) {
+            // Mercy k-mer rescue: classic mercy for low-peak non-meta; dead-end-guided 1x gap rescue with explosion guard
+            if (k >= 77 && stats.snr.main_peak < 500 && mode != "metagenome" && mode != "meta") {
+                stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
+                    fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
+                );
+            }
+            if (k >= 77 ||
+                (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u) ||
+                (k >= 31 && stats.snr.main_peak > 0 && stats.snr.main_peak <= 20 && stats.unique_canon_kmers < 8000000u)) {
+                const MergeReport* mercy_merged = (k >= 31 && merged_pool != nullptr && merged_pool->size() > 0u)
+                    ? merged_pool
+                    : nullptr;
+                stats.mercy_rescued_kmers += table.rescue_deadend_1x_mercy_kmers(
+                    fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak, mean_read_len, &stats.snr, mercy_merged
+                );
+            }
         }
 
-        raw_unitigs = table.extract_compacted_unitigs(stats.snr.min_cov);
+        raw_unitigs = table.extract_compacted_unitigs(low_cov_1x_k21 ? 1u : stats.snr.min_cov);
         stats.raw_unitigs = raw_unitigs.size();
     } // destroy k-mer hash table & bloom filter before building unitig graph
 
@@ -397,9 +425,14 @@ BidirectedUnitigGraph run_single_tier(
     const double eff_tip_read_len = (use_merged_in_tier && merged_pool != nullptr && p75_merged_len > static_cast<int>(mean_read_len))
         ? std::max(mean_read_len, static_cast<double>(p75_merged_len))
         : mean_read_len;
-    graph.simplify_until_converged(mode, 16, /*post_pe=*/false, eff_tip_read_len);
-    graph.clean_spectral_valley_isolated_noise(stats.snr, mode, mean_read_len);
-    graph.compact_active_nodes();
+    if (low_cov_1x_k21) {
+        graph.purify_low_cov_1x_graph(stats.snr, eff_tip_read_len);
+        graph.compact_active_nodes();
+    } else {
+        graph.simplify_until_converged(mode, 16, /*post_pe=*/false, eff_tip_read_len);
+        graph.clean_spectral_valley_isolated_noise(stats.snr, mode, mean_read_len);
+        graph.compact_active_nodes();
+    }
 
     auto active = graph.collect_active_unitigs();
     stats.simplified_unitigs = active.size();
@@ -433,27 +466,28 @@ BidirectedUnitigGraph dispatch_tier(
     size_t prev_distinct_kmers,
     TierStats& stats,
     const std::vector<std::string>* extra_priors = nullptr,
-    int p75_merged_len = 0
+    int p75_merged_len = 0,
+    size_t ec_peak_k25 = 0u
 ) {
     if (k <= 32) {
         return run_single_tier<uint64_t>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len, ec_peak_k25
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len, ec_peak_k25
         );
     } else if (k <= 96) {
         return run_single_tier<uint192_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len, ec_peak_k25
         );
     } else if (k <= 128) {
         return run_single_tier<uint256_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len, ec_peak_k25
         );
     } else {
         return run_single_tier<uint512_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, prev_distinct_kmers, stats, extra_priors, p75_merged_len, ec_peak_k25
         );
     }
 }
@@ -757,6 +791,7 @@ int main(int argc, char** argv) {
     size_t ec_bases_corrected = 0;
     size_t ec_distinct_k25 = 0;
     size_t ec_unique_k25 = 0;
+    size_t ec_peak_k25 = 0;
     size_t pe_pairs_merged = 0;
     double merged_frac = 0.0;
     int p75_merged_len = 0;
@@ -764,15 +799,62 @@ int main(int argc, char** argv) {
     MergeReport merged_pool;
     std::vector<HighQOrigBase> ec_hq_orig_bases;
     std::vector<uint64_t> ec_indel_slots;
+    std::vector<std::pair<uint64_t, std::string>> pending_ec_indel_fixes;
+    auto shrink_pool_to_2bit = [&]() {
+        if (!pool.loaded || pool.packed_2bit) return;
+        size_t bytes_saved = pool.shrink_to_2bit_after_ec(
+            threads,
+            pending_ec_indel_fixes.empty() ? nullptr : &pending_ec_indel_fixes
+        );
+        pending_ec_indel_fixes.clear();
+        pending_ec_indel_fixes.shrink_to_fit();
+        if (bytes_saved > 0u) {
+            std::cout << "[Stage] Compacted read pool to 2-bit: saved="
+                      << std::fixed << std::setprecision(1)
+                      << (static_cast<double>(bytes_saved) / (1024.0 * 1024.0))
+                      << " MB\n" << std::flush;
+        }
+    };
+    auto run_pe_overlap_merge = [&](const char* stage_label) {
+        if (!pool.loaded || !pool.has_r2 || fq2.empty()) return;
+        merged_pool = PeOverlapMerger::merge_overlapping_pairs(pool, threads, 20, 0.015, 512ULL * 1024 * 1024);
+        pe_pairs_merged = merged_pool.pairs_merged;
+        merged_frac = (merged_pool.pairs_scanned > 0u)
+            ? (static_cast<double>(merged_pool.pairs_merged) / static_cast<double>(merged_pool.pairs_scanned))
+            : 0.0;
+        p75_merged_len = 0;
+        max_merged_len = 0;
+        if (merged_pool.size() > 0u) {
+            std::vector<int> sample_mlens;
+            size_t sample_n = std::min<size_t>(merged_pool.size(), 10000u);
+            sample_mlens.reserve(sample_n);
+            for (size_t i = 0; i < merged_pool.size(); ++i) {
+                int mlen = static_cast<int>(merged_pool.base_offsets[i + 1] - merged_pool.base_offsets[i]);
+                if (mlen > max_merged_len) max_merged_len = mlen;
+                if (i < sample_n) sample_mlens.push_back(mlen);
+            }
+            if (!sample_mlens.empty()) {
+                std::sort(sample_mlens.begin(), sample_mlens.end());
+                p75_merged_len = sample_mlens[static_cast<size_t>(0.75 * static_cast<double>(sample_mlens.size() - 1u))];
+            }
+        }
+        std::cout << "[Stage] " << stage_label << ": merged=" << merged_pool.pairs_merged
+                  << "/" << merged_pool.pairs_scanned
+                  << " p75_len=" << p75_merged_len
+                  << " skipped=" << (merged_pool.skipped ? 1 : 0)
+                  << " time=" << std::fixed << std::setprecision(2) << merged_pool.elapsed_sec << "s\n" << std::flush;
+    };
     if (pool.loaded) {
         std::cout << "[Stage] Quality-aware read error correction...\n" << std::flush;
         auto ec_rep = LightweightReadCorrector::correct_pool(pool, threads, 1024ULL * 1024 * 1024, mode);
         ec_bases_corrected = ec_rep.bases_corrected;
         ec_distinct_k25 = ec_rep.distinct_k25;
         ec_unique_k25 = ec_rep.unique_k25;
+        ec_peak_k25 = ec_rep.peak_k25;
         ec_hq_orig_bases = std::move(ec_rep.high_q_orig_bases);
-        ec_indel_slots.reserve(ec_rep.indel_fixes.size());
-        for (const auto& kv : ec_rep.indel_fixes) ec_indel_slots.push_back(kv.first);
+        pending_ec_indel_fixes = std::move(ec_rep.indel_fixes);
+        ec_indel_slots.reserve(pending_ec_indel_fixes.size());
+        for (const auto& kv : pending_ec_indel_fixes) ec_indel_slots.push_back(kv.first);
         std::sort(ec_indel_slots.begin(), ec_indel_slots.end());
         ec_indel_slots.erase(std::unique(ec_indel_slots.begin(), ec_indel_slots.end()), ec_indel_slots.end());
         std::cout << "[Stage] Read EC done: fixed_bases=" << ec_rep.bases_corrected
@@ -783,39 +865,7 @@ int main(int argc, char** argv) {
 
         if (pool.has_r2 && !fq2.empty()) {
             std::cout << "[Stage] PE overlap read merging...\n" << std::flush;
-            merged_pool = PeOverlapMerger::merge_overlapping_pairs(pool, threads, 20, 0.015, 512ULL * 1024 * 1024);
-            pe_pairs_merged = merged_pool.pairs_merged;
-            merged_frac = (merged_pool.pairs_scanned > 0u)
-                ? (static_cast<double>(merged_pool.pairs_merged) / static_cast<double>(merged_pool.pairs_scanned))
-                : 0.0;
-            if (merged_pool.size() > 0u) {
-                std::vector<int> sample_mlens;
-                size_t sample_n = std::min<size_t>(merged_pool.size(), 10000u);
-                sample_mlens.reserve(sample_n);
-                for (size_t i = 0; i < merged_pool.size(); ++i) {
-                    int mlen = static_cast<int>(merged_pool.base_offsets[i + 1] - merged_pool.base_offsets[i]);
-                    if (mlen > max_merged_len) max_merged_len = mlen;
-                    if (i < sample_n) sample_mlens.push_back(mlen);
-                }
-                if (!sample_mlens.empty()) {
-                    std::sort(sample_mlens.begin(), sample_mlens.end());
-                    p75_merged_len = sample_mlens[static_cast<size_t>(0.75 * static_cast<double>(sample_mlens.size() - 1u))];
-                }
-            }
-            std::cout << "[Stage] PE merge done: merged=" << merged_pool.pairs_merged
-                      << "/" << merged_pool.pairs_scanned
-                      << " p75_len=" << p75_merged_len
-                      << " skipped=" << (merged_pool.skipped ? 1 : 0)
-                      << " time=" << std::fixed << std::setprecision(2) << merged_pool.elapsed_sec << "s\n" << std::flush;
-        }
-        // Quality tiers are no longer needed after EC & PE merging; pack pool to 2-bit + sparse N list to halve resident RAM.
-        // Also splice any validated sparse 1-2 bp Indel corrections in the same pass without extra full-pool copies.
-        size_t bytes_saved = pool.shrink_to_2bit_after_ec(threads, ec_rep.indel_fixes.empty() ? nullptr : &ec_rep.indel_fixes);
-        if (bytes_saved > 0u) {
-            std::cout << "[Stage] Compacted read pool to 2-bit: saved="
-                      << std::fixed << std::setprecision(1)
-                      << (static_cast<double>(bytes_saved) / (1024.0 * 1024.0))
-                      << " MB\n" << std::flush;
+            run_pe_overlap_merge("PE merge done");
         }
     }
 
@@ -831,6 +881,15 @@ int main(int argc, char** argv) {
         ? std::min(p75_merged_len, rstats.p90_len + 80)
         : 0;
     auto ks = filter_k_tiers_by_read_len(raw_ks, rstats.p90_len, eff_merged_len);
+    // 低深度首阶 k=21 启用图引导纠错时，延后至刷新 PE 重叠合并后再压成 2-bit，保留真实 Phred 质量分级防虚假高 Q 合并
+    const bool defer_2bit_shrink = (
+        pool.loaded &&
+        ks.size() > 1u &&
+        should_use_low_cov_1x_k21(mode, ks.front(), false, pool.total_bases, ec_peak_k25, rstats.mean_len)
+    );
+    if (pool.loaded && !defer_2bit_shrink) {
+        shrink_pool_to_2bit();
+    }
     std::cout << "[Stage] Loaded reads: count=" << rstats.total_reads
               << " mean_len=" << std::fixed << std::setprecision(1) << rstats.mean_len
               << " p90_len=" << rstats.p90_len
@@ -927,9 +986,14 @@ int main(int argc, char** argv) {
             prev_distinct_kmers,
             ts,
             pending_extra_priors.empty() ? nullptr : &pending_extra_priors,
-            p75_merged_len
+            p75_merged_len,
+            ec_peak_k25
         );
         pending_extra_priors.clear();
+        if (ts.used_low_cov_1x) {
+            std::cout << "[Stage] Low-cov 1x k=" << k
+                      << " purification active (ec_peak_k25=" << ec_peak_k25 << ")\n" << std::flush;
+        }
         // Mid-tier phasing (meta k=77) and local dead-end extension (meta k=77; isolate/meta k=99)
         // injected directly into the next tier dBG hash table via pending_extra_priors.
         const bool is_meta_tier = (mode == "metagenome" || mode == "meta");
@@ -1035,6 +1099,43 @@ int main(int argc, char** argv) {
             prev_main_peak = ts.snr.main_peak;
             prev_min_cov = static_cast<double>(ts.snr.min_cov);
             prev_has_clear_valley = ts.snr.has_clear_valley;
+            if (ts.used_low_cov_1x) {
+                prev_min_cov = std::min(prev_min_cov, 2.0);
+                if (pool.loaded) {
+                    auto gec_rep = GraphGuidedCorrector::correct_and_bridge_from_graph(
+                        pool,
+                        g,
+                        threads,
+                        mode,
+                        ec_indel_slots.empty() ? nullptr : &ec_indel_slots
+                    );
+                    ec_bases_corrected += gec_rep.bases_corrected;
+                    std::cout << "[Stage] Graph-guided low-depth EC (k=" << k
+                              << "): fixed_bases=" << gec_rep.bases_corrected
+                              << " fixed_reads=" << gec_rep.reads_corrected
+                              << " bridges=" << gec_rep.bridges_emitted << "\n" << std::flush;
+                    for (auto& bs : gec_rep.bridge_seqs) {
+                        pending_extra_priors.push_back(std::move(bs));
+                    }
+                    if (!gec_rep.orig_bases.empty()) {
+                        ec_hq_orig_bases.insert(
+                            ec_hq_orig_bases.end(),
+                            gec_rep.orig_bases.begin(),
+                            gec_rep.orig_bases.end()
+                        );
+                    }
+                    // 图引导纠错已在 4-bit 质量读池中原地更新，按真实 Phred 质量分级刷新 PE 重叠合并池，随后再压缩为 2-bit
+                    if (gec_rep.bases_corrected > 0u && pool.has_r2 && !fq2.empty()) {
+                        run_pe_overlap_merge("PE merge refreshed after graph-guided EC");
+                    }
+                    if (defer_2bit_shrink) {
+                        shrink_pool_to_2bit();
+                    }
+                }
+            }
+            if (defer_2bit_shrink && !pool.packed_2bit) {
+                shrink_pool_to_2bit();
+            }
             // Retain high-confidence long unitigs across all prior tiers by unified physical depth (>= 4.0x)
             for (const auto& u : prev_unitigs) {
                 if (u.active && u.seq.size() >= 500 &&

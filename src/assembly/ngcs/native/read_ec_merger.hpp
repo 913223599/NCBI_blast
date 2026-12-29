@@ -52,6 +52,7 @@ struct ECReport {
     size_t reads_corrected = 0;
     size_t distinct_k25 = 0;
     size_t unique_k25 = 0;
+    size_t peak_k25 = 0;
     uint32_t solid_threshold = 0;
     bool skipped = false;
     double elapsed_sec = 0.0;
@@ -935,6 +936,7 @@ public:
             std::min<uint32_t>(10u, std::max<uint32_t>(solid_thr * 2u, static_cast<uint32_t>(peak_cov / 2u)))
         );
         report.solid_threshold = solid_thr;
+        report.peak_k25 = peak_cov;
         report.unique_k25 = static_cast<size_t>(unique_entries);
         if (use_bloom) {
             const uint64_t b1x = counter.total_bloom_filtered_1x();

@@ -1411,6 +1411,236 @@ size_t BidirectedUnitigGraph::simplify_until_converged(
     return total_ops;
 }
 
+size_t BidirectedUnitigGraph::purify_low_cov_1x_graph(const SnrEstimate& snr, double mean_read_len) {
+    size_t total_ops = 0u;
+    const size_t init_island_len = static_cast<size_t>(2 * k) +
+        static_cast<size_t>(std::max(100.0, mean_read_len));
+    const size_t max_1x_tip_len = std::max<size_t>(
+        static_cast<size_t>(2 * k) + static_cast<size_t>(std::ceil(std::max(0.0, mean_read_len))),
+        220u
+    );
+    const size_t max_1x_bub_len = std::max<size_t>(static_cast<size_t>(4 * k), 256u);
+    const size_t max_1x_chimera_len = static_cast<size_t>(2 * k + 24);
+
+    // Step 1: Compact linear paths and purge isolated 1x sequencing-error islands before iterative traversal.
+    total_ops += contract_linear_paths(/*allow_compact=*/true);
+    {
+        size_t init_islands = 0u;
+        const size_t n = nodes.size();
+        for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
+            if (!nodes[u].active || nodes[u].is_circular) continue;
+            OrientNode fwd{u, 0};
+            if (in_deg(fwd) == 0 && out_deg(fwd) == 0 &&
+                nodes[u].cov < 2.0 && nodes[u].seq.size() < init_island_len) {
+                deactivate_node(u);
+                init_islands++;
+            }
+        }
+        total_ops += init_islands;
+        if (init_islands > 0u) {
+            compact_active_nodes();
+        }
+    }
+
+    // Step 2: Iterative topology-driven purification (tips -> 1x error bubbles -> bilateral-rival chimeras -> weld).
+    std::vector<uint8_t> mark;
+    std::vector<uint32_t> chimera_nodes;
+    std::vector<OrientNode> hi_cands;
+    hi_cands.reserve(8u);
+    std::vector<int> dp_prev;
+    std::vector<int> dp_curr;
+
+    for (int iter = 0; iter < 12; ++iter) {
+        size_t round_ops = 0u;
+
+        // 2a-1: Fast linear O(V) 1x dead-end spur cleanup (protects any connected 1x unique bridge with out_deg > 0).
+        {
+            const size_t n = nodes.size();
+            mark.assign(n, 0u);
+            size_t tips_1x = 0u;
+            for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
+                if (!nodes[u].active || nodes[u].is_circular) continue;
+                if (nodes[u].cov > 1.25 || nodes[u].seq.size() > max_1x_tip_len) continue;
+                for (uint8_t d = 0; d < 2; ++d) {
+                    OrientNode nd{u, d};
+                    if (out_deg(nd) != 0 || in_deg(nd) != 1) continue;
+                    OrientNode prev = outs(nd.rc())[0].rc();
+                    if (prev.u == u || !nodes[prev.u].active) continue;
+                    bool has_better_sib = false;
+                    for (const auto& sib : outs(prev)) {
+                        if (sib.u == u || !nodes[sib.u].active) continue;
+                        if (nodes[sib.u].is_circular || out_deg(sib) > 0 ||
+                            nodes[sib.u].cov > nodes[u].cov + 0.25) {
+                            has_better_sib = true;
+                            break;
+                        }
+                    }
+                    if (has_better_sib) {
+                        mark[u] = 1u;
+                        tips_1x++;
+                        break;
+                    }
+                }
+            }
+            if (tips_1x > 0u) {
+                for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
+                    if (mark[u]) deactivate_node(u);
+                }
+                round_ops += tips_1x;
+                round_ops += contract_linear_paths(/*allow_compact=*/true);
+            }
+        }
+
+        // 2a-2: Standard isolate tip & compound dead-end subtree clipping; immediately weld exposed unique bridges.
+        {
+            size_t clipped = clip_tips("isolate", mean_read_len);
+            if (clipped > 0u) {
+                round_ops += clipped;
+                round_ops += contract_linear_paths(/*allow_compact=*/true);
+            }
+        }
+
+        // 2b-1: Dedicated 1x single/double-error micro-bubble popping against any cov >= 2.0 parallel arm.
+        {
+            const size_t n = nodes.size();
+            mark.assign(n, 0u);
+            size_t popped_1x = 0u;
+            for (uint32_t su = 0; su < static_cast<uint32_t>(n); ++su) {
+                if (!nodes[su].active || nodes[su].is_circular || mark[su]) continue;
+                for (uint8_t sd = 0; sd < 2; ++sd) {
+                    OrientNode src{su, sd};
+                    if (out_deg(src) < 2) continue;
+                    const auto& src_outs = outs(src);
+                    for (const auto& lo : src_outs) {
+                        if (lo.u == su || !nodes[lo.u].active || nodes[lo.u].is_circular || mark[lo.u]) continue;
+                        if (nodes[lo.u].cov > 1.25 || nodes[lo.u].seq.size() > max_1x_bub_len) continue;
+                        if (in_deg(lo) != 1 || out_deg(lo) != 1) continue;
+                        OrientNode tgt = outs(lo)[0];
+                        if (tgt.u == lo.u || tgt.u == su || !nodes[tgt.u].active) continue;
+
+                        const size_t lo_len = nodes[lo.u].seq.size();
+                        hi_cands.clear();
+                        for (const auto& cand : src_outs) {
+                            if (cand.u == lo.u || cand.u == su || cand.u == tgt.u) continue;
+                            if (!nodes[cand.u].active || nodes[cand.u].is_circular || mark[cand.u]) continue;
+                            if (nodes[cand.u].cov < 2.0) continue;
+                            const size_t hi_len = nodes[cand.u].seq.size();
+                            const size_t max_l = std::max(hi_len, lo_len);
+                            const size_t min_l = std::min(hi_len, lo_len);
+                            if (max_l == 0u || max_l - min_l > 3u) continue;
+                            if (!has_edge(cand, tgt)) continue;
+                            hi_cands.push_back(cand);
+                        }
+                        if (hi_cands.empty()) continue;
+                        if (hi_cands.size() > 1u) {
+                            std::sort(hi_cands.begin(), hi_cands.end(), [&](OrientNode a, OrientNode b) {
+                                return nodes[a.u].cov > nodes[b.u].cov;
+                            });
+                        }
+
+                        const std::string lo_seq = orient_seq(lo);
+                        for (const auto& hi : hi_cands) {
+                            const std::string hi_seq = orient_seq(hi);
+                            const size_t max_l = std::max(hi_seq.size(), lo_seq.size());
+                            const int max_ed = std::max(2, static_cast<int>(std::floor(0.10 * static_cast<double>(max_l))));
+                            const int ed = banded_edit_distance(hi_seq, lo_seq, max_ed, dp_prev, dp_curr);
+                            const double identity = 1.0 - static_cast<double>(ed) / static_cast<double>(max_l);
+                            if (ed <= 2 || (ed <= max_ed && identity >= 0.90)) {
+                                nodes[hi.u].cov += nodes[lo.u].cov;
+                                mark[lo.u] = 1u;
+                                popped_1x++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (popped_1x > 0u) {
+                for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
+                    if (mark[u]) deactivate_node(u);
+                }
+                round_ops += popped_1x;
+                round_ops += contract_linear_paths(/*allow_compact=*/true);
+            }
+        }
+
+        // 2b-2: General pre-PE bubble cleanup (handles 2-hop and higher-coverage sequencing-error bubbles).
+        round_ops += pop_bubbles("isolate", /*post_pe=*/false, mean_read_len);
+
+        // 2c: Remove 1x chimeric cross-links flanked on BOTH sides by strong competing sibling branches.
+        // Unique 1x bridges connecting two trunks lack bilateral rivals and are strictly preserved.
+        {
+            const size_t n = nodes.size();
+            chimera_nodes.clear();
+            for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
+                if (!nodes[u].active || nodes[u].is_circular) continue;
+                if (nodes[u].cov > 1.25 || nodes[u].seq.size() > max_1x_chimera_len) continue;
+                OrientNode fwd{u, 0};
+                if (in_deg(fwd) != 1 || out_deg(fwd) != 1) continue;
+                OrientNode L = outs(fwd.rc())[0].rc();
+                OrientNode R = outs(fwd)[0];
+                if (L.u == u || R.u == u || !nodes[L.u].active || !nodes[R.u].active) continue;
+
+                const double min_rival_cov = std::max(3.0, 3.0 * nodes[u].cov);
+                bool has_left_rival = false;
+                for (const auto& x : outs(L)) {
+                    if (x != fwd && x.u != u && nodes[x.u].active && nodes[x.u].cov >= min_rival_cov) {
+                        has_left_rival = true;
+                        break;
+                    }
+                }
+                if (!has_left_rival) continue;
+
+                bool has_right_rival = false;
+                for (const auto& y_rc : outs(R.rc())) {
+                    OrientNode y = y_rc.rc();
+                    if (y != fwd && y.u != u && nodes[y.u].active && nodes[y.u].cov >= min_rival_cov) {
+                        has_right_rival = true;
+                        break;
+                    }
+                }
+                if (has_right_rival) {
+                    chimera_nodes.push_back(u);
+                }
+            }
+            for (uint32_t u : chimera_nodes) {
+                if (nodes[u].active) {
+                    deactivate_node(u);
+                    round_ops++;
+                }
+            }
+        }
+
+        // 2d: Weld surviving linear paths (including unique 1x bridges now bounded by single-entry trunks).
+        round_ops += contract_linear_paths(/*allow_compact=*/true);
+
+        total_ops += round_ops;
+        if (round_ops == 0u) break;
+    }
+
+    // Step 3: Sweep newly exposed isolated low-coverage fragments, then converge with standard isolate simplifier.
+    {
+        const double final_island_cov = std::max(2.0, 0.25 * static_cast<double>(snr.main_peak));
+        size_t final_islands = 0u;
+        const size_t n = nodes.size();
+        for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
+            if (!nodes[u].active || nodes[u].is_circular) continue;
+            OrientNode fwd{u, 0};
+            if (in_deg(fwd) == 0 && out_deg(fwd) == 0 &&
+                nodes[u].cov < final_island_cov && nodes[u].seq.size() < init_island_len) {
+                deactivate_node(u);
+                final_islands++;
+            }
+        }
+        total_ops += final_islands;
+        if (final_islands > 0u) {
+            compact_active_nodes();
+        }
+    }
+    total_ops += simplify_until_converged("isolate", 8, /*post_pe=*/false, mean_read_len);
+    return total_ops;
+}
+
 size_t BidirectedUnitigGraph::clean_short_isolated_noise(const std::string& mode) {
     bool is_meta = (mode == "metagenome" || mode == "meta");
     // Single-base sequencing error island spans up to 2*k - 1 bp

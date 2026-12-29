@@ -125,6 +125,7 @@ docs/
 - [records/engineering/automation_detection_report_and_sangon_fixes_record.md](records/engineering/automation_detection_report_and_sangon_fixes_record.md) — 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.163：旧项目自愈、6×6 cm 裁切旋转选样、生工明细同步、网页版/LLM AI 全链路、协同审校修复、无菌落样本联动与提示词反口语化重构）
 - [records/engineering/spades_v4_3_integration_and_updater_record.md](records/engineering/spades_v4_3_integration_and_updater_record.md) — SPAdes v4.3.0 拼接引擎全栈整合（NGCS/SPAdes 引擎切换、`--frugal` 等 4.3 参数、WSL 沙盒与产物规范化）与软件更新跟踪升级研发留档
 - [records/engineering/ngcs_wave17_vntr_contracted_graph_and_brush_report.md](records/engineering/ngcs_wave17_vntr_contracted_graph_and_brush_report.md) — NGCS Wave 17 串联自环连通性解耦、收缩图含短环复合重复与封闭单进单出含环集群最大似然解离、环体喉道多拷贝判定、M/D/∞ 高 k 净收益门控及短毛刺阻塞根治验收报告（105/105 C++ 单测绿灯，`aer_1` 桌面端质控与原始版严格 0-N 均达 `N50 986.2k` / `max 1.82M` 反超 SPAdes 含 N 支架，`aer_6` `N50 263.8k->335.8k`，`ecoli_k12_pe100` `Contigs 197->187` / `NGA50 40.2k->44.5k`）
+- [records/engineering/ngcs_wave18_low_cov_1x_graph_and_ec_report.md](records/engineering/ngcs_wave18_low_cov_1x_graph_and_ec_report.md) — NGCS Wave 18 低深度首阶 `k=21` 泊松门控保留 `1x` 全图与拓扑净化、图引导低深度读段纠错（含折叠多拷贝重复屏蔽、三窗口唯一位点校验与质量感知合并池同步刷新）、多端口含短环复合重复 1-圈有界重访与低峰单跳分叉接缝保护验收报告（108/108 C++ 单测绿灯，`ecoli_k12_pe100` 严格 0-N 达 `Contigs 187->134` / `N50 45.9k->63.9k` / `NGA50 44.5k->62.5k` / `GF 98.024%` / `Mis=1`，5 份高深度真实样本 100% 零回退）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

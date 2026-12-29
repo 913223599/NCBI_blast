@@ -60,6 +60,7 @@ TEST_SOURCES: Tuple[Path, ...] = (
     NATIVE_TESTS_DIR / "test_wave15.cpp",
     NATIVE_TESTS_DIR / "test_wave16.cpp",
     NATIVE_TESTS_DIR / "test_wave17.cpp",
+    NATIVE_TESTS_DIR / "test_wave18.cpp",
 )
 
 HEADERS: Tuple[Path, ...] = (
@@ -70,6 +71,7 @@ HEADERS: Tuple[Path, ...] = (
     NATIVE_SRC_DIR / "prior_projection_v2.hpp",
     NATIVE_SRC_DIR / "compact_dbg_v2.hpp",
     NATIVE_SRC_DIR / "read_ec_merger.hpp",
+    NATIVE_SRC_DIR / "graph_guided_ec.hpp",
     NATIVE_SRC_DIR / "read_path_index.hpp",
     NATIVE_SRC_DIR / "deadend_local_assembler.hpp",
     NATIVE_SRC_DIR / "haplotype_bubble_phaser.hpp",

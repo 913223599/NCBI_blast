@@ -249,16 +249,31 @@ inline size_t inject_prior_graph(
 
                         const bool strict_check = (hops > 1) || is_bifurc_first;
                         const uint32_t req_min_c = strict_check ? seam_min_support(path_min_cov) : 1u;
+                        // 低峰高阶时直接 1-跳邻接边在本阶泊松采样极稀疏，但前阶已确认直连且不存在多跳跨重复组合嵌合；
+                        // 放宽实测命中阈值并在通过后完整补齐该接缝上稀疏掉零的 k-mer，高深度/宏基因组/多跳接缝保持原门槛
+                        const bool low_peak_direct_seam = (
+                            !is_meta &&
+                            hops == 1 &&
+                            cur_main_peak > 0 &&
+                            cur_main_peak <= 8 &&
+                            path_min_cov >= std::max(3.0, 0.5 * static_cast<double>(cur_main_peak))
+                        );
                         if (strict_check) {
                             size_t total_km = 0u;
                             size_t hit_km = 0u;
                             count_seq_kmers_support(seam, req_min_c, total_km, hit_km);
-                            if (total_km == 0u || hit_km < 2u ||
-                                static_cast<double>(hit_km) < 0.60 * static_cast<double>(total_km)) {
+                            if (low_peak_direct_seam) {
+                                if (total_km == 0u || hit_km < 1u ||
+                                    static_cast<double>(hit_km) < 0.35 * static_cast<double>(total_km)) {
+                                    return;
+                                }
+                            } else if (total_km == 0u || hit_km < 2u ||
+                                       static_cast<double>(hit_km) < 0.60 * static_cast<double>(total_km)) {
                                 return;
                             }
                         }
-                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), strict_check, false, req_min_c);
+                        const bool require_bloom_or_hit = strict_check && !low_peak_direct_seam;
+                        raised += raise_seq_kmers(seam, compute_eff_cov(path_min_cov), require_bloom_or_hit, false, req_min_c);
                     };
 
                     std::function<void(OrientNode, int, size_t, double)> dfs =

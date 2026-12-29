@@ -394,6 +394,9 @@ void test_wave17_high_k_lw_net_gain_gate();
 void test_wave17_contracted_cyclic_cluster_resolver();
 void test_wave17_short_tip_mass_and_brush_deadend_bridging();
 void test_wave17_closed_1in_1out_cyclic_cluster_ml();
+void test_wave18_low_cov_1x_k21_purification();
+void test_wave18_graph_guided_low_depth_ec();
+void test_wave18_multiport_1loop_and_lowpeak_seam();
 
 } // namespace ngcs_test
 
