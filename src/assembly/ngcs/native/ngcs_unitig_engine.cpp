@@ -1239,6 +1239,22 @@ int main(int argc, char** argv) {
                 final_ins = rps.ins;
             }
         }
+        // Pass 5 (Wave 19.4): PE-anchored phasing-tolerant dead-end overlap & 5'-weighted pileup consensus closure
+        for (int ph_rd = 0; ph_rd < 2; ++ph_rd) {
+            GraphSnapshot snap = GraphSnapshot::capture(final_graph);
+            size_t ph_bridges = DeadEndLocalAssembler::bridge_dead_ends_by_pe_phasing_consensus(
+                final_graph, rps, pool.loaded ? &pool : nullptr, active_merged_ptr, threads, mode
+            );
+            deadend_bridges += ph_bridges;
+            if (ph_bridges == 0u) break;
+            final_graph.contract_linear_paths();
+            final_graph.clip_tips(mode, final_eff_tip_read_len);
+            final_graph.contract_linear_paths();
+            rps.incremental_rebuild(
+                final_graph, snap, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+            );
+            final_ins = rps.ins;
+        }
 
         // Pre-phasing low-depth error micro-bubble cleanup clears noise before haplotype phasing
         size_t pre_sb_total = 0u;
@@ -1338,6 +1354,20 @@ int main(int argc, char** argv) {
                 final_graph.contract_linear_paths();
                 rps.incremental_rebuild(
                     final_graph, snap_ov, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
+                final_ins = rps.ins;
+            }
+            GraphSnapshot snap_ph = GraphSnapshot::capture(final_graph);
+            size_t post_ph = DeadEndLocalAssembler::bridge_dead_ends_by_pe_phasing_consensus(
+                final_graph, rps, pool.loaded ? &pool : nullptr, active_merged_ptr, threads, mode
+            );
+            if (post_ph > 0u) {
+                deadend_bridges += post_ph;
+                final_graph.contract_linear_paths();
+                final_graph.clip_tips(mode, final_eff_tip_read_len);
+                final_graph.contract_linear_paths();
+                rps.incremental_rebuild(
+                    final_graph, snap_ph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
                 );
                 final_ins = rps.ins;
             }

@@ -32,6 +32,15 @@ public:
         const std::string& mode = "isolate"
     );
 
+    static size_t bridge_dead_ends_by_pe_phasing_consensus(
+        BidirectedUnitigGraph& g,
+        const ReadPathStore& rps,
+        const ReadPairPool* pool,
+        const MergeReport* merged_pool,
+        int threads,
+        const std::string& mode = "isolate"
+    );
+
     static size_t bridge_dead_ends_by_local_read_graph(
         BidirectedUnitigGraph& g,
         const ReadPathStore& rps,

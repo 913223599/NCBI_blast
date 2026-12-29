@@ -397,6 +397,11 @@ void test_wave17_closed_1in_1out_cyclic_cluster_ml();
 void test_wave18_low_cov_1x_k21_purification();
 void test_wave18_graph_guided_low_depth_ec();
 void test_wave18_multiport_1loop_and_lowpeak_seam();
+void test_wave19_merged_l1_tandem_spanning();
+void test_wave19_2node_tandem_m0_and_guards();
+void test_wave19_acyclic_composite_partial_decoupling();
+void test_wave19_clone_origin_sub3_inheritance();
+void test_wave19_pe_phasing_deadend_consensus();
 
 } // namespace ngcs_test
 

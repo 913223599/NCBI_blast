@@ -649,6 +649,7 @@ public:
     std::vector<ReadMapping> merged_mappings;
     std::vector<OrientNode> merged_path_pool;
     std::vector<std::vector<uint32_t>> node_to_slots; // sparse inverted index for branching / bubble / end reads
+    std::vector<std::vector<uint32_t>> node_to_merged_pairs; // clean multi-node merged pairs per active node
     InsertDist ins;
     size_t ins_sample_count = 0;
     bool has_r2 = false;
@@ -708,6 +709,10 @@ public:
     inline const std::vector<uint32_t>& slots_for_node(uint32_t u) const noexcept {
         static const std::vector<uint32_t> kEmpty;
         return (u < node_to_slots.size()) ? node_to_slots[u] : kEmpty;
+    }
+    inline const std::vector<uint32_t>& merged_pairs_for_node(uint32_t u) const noexcept {
+        static const std::vector<uint32_t> kEmpty;
+        return (u < node_to_merged_pairs.size()) ? node_to_merged_pairs[u] : kEmpty;
     }
 
     static inline constexpr std::array<uint8_t, 256> UPPER_LUT = make_rps_upper_lut();
@@ -1264,6 +1269,8 @@ private:
         }
         node_to_slots.clear();
         node_to_slots.resize(n_nodes);
+        node_to_merged_pairs.clear();
+        node_to_merged_pairs.resize(n_nodes);
 
         const int n_threads = std::max(1, threads);
         if (total_slots < 20000u || n_threads <= 1) {
@@ -1285,26 +1292,121 @@ private:
                     }
                 }
             }
+        } else {
+            constexpr size_t NUM_BUCKETS = 64u;
+            constexpr size_t BUCKET_MASK = NUM_BUCKETS - 1u;
+            std::array<std::vector<std::pair<uint32_t, uint32_t>>, NUM_BUCKETS> buckets;
+            std::array<SpinLock, NUM_BUCKETS> locks;
+
+            #pragma omp parallel num_threads(n_threads)
+            {
+                constexpr size_t FLUSH_THRESH = 256u;
+                std::array<std::vector<std::pair<uint32_t, uint32_t>>, NUM_BUCKETS> local_b;
+                for (size_t b = 0; b < NUM_BUCKETS; ++b) {
+                    local_b[b].reserve(FLUSH_THRESH);
+                }
+                auto flush_b = [&](size_t b) {
+                    auto& lv = local_b[b];
+                    if (lv.empty()) return;
+                    SpinLockGuard guard(locks[b]);
+                    auto& gv = buckets[b];
+                    gv.insert(gv.end(), lv.begin(), lv.end());
+                    lv.clear();
+                };
+
+                std::vector<uint32_t> seen_u;
+                seen_u.reserve(28);
+                #pragma omp for schedule(static, 2048)
+                for (size_t s = 0; s < total_slots; ++s) {
+                    if (!is_mapped(s)) continue;
+                    const auto& m = mappings[s];
+                    const OrientNode* p = path_pool.data() + m.path_off;
+                    const bool multi = (m.path_len >= 2u);
+                    const bool near_edge = (m.start_off <= edge_win || m.end_off <= edge_win);
+                    seen_u.clear();
+                    for (uint16_t j = 0; j < m.path_len; ++j) {
+                        const uint32_t u = p[j].u;
+                        if (u >= n_nodes || node_active[u] == 0u) continue;
+                        if (!(multi || node_keep_always[u] != 0u || near_edge)) continue;
+                        bool dup = false;
+                        for (uint32_t su : seen_u) {
+                            if (su == u) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        seen_u.push_back(u);
+                        const size_t b = static_cast<size_t>(u) & BUCKET_MASK;
+                        local_b[b].emplace_back(u, static_cast<uint32_t>(s));
+                        if (local_b[b].size() >= FLUSH_THRESH) {
+                            flush_b(b);
+                        }
+                    }
+                }
+                for (size_t b = 0; b < NUM_BUCKETS; ++b) {
+                    flush_b(b);
+                }
+            }
+
+            // Each bucket owns a disjoint subset of nodes (u & 63 == b); sort + unique gives exact ascending order
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+            for (size_t b = 0; b < NUM_BUCKETS; ++b) {
+                auto& bv = buckets[b];
+                if (bv.empty()) continue;
+                for (const auto& pr : bv) {
+                    node_to_slots[pr.first].push_back(pr.second);
+                }
+                bv.clear();
+                bv.shrink_to_fit();
+                for (size_t u = b; u < n_nodes; u += NUM_BUCKETS) {
+                    auto& lst = node_to_slots[u];
+                    if (lst.size() >= 2u) {
+                        std::sort(lst.begin(), lst.end());
+                        lst.erase(std::unique(lst.begin(), lst.end()), lst.end());
+                    }
+                }
+            }
+        }
+
+        // Build clean multi-node merged-read inverted index (strictly after revert_suspicious_merged_slots)
+        const size_t total_merged = merged_mappings.size();
+        if (total_merged == 0u) return;
+        if (total_merged < 20000u || n_threads <= 1) {
+            for (size_t pi = 0; pi < total_merged; ++pi) {
+                if (!has_clean_merged_pair(pi)) continue;
+                const size_t plen = merged_path_size(pi);
+                if (plen < 2u) continue;
+                const OrientNode* p = merged_path_data(pi);
+                for (size_t j = 0; j < plen; ++j) {
+                    const uint32_t u = p[j].u;
+                    if (u >= n_nodes || node_active[u] == 0u) continue;
+                    auto& lst = node_to_merged_pairs[u];
+                    if (lst.empty() || lst.back() != static_cast<uint32_t>(pi)) {
+                        lst.push_back(static_cast<uint32_t>(pi));
+                    }
+                }
+            }
             return;
         }
 
-        constexpr size_t NUM_BUCKETS = 64u;
-        constexpr size_t BUCKET_MASK = NUM_BUCKETS - 1u;
-        std::array<std::vector<std::pair<uint32_t, uint32_t>>, NUM_BUCKETS> buckets;
-        std::array<SpinLock, NUM_BUCKETS> locks;
+        constexpr size_t M_BUCKETS = 64u;
+        constexpr size_t M_MASK = M_BUCKETS - 1u;
+        std::array<std::vector<std::pair<uint32_t, uint32_t>>, M_BUCKETS> mbuckets;
+        std::array<SpinLock, M_BUCKETS> mlocks;
 
         #pragma omp parallel num_threads(n_threads)
         {
             constexpr size_t FLUSH_THRESH = 256u;
-            std::array<std::vector<std::pair<uint32_t, uint32_t>>, NUM_BUCKETS> local_b;
-            for (size_t b = 0; b < NUM_BUCKETS; ++b) {
-                local_b[b].reserve(FLUSH_THRESH);
+            std::array<std::vector<std::pair<uint32_t, uint32_t>>, M_BUCKETS> local_mb;
+            for (size_t b = 0; b < M_BUCKETS; ++b) {
+                local_mb[b].reserve(FLUSH_THRESH);
             }
-            auto flush_b = [&](size_t b) {
-                auto& lv = local_b[b];
+            auto flush_mb = [&](size_t b) {
+                auto& lv = local_mb[b];
                 if (lv.empty()) return;
-                SpinLockGuard guard(locks[b]);
-                auto& gv = buckets[b];
+                SpinLockGuard guard(mlocks[b]);
+                auto& gv = mbuckets[b];
                 gv.insert(gv.end(), lv.begin(), lv.end());
                 lv.clear();
             };
@@ -1312,17 +1414,15 @@ private:
             std::vector<uint32_t> seen_u;
             seen_u.reserve(28);
             #pragma omp for schedule(static, 2048)
-            for (size_t s = 0; s < total_slots; ++s) {
-                if (!is_mapped(s)) continue;
-                const auto& m = mappings[s];
-                const OrientNode* p = path_pool.data() + m.path_off;
-                const bool multi = (m.path_len >= 2u);
-                const bool near_edge = (m.start_off <= edge_win || m.end_off <= edge_win);
+            for (size_t pi = 0; pi < total_merged; ++pi) {
+                if (!has_clean_merged_pair(pi)) continue;
+                const size_t plen = merged_path_size(pi);
+                if (plen < 2u) continue;
+                const OrientNode* p = merged_path_data(pi);
                 seen_u.clear();
-                for (uint16_t j = 0; j < m.path_len; ++j) {
+                for (size_t j = 0; j < plen; ++j) {
                     const uint32_t u = p[j].u;
                     if (u >= n_nodes || node_active[u] == 0u) continue;
-                    if (!(multi || node_keep_always[u] != 0u || near_edge)) continue;
                     bool dup = false;
                     for (uint32_t su : seen_u) {
                         if (su == u) {
@@ -1332,30 +1432,29 @@ private:
                     }
                     if (dup) continue;
                     seen_u.push_back(u);
-                    const size_t b = static_cast<size_t>(u) & BUCKET_MASK;
-                    local_b[b].emplace_back(u, static_cast<uint32_t>(s));
-                    if (local_b[b].size() >= FLUSH_THRESH) {
-                        flush_b(b);
+                    const size_t b = static_cast<size_t>(u) & M_MASK;
+                    local_mb[b].emplace_back(u, static_cast<uint32_t>(pi));
+                    if (local_mb[b].size() >= FLUSH_THRESH) {
+                        flush_mb(b);
                     }
                 }
             }
-            for (size_t b = 0; b < NUM_BUCKETS; ++b) {
-                flush_b(b);
+            for (size_t b = 0; b < M_BUCKETS; ++b) {
+                flush_mb(b);
             }
         }
 
-        // Each bucket owns a disjoint subset of nodes (u & 63 == b); sort + unique gives exact ascending order
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
-        for (size_t b = 0; b < NUM_BUCKETS; ++b) {
-            auto& bv = buckets[b];
+        for (size_t b = 0; b < M_BUCKETS; ++b) {
+            auto& bv = mbuckets[b];
             if (bv.empty()) continue;
             for (const auto& pr : bv) {
-                node_to_slots[pr.first].push_back(pr.second);
+                node_to_merged_pairs[pr.first].push_back(pr.second);
             }
             bv.clear();
             bv.shrink_to_fit();
-            for (size_t u = b; u < n_nodes; u += NUM_BUCKETS) {
-                auto& lst = node_to_slots[u];
+            for (size_t u = b; u < n_nodes; u += M_BUCKETS) {
+                auto& lst = node_to_merged_pairs[u];
                 if (lst.size() >= 2u) {
                     std::sort(lst.begin(), lst.end());
                     lst.erase(std::unique(lst.begin(), lst.end()), lst.end());
@@ -1554,6 +1653,7 @@ public:
         merged_mappings.clear();
         merged_path_pool.clear();
         node_to_slots.clear();
+        node_to_merged_pairs.clear();
         ins = InsertDist{};
         ins_sample_count = 0;
 

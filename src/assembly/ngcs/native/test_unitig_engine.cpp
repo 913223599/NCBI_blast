@@ -117,6 +117,11 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_wave18_low_cov_1x_k21_purification();
     ngcs_test::test_wave18_graph_guided_low_depth_ec();
     ngcs_test::test_wave18_multiport_1loop_and_lowpeak_seam();
-    std::cout << "\n[ALL 108 TEST SUITES PASSED]\n";
+    ngcs_test::test_wave19_merged_l1_tandem_spanning();
+    ngcs_test::test_wave19_2node_tandem_m0_and_guards();
+    ngcs_test::test_wave19_acyclic_composite_partial_decoupling();
+    ngcs_test::test_wave19_clone_origin_sub3_inheritance();
+    ngcs_test::test_wave19_pe_phasing_deadend_consensus();
+    std::cout << "\n[ALL 113 TEST SUITES PASSED]\n";
     return 0;
 }
