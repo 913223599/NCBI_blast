@@ -191,3 +191,49 @@ def test_apply_annotations_and_grouping_conflict_reset() -> None:
     assert merged["rows"][0]["reviewed"] is False
     assert merged["knowledge"]["approved"] is False
     assert Path(updated["source_name"]).name == "base.csv"
+
+
+def test_control_auto_detection_and_sequencing_failed_prefill() -> None:
+    from src.analysis.detection_report.grouping import apply_groups
+    from src.analysis.detection_report.importer import build_project_from_table
+
+    blob = _make_sample_csv(
+        [
+            "质控,q1,测序失败 浓度低,-,测序失败,-,-,-,-,",
+            "空白,q2,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,-,-,-,",
+            "阳性对照,q3,维氏气单胞菌,维氏气单胞菌(100%),Aeromonas veronii,Aeromonas veronii(100%),99.80%,0,NR_1,t",
+            "QC-1,q4,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,-,-,-,",
+            "NC-1,q5,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,-,-,-,",
+            "PC-1,q6,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,-,-,-,",
+            "CK-1,q7,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,-,-,-,",
+            "-5,q8,测序失败 浓度低,-,测序失败,-,-,-,-,",
+            "-7,q9,测序失败 已测序2次，建议重新送样 重新反应,-,测序失败,-,-,-,-,",
+            "S1-1,q10,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,-,-,-,",
+            "S2-1,q11,维氏气单胞菌,维氏气单胞菌(100%),Aeromonas veronii,Aeromonas veronii(100%),99.80%,0,NR_2,t",
+        ]
+    )
+    project = build_project_from_table(blob, "ctrl_test.csv")
+    for gid in ("质控", "空白", "阳性对照", "QC", "NC", "PC", "CK"):
+        g = project["groups"][gid]
+        assert g["scope"] == "control", f"{gid} 应识别为 control"
+        assert g["phase"] == "不适用", f"{gid} 处理状态应为不适用"
+        assert g["category"] != "待分类", f"{gid} 不应保留待分类"
+
+    by_id = {r["id"]: r for r in project["rows"]}
+    # 质控下测序失败
+    assert by_id["质控"]["tag"] == "测序失败"
+    assert "质控" in by_id["质控"]["note"] and "浓度低" in by_id["质控"]["note"]
+    # 普通样本下测序失败
+    assert by_id["-5"]["tag"] == "测序失败"
+    assert "浓度低" in by_id["-5"]["note"]
+    assert by_id["-7"]["tag"] == "测序失败"
+    assert "已测序2次" in by_id["-7"]["note"]
+    # 普通样本 No Hits
+    assert by_id["S1-1"]["tag"] == "未匹配"
+    assert by_id["S1-1"]["note"]
+
+    # 重命名普通组为「质控」应自动切换 scope=control 和对应材料类型
+    renamed, _ = apply_groups(project, {"S2-1": "质控2"})
+    assert renamed["groups"]["质控2"]["scope"] == "control"
+    assert renamed["groups"]["质控2"]["phase"] == "不适用"
+    assert renamed["groups"]["质控2"]["category"] != "待分类"

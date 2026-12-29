@@ -18,9 +18,66 @@ const emit = defineEmits<{
 const headline = ref(props.snapshot.project?.summary_manual?.headline || '')
 const action = ref(props.snapshot.project?.summary_manual?.action || '')
 const interpretation = ref(props.snapshot.project?.summary_manual?.interpretation || '')
+const previewHtml = ref('')
+const previewLoading = ref(false)
+const previewError = ref('')
+let previewSeq = 0
 
 const hasCustomSummary = computed(() =>
   Boolean(headline.value.trim() || action.value.trim() || interpretation.value.trim())
+)
+
+async function loadPreview(): Promise<void> {
+  const url = props.previewUrl
+  if (!url) {
+    previewHtml.value = ''
+    previewError.value = ''
+    previewLoading.value = false
+    return
+  }
+  const seq = ++previewSeq
+  previewLoading.value = true
+  previewError.value = ''
+  try {
+    const resp = await fetch(url, { cache: 'no-store' })
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`
+      try {
+        const data = (await resp.json()) as Record<string, unknown>
+        if (data.detail) detail = String(data.detail)
+      } catch {
+        const text = await resp.text().catch(() => '')
+        if (text) detail = text.slice(0, 200)
+      }
+      throw new Error(detail)
+    }
+    const htmlDoc = await resp.text()
+    if (seq === previewSeq) {
+      previewHtml.value = htmlDoc
+    }
+  } catch (err) {
+    if (seq === previewSeq) {
+      previewHtml.value = ''
+      previewError.value = err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (seq === previewSeq) {
+      previewLoading.value = false
+    }
+  }
+}
+
+function handleRefreshPreview(): void {
+  emit('refresh-preview')
+  void loadPreview()
+}
+
+watch(
+  () => [props.previewUrl, props.snapshot.project?.modified] as const,
+  () => {
+    void loadPreview()
+  },
+  { immediate: true }
 )
 
 watch(
@@ -61,7 +118,9 @@ function submitSummary(): void {
           <h4 id="dr-export-heading">报告导出与 11 项审核确认稿门禁</h4>
           <p class="dr-section-sub">全部门禁通过后可签发正式确认稿；草稿、标注 CSV 与项目备份可随时导出。</p>
         </div>
-        <button type="button" class="dr-btn sm" @click="emit('refresh-preview')">刷新预览</button>
+        <button type="button" class="dr-btn sm" :disabled="previewLoading" @click="handleRefreshPreview">
+          {{ previewLoading ? '正在刷新...' : '刷新预览' }}
+        </button>
       </div>
 
       <div v-if="snapshot.release_errors.length === 0" class="dr-banner ok">
@@ -134,7 +193,23 @@ function submitSummary(): void {
         </div>
       </details>
 
-      <iframe v-if="previewUrl" :src="previewUrl" class="dr-preview-frame" title="检测报告 HTML 预览" />
+      <div v-if="previewError" class="dr-banner error" data-testid="preview-error-banner">
+        <div class="dr-bar-between">
+          <span>报告预览加载失败：{{ previewError }}</span>
+          <button type="button" class="dr-btn sm" @click="loadPreview">重试</button>
+        </div>
+      </div>
+      <div v-else-if="previewLoading && !previewHtml" class="dr-empty-hint">
+        正在生成报告预览...
+      </div>
+      <iframe
+        v-if="previewHtml"
+        :srcdoc="previewHtml"
+        sandbox="allow-same-origin"
+        class="dr-preview-frame"
+        data-testid="report-preview-iframe"
+        title="检测报告 HTML 预览"
+      />
     </section>
   </div>
 </template>

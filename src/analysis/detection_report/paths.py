@@ -17,6 +17,47 @@ CONFIG_FILENAME = "detection_report_config.json"
 DEFAULT_CONFIG_FILENAME = "detection_report_config.default.json"
 _CONFIG_LOCK = threading.RLock()
 
+DEFAULT_METHOD_TEXT = "样本经细菌分离纯化后提取模板，扩增 16S rRNA 基因并进行 Sanger 测序与序列比对鉴定"
+DEFAULT_DATABASE_FALLBACK = (
+    "NCBI RefSeq 16S rRNA 细菌与古菌模式菌株参考数据库（16S_ribosomal_RNA，本地 BLASTN 比对）"
+)
+_LEGACY_METHOD_PLACEHOLDERS = ("上游实验流程待核实",)
+_LEGACY_DATABASE_PLACEHOLDERS = ("数据库版本待核实",)
+
+
+def resolve_actual_16s_database_text() -> str:
+    """读取本地实际部署的 NCBI 16S_ribosomal_RNA 元数据生成准确数据库说明。"""
+    candidates = [
+        get_data_root() / "database" / "16S" / "ncbi" / "16S_ribosomal_RNA-nucl-metadata.json",
+        PROJECT_ROOT / "database" / "16S" / "ncbi" / "16S_ribosomal_RNA-nucl-metadata.json",
+    ]
+    seen: set[Path] = set()
+    for meta_path in candidates:
+        resolved = meta_path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not resolved.is_file():
+            continue
+        try:
+            meta = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.debug("读取 16S 数据库元数据失败 (%s): %s", resolved, exc)
+            continue
+        if not isinstance(meta, dict):
+            continue
+        dbname = str(meta.get("dbname") or "16S_ribosomal_RNA").strip()
+        updated = str(meta.get("last-updated") or "").strip()[:10]
+        seq_count = meta.get("number-of-sequences")
+        details = [dbname]
+        if updated:
+            details.append(f"更新日期 {updated}")
+        if isinstance(seq_count, int) and seq_count > 0:
+            details.append(f"收录 {seq_count:,} 条参考序列")
+        details.append("本地 BLASTN 比对")
+        return f"NCBI RefSeq 16S rRNA 细菌与古菌模式菌株参考数据库（{'，'.join(details)}）"
+    return DEFAULT_DATABASE_FALLBACK
+
 
 def get_resource_dir() -> Path:
     """返回检测报告只读静态资源目录（兼容 Electron 打包资源目录）。"""
@@ -89,11 +130,12 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def load_report_config() -> Dict[str, Any]:
     """合并默认模板与本地配置返回检测报告运行配置。"""
+    actual_db = resolve_actual_16s_database_text()
     defaults: Dict[str, Any] = {
         "org_header": "微生物检测分析实验室",
         "footer_copyright": "未经许可，部分复制本报告内容无效。",
-        "default_method": "16S rRNA 基因序列比对分析；上游实验流程待核实",
-        "default_database": "上游导出结果含 NR 访问号；数据库版本待核实",
+        "default_method": DEFAULT_METHOD_TEXT,
+        "default_database": actual_db,
         "ai_channel": "llm_api",
         "llm_model": "",
         "llm_base_url": "",
@@ -108,6 +150,11 @@ def load_report_config() -> Dict[str, Any]:
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("读取默认检测报告配置失败 (%s): %s", default_path, exc)
 
+    # 仅当默认模板仍未携带真实元数据日期/条数时，用实际本地 16S 元数据补齐
+    cur_def_db = str(defaults.get("default_database") or "")
+    if "更新日期" not in cur_def_db and "更新日期" in actual_db:
+        defaults["default_database"] = actual_db
+
     user_path = get_config_path()
     with _CONFIG_LOCK:
         if user_path.is_file():
@@ -117,6 +164,14 @@ def load_report_config() -> Dict[str, Any]:
                     defaults.update(loaded_user)
             except (OSError, json.JSONDecodeError) as exc:
                 logger.warning("读取本地检测报告配置失败 (%s): %s", user_path, exc)
+
+    # 若本地旧配置仍是待核实占位文案，自动升级为新默认说明；保留用户自定义内容
+    method_val = str(defaults.get("default_method") or "")
+    if not method_val.strip() or any(p in method_val for p in _LEGACY_METHOD_PLACEHOLDERS):
+        defaults["default_method"] = DEFAULT_METHOD_TEXT
+    db_val = str(defaults.get("default_database") or "")
+    if not db_val.strip() or any(p in db_val for p in _LEGACY_DATABASE_PLACEHOLDERS):
+        defaults["default_database"] = actual_db
     return defaults
 
 

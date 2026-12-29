@@ -5,6 +5,9 @@ import { createRouter, createMemoryHistory } from 'vue-router'
 import OtherToolsView from '../../OtherToolsView.vue'
 import StepPreviewAndExport from '../modules/detection_report/components/StepPreviewAndExport.vue'
 import StepAiKnowledgeReview from '../modules/detection_report/components/StepAiKnowledgeReview.vue'
+import StepGroupingAndReview from '../modules/detection_report/components/StepGroupingAndReview.vue'
+import PathogenLibraryPanel from '../modules/detection_report/components/PathogenLibraryPanel.vue'
+import { applyCopyAbove, planCopyAbove, planFillDown, undoCopyAbove } from '../../../utils/copyAbove'
 import type { DetectionReportSnapshot } from '../modules/detection_report/detectionReportTypes'
 
 function makeSnapshot(overrides: Partial<DetectionReportSnapshot> = {}): DetectionReportSnapshot {
@@ -74,9 +77,9 @@ function makeSnapshot(overrides: Partial<DetectionReportSnapshot> = {}): Detecti
       qc_review: '',
       qc_ack: false,
       knowledge: {
-        interpretation: '检出意义：检出维氏气单胞菌。\n\n菌群背景：\n\n样本关联：',
-        limitations: '鉴定分辨率：16S rRNA 提供候选线索。\n\n定量与比较边界：\n\n质控与资料完整性：',
-        recommendations: '优先复核：建议复核S1样本。\n\n补充证据：\n\n结果使用：',
+        interpretation: '重点检出解读：检出维氏气单胞菌。\n\n常见风险与影响：\n\n样本情况说明：',
+        limitations: '16S 鉴定局限：16S rRNA 提供候选线索。\n\n数量与对比说明：\n\n质控情况说明：',
+        recommendations: '建议优先核查：建议复核S1样本。\n\n建议补充检查：\n\n结果参考提醒：',
         references: [],
         reference_mode: 'none',
         approved: false,
@@ -168,7 +171,13 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     wrapper.unmount()
   })
 
-  it('shows release gate errors and disables final export until all checks pass', () => {
+  it('shows release gate errors and disables final export until all checks pass', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('<!doctype html><html><body><article><h1>报告预览内容</h1></article></body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    )
     const snap = makeSnapshot({ release_errors: ['请填写审核人', '请核对参考资料'] })
     const wrapper = mount(StepPreviewAndExport, {
       props: {
@@ -177,10 +186,31 @@ describe('Automation Pipelines & Detection Report Integration', () => {
         previewUrl: '/api/other_tools/detection_report/preview/html?project_id=abc',
       },
     })
+    await flushPromises()
     expect(wrapper.findAll('.gate-error-item').length).toBe(2)
     const finalDocxBtn = wrapper.find('[data-testid="export-final-docx-btn"]')
     expect((finalDocxBtn.element as HTMLButtonElement).disabled).toBe(true)
+    const iframe = wrapper.find('[data-testid="report-preview-iframe"]')
+    expect(iframe.exists()).toBe(true)
+    expect(iframe.attributes('srcdoc')).toContain('报告预览内容')
     wrapper.unmount()
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: '预览接口测试异常' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+    const errWrap = mount(StepPreviewAndExport, {
+      props: {
+        snapshot: snap,
+        busy: false,
+        previewUrl: '/api/other_tools/detection_report/preview/html?project_id=abc',
+      },
+    })
+    await flushPromises()
+    expect(errWrap.find('[data-testid="preview-error-banner"]').text()).toContain('预览接口测试异常')
+    errWrap.unmount()
   })
 
   it('switches AI channels across LLM API, Electron window, browser extension and manual paste', async () => {
@@ -289,5 +319,87 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     await resumeBtn.trigger('click')
     expect(wrapper.emitted('resume-collab')?.[0]).toEqual([true])
     wrapper.unmount()
+  })
+
+  it('supports copyAbove utility skip, fill-down and undo', () => {
+    const rows = [
+      { id: '1', category: '鱼塘水', scope: 'include' },
+      { id: '2', category: '待分类', scope: 'include' },
+      { id: '3', category: '阴性对照', scope: 'control' },
+      { id: '4', category: '待分类', scope: 'include' },
+    ]
+    const plan = planCopyAbove(rows, 3, 'category', {
+      isEmpty: (v) => !String(v || '').trim() || v === '待分类',
+      skipRow: (r) => r.scope === 'control',
+    })
+    expect(plan).not.toBeNull()
+    expect(plan!.value).toBe('鱼塘水')
+    const undo = applyCopyAbove(plan!, 'category')
+    expect(rows[1]?.category).toBe('鱼塘水')
+    expect(rows[2]?.category).toBe('阴性对照')
+    expect(rows[3]?.category).toBe('鱼塘水')
+    undoCopyAbove(undo, 'category')
+    expect(rows[1]?.category).toBe('待分类')
+    expect(rows[3]?.category).toBe('待分类')
+
+    const downPlan = planFillDown(rows, 'category', {
+      isEmpty: (v) => !String(v || '').trim() || v === '待分类',
+      skipRow: (r) => r.scope === 'control',
+    })
+    expect(downPlan?.changes.length).toBe(2)
+  })
+
+  it('renders pathogen library panel with 3 tabs and grouping sync bar', async () => {
+    const snap = makeSnapshot()
+    const gWrap = mount(StepGroupingAndReview, {
+      props: {
+        snapshot: snap,
+        tags: ['待判断', '重点关注', '致病相关', '条件致病', '环境/常驻菌', '暂不关注', '测序失败', '未匹配'],
+        busy: false,
+      },
+    })
+    expect(gWrap.find('[data-testid="pathogen-sync-bar"]').exists()).toBe(true)
+    gWrap.unmount()
+
+    const kbWrap = mount(PathogenLibraryPanel, {
+      props: {
+        literature: {
+          version: 'QCHI-PATHOGEN-2.4',
+          updated: '2026-12-29',
+          entry_count: 138,
+          context_count: 200,
+          categories: ['淡水水产', '特种养殖'],
+          study_types: ['病例与流行病学'],
+          sources: [
+            {
+              id: 'SRC-1',
+              title: 'Aeromonas veronii in freshwater fish',
+              url: 'https://example.org/src1',
+              year: '2024',
+              study_group: '病例与流行病学',
+              categories: ['淡水水产'],
+              hosts: ['鳜鱼'],
+              taxa: ['Aeromonas veronii'],
+            },
+          ],
+        },
+        animalKb: {
+          records: [],
+          memories: [],
+          categories: ['淡水水产', '特种养殖'],
+          hosts: ['鳜鱼', '牛蛙'],
+          tags: ['待判断', '重点关注'],
+        },
+        busy: false,
+        hasProject: true,
+      },
+    })
+    expect(kbWrap.find('[data-testid="kb-tab-literature"]').exists()).toBe(true)
+    expect(kbWrap.text()).toContain('Aeromonas veronii in freshwater fish')
+    await kbWrap.find('[data-testid="kb-tab-local"]').trigger('click')
+    expect(kbWrap.text()).toContain('新增病原宿主关联')
+    await kbWrap.find('[data-testid="kb-tab-memory"]').trigger('click')
+    expect(kbWrap.text()).toContain('整理已保存项目的人工标注')
+    kbWrap.unmount()
   })
 })

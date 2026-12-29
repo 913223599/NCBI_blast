@@ -8,7 +8,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from . import animal_knowledge as AK
-from .constants import HOSTS, NO_HIT_RE, TAGS, norm_text
+from .constants import HOSTS, NO_HIT_RE, TAGS, is_sequencing_failed, norm_text, normalize_tag
 from .paths import get_resource_dir, get_storage_root
 
 _LIB_CACHE: Optional[Dict[str, Any]] = None
@@ -39,15 +39,15 @@ _LOCAL_LABELS: Dict[str, str] = {
 }
 
 _SUGGESTED_TAGS: Dict[str, str] = {
-    "identification": "资料不足待核实",
-    "pathogen": "致病相关待核实",
-    "opportunist": "条件致病待核实",
-    "strain_dependent": "致病相关待核实",
-    "environment": "环境相关待核实",
-    "colonization": "资料不足待核实",
-    "challenge_negative": "资料不足待核实",
-    "strain_specific": "资料不足待核实",
-    "unknown": "资料不足待核实",
+    "identification": "待判断",
+    "pathogen": "致病相关",
+    "opportunist": "条件致病",
+    "strain_dependent": "致病相关",
+    "environment": "环境/常驻菌",
+    "colonization": "环境/常驻菌",
+    "challenge_negative": "暂不关注",
+    "strain_specific": "暂不关注",
+    "unknown": "待判断",
 }
 
 
@@ -290,7 +290,7 @@ def advice(
         {
             "id": memory["id"],
             "host": memory["host"],
-            "tag": memory["tag"],
+            "tag": normalize_tag(memory["tag"]),
             "updated": memory["updated"],
             "project_count": len(memory.get("observations", {})),
         }
@@ -327,7 +327,11 @@ def advice(
         findings.append("不得借用同属或近缘种的宿主致病证据")
     if group.get("scope") == "control":
         priority = "质控核查"
-    if unmatched:
+    if is_sequencing_failed(row):
+        association = "测序失败"
+        tag = "测序失败"
+        priority = "核查测序结果或重测"
+    elif unmatched:
         association = "未匹配"
         tag = "未匹配"
         priority = "核实原始结果"

@@ -4,7 +4,6 @@ import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import type {
   DetectionReportConfig,
-  MigrationResult,
   ReportProject,
   ReportProjectListItem,
 } from '../detectionReportTypes'
@@ -14,7 +13,6 @@ const props = defineProps<{
   currentProject: ReportProject | null
   config: DetectionReportConfig
   busy: boolean
-  migrationResult: MigrationResult | null
 }>()
 
 const emit = defineEmits<{
@@ -23,15 +21,12 @@ const emit = defineEmits<{
   (e: 'refresh'): void
   (e: 'delete', projectId: string, suffix: string): void
   (e: 'save-config', patch: Partial<DetectionReportConfig>): void
-  (e: 'migrate', legacyDir: string): void
 }>()
 
 const settingsDialogRef = ref<HTMLDialogElement | null>(null)
-const migrateDialogRef = ref<HTMLDialogElement | null>(null)
 const deleteDialogRef = ref<HTMLDialogElement | null>(null)
 
 const cfgForm = ref<DetectionReportConfig>({ ...props.config })
-const legacyDir = ref('')
 const deleteSuffix = ref('')
 
 function openSettings(): void {
@@ -49,25 +44,6 @@ function submitSettings(): void {
     llm_base_url: cfgForm.value.llm_base_url,
   })
   if (settingsDialogRef.value) safeCloseDialog(settingsDialogRef.value)
-}
-
-function openMigrate(): void {
-  legacyDir.value = ''
-  if (migrateDialogRef.value) safeShowModal(migrateDialogRef.value)
-}
-
-async function pickLegacyDir(): Promise<void> {
-  if (!window.electronAPI?.openFileDialog) return
-  const picked = await window.electronAPI.openFileDialog({
-    title: '选择旧检测报告目录',
-    properties: ['openDirectory'],
-  })
-  if (picked && picked[0]) legacyDir.value = picked[0]
-}
-
-function submitMigrate(): void {
-  if (!legacyDir.value.trim()) return
-  emit('migrate', legacyDir.value.trim())
 }
 
 function openDelete(): void {
@@ -123,7 +99,6 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
     </div>
 
     <div class="dr-bar-right">
-      <button type="button" class="dr-btn" :disabled="busy" @click="openMigrate">旧目录迁移</button>
       <button type="button" class="dr-btn" :disabled="busy" @click="openSettings">报告抬头与设置</button>
     </div>
 
@@ -162,39 +137,6 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
       <div class="dr-dialog-footer">
         <button type="button" class="dr-btn" @click="settingsDialogRef && safeCloseDialog(settingsDialogRef)">取消</button>
         <button type="button" class="dr-btn primary" @click="submitSettings">保存设置</button>
-      </div>
-    </dialog>
-
-    <dialog ref="migrateDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-migrate-title">
-      <div class="dr-dialog-header">
-        <h4 id="dr-migrate-title">从旧独立目录迁移数据（只读）</h4>
-      </div>
-      <div class="dr-dialog-body">
-        <p style="font-size: 12.5px; color: #475569; margin: 0 0 12px; line-height: 1.55">
-          仅只读复制旧项目（自动将内联附图转为独立文件）、合并本地宿主标注记忆并同步原始文献核对副本至本地用户数据目录，不会修改或删除源目录。
-        </p>
-        <div class="dr-bar-left" style="flex-wrap: nowrap">
-          <input
-            v-model="legacyDir"
-            type="text"
-            class="dr-input"
-            style="flex: 1"
-            placeholder="请输入或选择旧报告工具根目录"
-            @keydown="handleEnter($event, submitMigrate)"
-          />
-          <button type="button" class="dr-btn" @click="pickLegacyDir">浏览...</button>
-        </div>
-        <div v-if="migrationResult" class="dr-banner ok" style="margin-top: 12px">
-          已迁移项目 {{ migrationResult.projects_migrated }} 个、外置附图 {{ migrationResult.photos_externalized }} 张、
-          合并病原记录 {{ migrationResult.records_merged }} 条、宿主记忆 {{ migrationResult.memories_merged }} 条、
-          文献副本 {{ migrationResult.evidence_docs_copied }} 份（跳过已存在 {{ migrationResult.skipped_existing }} 个）。
-        </div>
-      </div>
-      <div class="dr-dialog-footer">
-        <button type="button" class="dr-btn" @click="migrateDialogRef && safeCloseDialog(migrateDialogRef)">关闭</button>
-        <button type="button" class="dr-btn primary" :disabled="busy || !legacyDir.trim()" @click="submitMigrate">
-          开始迁移
-        </button>
       </div>
     </dialog>
 

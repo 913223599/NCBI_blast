@@ -50,6 +50,7 @@ const emit = defineEmits<{
   (e: 'use-reply', itemId: string, allowUnlinked: boolean): void
   (e: 'save-kb-record', record: Record<string, unknown>): void
   (e: 'archive-kb-record', recordId: string): void
+  (e: 'open-library'): void
   (e: 'refresh-gateway'): void
   (e: 'gateway-login', provider: string): void
   (e: 'gateway-toggle-worker', provider: string, running: boolean): void
@@ -67,7 +68,6 @@ const channels: Array<{ key: AiChannelKey; label: string }> = [
 
 const selectedProviderId = ref(props.providers[0]?.id || 'deepseek')
 const rawPaste = ref('')
-const showKbDrawer = ref(false)
 const showGatewayPanel = ref(true)
 const draftProvider = ref('http_default')
 const reviewProvider = ref('web_deepseek')
@@ -117,16 +117,6 @@ watch(
     ackUncertain.value = false
   }
 )
-const newKb = ref({
-  latin: '',
-  host: '',
-  chinese_name: '',
-  category: '特种养殖',
-  kind: 'pathogen',
-  evidence_type: '现场观察',
-  impact: '',
-  note: '',
-})
 
 async function copyPrompt(): Promise<void> {
   if (!props.promptText) emit('refresh-prompt')
@@ -216,20 +206,6 @@ function toggleRefMode(mode: 'cited' | 'none'): void {
 function submitApprove(approve: boolean): void {
   emit('approve', { ...knowledgeDraft.value }, approve)
 }
-
-function submitKb(): void {
-  emit('save-kb-record', { ...newKb.value })
-  newKb.value = {
-    latin: '',
-    host: '',
-    chinese_name: '',
-    category: '特种养殖',
-    kind: 'pathogen',
-    evidence_type: '现场观察',
-    impact: '',
-    note: '',
-  }
-}
 </script>
 
 <template>
@@ -240,8 +216,8 @@ function submitKb(): void {
           <h4 id="dr-ai-heading">AI 解读生成与三节九段审校</h4>
           <p class="dr-section-sub">选择单通道直出或多模型协同审校生成草稿，人工核对后锁定当前数据版本。</p>
         </div>
-        <button type="button" class="dr-btn" @click="showKbDrawer = !showKbDrawer">
-          {{ showKbDrawer ? '收起本地病原库' : `本地病原库 (${animalKb.records.length})` }}
+        <button type="button" class="dr-btn" @click="emit('open-library')">
+          病原资料库 ({{ animalKb.records.filter(r => r.active).length }})
         </button>
       </div>
 
@@ -475,15 +451,15 @@ function submitKb(): void {
       </div>
 
       <div class="dr-field">
-        <label for="dr-k-interp">4.1 候选菌解读（检出意义 / 菌群背景 / 样本关联）</label>
+        <label for="dr-k-interp">4.1 检出菌解读（重点检出解读 / 常见风险与影响 / 样本情况说明）</label>
         <textarea id="dr-k-interp" v-model="knowledgeDraft.interpretation" class="dr-textarea" style="min-height: 112px" />
       </div>
       <div class="dr-field">
-        <label for="dr-k-limit">4.2 方法学局限（鉴定分辨率 / 定量与比较边界 / 质控与资料完整性）</label>
+        <label for="dr-k-limit">4.2 方法局限说明（16S 鉴定局限 / 数量与对比说明 / 质控情况说明）</label>
         <textarea id="dr-k-limit" v-model="knowledgeDraft.limitations" class="dr-textarea" style="min-height: 112px" />
       </div>
       <div class="dr-field">
-        <label for="dr-k-rec">4.3 后续核实建议（优先复核 / 补充证据 / 结果使用）</label>
+        <label for="dr-k-rec">4.3 下一步建议（建议优先核查 / 建议补充检查 / 结果参考提醒）</label>
         <textarea id="dr-k-rec" v-model="knowledgeDraft.recommendations" class="dr-textarea" style="min-height: 112px" />
       </div>
 
@@ -547,32 +523,6 @@ function submitKb(): void {
       <div class="dr-bar-right" style="justify-content: flex-end">
         <button type="button" class="dr-btn" :disabled="busy" @click="submitApprove(false)">保存草稿</button>
         <button type="button" class="dr-btn primary" :disabled="busy" @click="submitApprove(true)">通过审校并锁定版本</button>
-      </div>
-    </section>
-
-    <section v-if="showKbDrawer" class="dr-panel" aria-labelledby="dr-kb-heading">
-      <h4 id="dr-kb-heading">本地病原宿主关联维护</h4>
-      <div class="dr-grid-3">
-        <input v-model="newKb.latin" type="text" class="dr-input" placeholder="拉丁文学名（如 Aeromonas veronii）" />
-        <input v-model="newKb.host" type="text" class="dr-input" placeholder="动物宿主（如 牛蛙）" />
-        <input v-model="newKb.chinese_name" type="text" class="dr-input" placeholder="中文名" />
-        <select v-model="newKb.category" class="dr-input">
-          <option v-for="c in animalKb.categories" :key="c" :value="c">{{ c }}</option>
-        </select>
-        <input v-model="newKb.impact" type="text" class="dr-input" placeholder="可能影响" />
-        <input v-model="newKb.note" type="text" class="dr-input" placeholder="适用限制与备注" />
-      </div>
-      <div class="dr-bar-right" style="justify-content: flex-end">
-        <button type="button" class="dr-btn primary" :disabled="busy || !newKb.latin || !newKb.host" @click="submitKb">
-          新增本地关联
-        </button>
-      </div>
-      <div v-if="animalKb.records.filter(r => r.active).length === 0" class="dr-empty-hint">
-        暂无本地自定义病原宿主关联记录。
-      </div>
-      <div v-for="rec in animalKb.records.filter(r => r.active)" :key="rec.id" class="dr-ref-item">
-        <span><strong>{{ rec.latin }}</strong> / {{ rec.host }}（{{ rec.category }}）</span>
-        <button type="button" class="dr-btn sm danger-outline" :disabled="busy" @click="emit('archive-kb-record', rec.id)">停用</button>
       </div>
     </section>
   </div>

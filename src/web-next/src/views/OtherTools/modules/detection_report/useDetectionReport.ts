@@ -15,13 +15,13 @@ import {
   fetchCollabRun,
   fetchGatewayProviders,
   fetchInbox,
+  fetchLiterature,
   fetchOverview,
   fetchProbeState,
   gatewayGenerate,
   generateViaLlm,
   loadDemo,
   loadProject,
-  migrateLegacyDir,
   pairBridge,
   parseAiReply,
   previewHtmlUrl,
@@ -30,8 +30,10 @@ import {
   saveConfig,
   saveProject,
   saveReportEdits,
+  seedAnimalKbMemories,
   startCollabReview,
   startProbe,
+  updateAnimalKbMemory,
   updatePhotoMeta,
   uploadAnnotations,
   uploadPhoto,
@@ -50,7 +52,7 @@ import type {
   GatewayCollabRun,
   GatewayProviderItem,
   GatewayWorkerState,
-  MigrationResult,
+  LiteratureState,
   ReportProject,
   ReportProjectListItem,
   ReportStepKey,
@@ -92,7 +94,8 @@ export function useDetectionReport() {
   const pairingCode = ref('')
   const probeState = ref<AiProbeState | null>(null)
   const animalKb = ref<AnimalKbState>({ records: [], memories: [], categories: [], hosts: [], tags: [] })
-  const migrationResult = ref<MigrationResult | null>(null)
+  const literature = ref<LiteratureState | null>(null)
+  const kbPrefill = ref<{ latin: string; host: string; chineseName?: string; category?: string; kind?: string; impact?: string } | null>(null)
   const gatewayProviders = ref<GatewayProviderItem[]>([])
   const workerStates = ref<GatewayWorkerState[]>([])
   const collabRun = ref<GatewayCollabRun | null>(null)
@@ -161,6 +164,16 @@ export function useDetectionReport() {
       inboxItems.value = inbox.items
     } catch (err) {
       logger.debug('刷新辅助数据失败', err)
+    }
+  }
+
+  async function refreshLiterature(): Promise<void> {
+    try {
+      const [lit, kb] = await Promise.all([fetchLiterature(), fetchAnimalKb()])
+      literature.value = lit
+      animalKb.value = kb
+    } catch (err) {
+      setError(err)
     }
   }
 
@@ -345,21 +358,6 @@ export function useDetectionReport() {
     }
   }
 
-  async function handleMigrateLegacy(dirPath: string): Promise<void> {
-    busy.value = true
-    clearNotice()
-    try {
-      const res = await migrateLegacyDir(dirPath)
-      migrationResult.value = res
-      projects.value = res.projects
-      setInfo(`迁移完成：项目 ${res.projects_migrated} 个，外置附图 ${res.photos_externalized} 张，宿主记忆 ${res.memories_merged} 条，文献副本 ${res.evidence_docs_copied} 份`)
-    } catch (err) {
-      setError(err)
-    } finally {
-      busy.value = false
-    }
-  }
-
   async function handleRefreshPrompt(): Promise<void> {
     const pid = snapshot.value.project?.project_id
     if (!pid) return
@@ -533,9 +531,11 @@ export function useDetectionReport() {
     try {
       await saveAnimalKbRecord(record)
       if (snapshot.value.project) {
-        await refreshAuxData(snapshot.value.project.project_id)
+        await refreshOverview(snapshot.value.project.project_id)
+      } else {
+        animalKb.value = await fetchAnimalKb()
       }
-      setInfo('已保存本地病原宿主关联资料')
+      setInfo('已保存本地病原宿主关联资料，并同步刷新报告建议')
     } catch (err) {
       setError(err)
     } finally {
@@ -548,14 +548,48 @@ export function useDetectionReport() {
     try {
       await archiveAnimalKbRecord(recordId)
       if (snapshot.value.project) {
-        await refreshAuxData(snapshot.value.project.project_id)
+        await refreshOverview(snapshot.value.project.project_id)
+      } else {
+        animalKb.value = await fetchAnimalKb()
       }
-      setInfo('已停用本地病原记录')
+      setInfo('已停用本地病原记录，报告建议已同步更新')
     } catch (err) {
       setError(err)
     } finally {
       busy.value = false
     }
+  }
+
+  async function handleUpdateKbMemory(memoryId: string, tag: string, active: boolean): Promise<void> {
+    busy.value = true
+    try {
+      await updateAnimalKbMemory(memoryId, tag, active)
+      animalKb.value = await fetchAnimalKb()
+      setInfo('已更新宿主历史默认标注')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleSeedKbMemories(): Promise<void> {
+    busy.value = true
+    try {
+      const res = await seedAnimalKbMemories()
+      animalKb.value = await fetchAnimalKb()
+      setInfo(`已整理历史项目人工标注记忆（新增 ${res.added} 条）`)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  function openPathogenLibrary(prefill?: { latin: string; host: string; chineseName?: string; category?: string; kind?: string; impact?: string }): void {
+    kbPrefill.value = prefill ?? null
+    activeStep.value = 'library'
+    void refreshLiterature()
   }
 
   async function handleSaveSummaryManual(manual: Record<string, unknown>): Promise<void> {
@@ -759,17 +793,18 @@ export function useDetectionReport() {
   return {
     activeStep, busy, message, errorMessage, snapshot, projects, config,
     tags, categories, photoKinds, providers, storageRoot, pendingFile, sheetChoices,
-    aiChannel, promptText, inboxItems, pairingCode, probeState, animalKb,
-    migrationResult, previewUrl, gatewayProviders, workerStates, collabRun, collabBusy,
-    refreshOverview, refreshAuxData, refreshGatewayStatus, handleLoadDemo, handleSelectProject,
+    aiChannel, promptText, inboxItems, pairingCode, probeState, animalKb, literature, kbPrefill,
+    previewUrl, gatewayProviders, workerStates, collabRun, collabBusy,
+    refreshOverview, refreshAuxData, refreshLiterature, refreshGatewayStatus, handleLoadDemo, handleSelectProject,
     handleSaveProject, handleDeleteProject, handleImportFile, handleImportAnnotations,
     handleApplyGroups, handleUploadPhoto, handleUpdatePhoto, handleDeletePhoto,
-    handleSaveConfig, handleMigrateLegacy, handleRefreshPrompt, handleLlmGenerate,
+    handleSaveConfig, handleRefreshPrompt, handleLlmGenerate,
     handleGatewayGenerate, handleGatewayOpenLogin, handleGatewayToggleWorker,
     handleStartCollabReview, handleResumeCollabRun, handleApplyCollabDraft,
     handleParseManualReply, handleApproveKnowledge, handlePairBridge,
     handleElectronRunTask, handleElectronProbe, handleUseInboxReply,
-    handleSaveKbRecord, handleArchiveKbRecord, handleSaveSummaryManual,
+    handleSaveKbRecord, handleArchiveKbRecord, handleUpdateKbMemory, handleSeedKbMemories,
+    openPathogenLibrary, handleSaveSummaryManual,
     startInboxPolling, stopInboxPolling, setInfo, setError, clearNotice,
   }
 }

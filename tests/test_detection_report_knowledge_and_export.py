@@ -21,9 +21,9 @@ def _make_jpeg_bytes(width: int = 80, height: int = 60, color: tuple[int, int, i
 
 def _valid_knowledge() -> dict:
     return {
-        "interpretation": "检出意义：本批样本检出维氏气单胞菌相关候选序列[1]。\n\n菌群背景：文献报道该菌在部分养殖鱼类中与出血性病变有关，仅作风险核查参考[1]。\n\n样本关联：",
-        "limitations": "鉴定分辨率：16S rRNA序列比对提供候选鉴定线索，近缘种区分可能需要其他证据。\n\n定量与比较边界：\n\n质控与资料完整性：",
-        "recommendations": "优先复核：建议复核S1样本候选菌株并核对空白对照记录。\n\n补充证据：建议结合病理观察与分离培养开展独立病原检测。\n\n结果使用：",
+        "interpretation": "重点检出解读：本批样本检出维氏气单胞菌相关候选序列[1]。\n\n常见风险与影响：文献报道该菌在部分养殖鱼类中与出血性病变有关，仅作风险核查参考[1]。\n\n样本情况说明：",
+        "limitations": "16S 鉴定局限：16S rRNA序列比对提供候选鉴定线索，近缘种区分可能需要其他证据。\n\n数量与对比说明：\n\n质控情况说明：",
+        "recommendations": "建议优先核查：建议复核S1样本候选菌株并核对空白对照记录。\n\n建议补充检查：建议结合病理观察与分离培养开展独立病原检测。\n\n结果参考提醒：",
         "references": [{"title": "Aeromonas veronii in aquaculture", "url": "https://example.org/paper/1"}],
         "reference_mode": "cited",
         "approved": False,
@@ -103,6 +103,8 @@ def test_photo_external_storage_and_no_prompt_leak(tmp_path) -> None:
     prompt = KC.build_prompt({"检测对象": "鳜鱼", "样本分组": []}, mode="cited")
     assert "plate.jpg" not in prompt
     assert "base64" not in prompt.lower()
+    assert "QCHI-KNOWLEDGE-1.1" in prompt
+    assert "平实" in prompt or "直白" in prompt or "一线" in prompt
 
 
 def test_knowledge_contract_validation_and_release_gate(tmp_path) -> None:
@@ -115,7 +117,7 @@ def test_knowledge_contract_validation_and_release_gate(tmp_path) -> None:
 
     # 超长段落、URL、对话套话拦截
     bad_k = dict(k)
-    bad_k["interpretation"] = "检出意义：" + ("测试内容" * 50) + "。\n\n菌群背景：你好，访问 https://bad.example 。\n\n样本关联："
+    bad_k["interpretation"] = "重点检出解读：" + ("测试内容" * 50) + "。\n\n常见风险与影响：你好，访问 https://bad.example 。\n\n样本情况说明："
     errs = KC.check_knowledge(bad_k)
     assert any("180" in e for e in errs)
     assert any("链接" in e or "标题" in e for e in errs)
@@ -200,3 +202,81 @@ def test_docx_html_and_csv_export_with_dynamic_header_and_photos(tmp_path) -> No
     csv_bytes = PS.export_annotations_csv(p)
     csv_text = csv_bytes.decode("utf-8-sig")
     assert "'=SUM(A1:A2)" in csv_text
+
+
+def test_legacy_topics_compatibility_and_actual_16s_db_config(tmp_path, monkeypatch) -> None:
+    import json
+
+    from src.analysis.detection_report import knowledge_contract as KC
+    from src.analysis.detection_report import paths as P
+
+    # 旧 9 主题应无损兼容校验、解码与报告渲染
+    legacy_k = {
+        "interpretation": "检出意义：检出维氏气单胞菌。\n\n菌群背景：\n\n样本关联：",
+        "limitations": "鉴定分辨率：仅作候选线索。\n\n定量与比较边界：\n\n质控与资料完整性：",
+        "recommendations": "优先复核：建议复核样本。\n\n补充证据：\n\n结果使用：",
+        "references": [],
+        "reference_mode": "none",
+    }
+    assert KC.check_knowledge(legacy_k, include_references=False) == []
+    assert KC.report_paragraph("菌群背景：说明") == "常见风险与影响：说明"
+    assert KC.report_paragraph("定量与比较边界：说明") == "数量与对比说明：说明"
+    assert KC.report_paragraph("质控与资料完整性：说明") == "质控情况说明：说明"
+
+    decoded, errs = KC.decode_sections(
+        {
+            "schema_version": "QCHI-KNOWLEDGE-1.1",
+            "task_id": "",
+            "interpretation": [
+                {"topic": "检出意义", "text": "检出维氏气单胞菌。"},
+                {"topic": "菌群背景", "text": ""},
+                {"topic": "样本关联", "text": ""},
+            ],
+            "limitations": [
+                {"topic": "鉴定分辨率", "text": "仅作候选线索。"},
+                {"topic": "定量与比较边界", "text": ""},
+                {"topic": "质控与资料完整性", "text": ""},
+            ],
+            "recommendations": [
+                {"topic": "优先复核", "text": "建议复核样本。"},
+                {"topic": "补充证据", "text": ""},
+                {"topic": "结果使用", "text": ""},
+            ],
+            "references": [],
+        }
+    )
+    assert errs == []
+    assert "重点检出解读：" in decoded["interpretation"]
+    assert "16S 鉴定局限：" in decoded["limitations"]
+    assert "建议优先核查：" in decoded["recommendations"]
+
+    # 实际 16S 元数据解析与旧占位配置自动升级
+    monkeypatch.setenv("BIOSTATION_DATA_DIR", str(tmp_path))
+    meta_dir = tmp_path / "database" / "16S" / "ncbi"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "16S_ribosomal_RNA-nucl-metadata.json").write_text(
+        json.dumps(
+            {
+                "dbname": "16S_ribosomal_RNA",
+                "last-updated": "2026-10-22T00:00:00",
+                "number-of-sequences": 27646,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "detection_report_config.json").write_text(
+        json.dumps(
+            {
+                "default_method": "16S rRNA 基因序列比对分析；上游实验流程待核实",
+                "default_database": "上游导出结果含 NR 访问号；数据库版本待核实",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    cfg = P.load_report_config()
+    assert "分离纯化" in cfg["default_method"]
+    assert "Sanger" in cfg["default_method"]
+    assert "16S_ribosomal_RNA" in cfg["default_database"]
+    assert "2026-10-22" in cfg["default_database"]
+    assert "27,646" in cfg["default_database"]

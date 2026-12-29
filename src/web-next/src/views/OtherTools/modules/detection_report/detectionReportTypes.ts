@@ -2,7 +2,7 @@
  * 检测报告工作台强类型定义（与后端 /api/other_tools/detection_report/* 严格对齐）
  */
 
-export type ReportStepKey = 'import' | 'review' | 'photos' | 'ai' | 'export'
+export type ReportStepKey = 'import' | 'review' | 'photos' | 'ai' | 'export' | 'library'
 export type AiChannelKey = 'llm_api' | 'electron_window' | 'browser_extension' | 'manual'
 
 export interface ReportMeta {
@@ -43,6 +43,24 @@ export interface ReportRow {
   exclude_reason: string
   flags: string[]
   annotation_label?: string
+  tag_advice?: {
+    version: string
+    association: string
+    summary: string
+    level: string
+    sources: Array<{ id: string; title: string; url: string; year?: string; doi?: string; study_type?: string }>
+    host_context: string
+    limits: string
+    category: string
+    context_meta: Record<string, string>
+  }
+  tag_memory?: {
+    id: string
+    host: string
+    tag: string
+    updated: string
+    project_count?: number
+  }
 }
 
 export interface ReportGroup {
@@ -148,9 +166,27 @@ export interface PathogenAdvice {
   summary: string
   impact: string
   level: string
-  sources: Array<{ id: string; title: string; url: string }>
+  sources: Array<{ id: string; title: string; url: string; year?: string; doi?: string; study_type?: string; local?: boolean }>
   limits: string
   match_level: string
+  library_version?: string
+  local_record?: string
+  adopted_current?: boolean
+  evidence_notes?: string[]
+  boundary?: string
+  memory?: {
+    id: string
+    host: string
+    tag: string
+    updated: string
+    project_count: number
+  } | null
+  other_contexts?: Array<{
+    category: string
+    hosts: string[]
+    level: string
+    sources: Array<{ id: string; title: string; url: string }>
+  }>
 }
 
 export interface ReportStats {
@@ -177,6 +213,9 @@ export interface ReportStats {
   knowledge_current: boolean
   pathogen: {
     version: string
+    entry_count?: number
+    evidence_count?: number
+    context_meta?: Record<string, string>
     categories: string[]
     category: {
       value: string
@@ -283,6 +322,46 @@ export interface AnimalKbRecord {
   updated?: string
 }
 
+export interface LiteratureSourceItem {
+  id: string
+  title: string
+  url: string
+  authors?: string
+  journal?: string
+  year?: string | number
+  doi?: string
+  pmid?: string
+  pmcid?: string
+  locator?: string
+  retrieved?: string
+  study_type?: string
+  study_group?: string
+  access_label?: string
+  local_doc_available?: boolean
+  taxa?: string[]
+  hosts?: string[]
+  categories?: string[]
+  metrics?: {
+    identification?: string
+    challenge?: string
+    sample_size?: string
+    strain?: string
+    outcome?: string
+    limitations?: string
+    locator?: string
+  }
+}
+
+export interface LiteratureState {
+  version: string
+  updated: string
+  entry_count: number
+  context_count: number
+  categories: string[]
+  study_types: string[]
+  sources: LiteratureSourceItem[]
+}
+
 export interface AnimalKbMemory {
   id: string
   latin: string
@@ -290,6 +369,7 @@ export interface AnimalKbMemory {
   tag: string
   active: boolean
   updated?: string
+  observations?: Record<string, unknown>
 }
 
 export interface AnimalKbState {
@@ -303,19 +383,6 @@ export interface AnimalKbState {
 export interface SheetOption {
   name: string
   header_row: number
-}
-
-export interface MigrationResult {
-  ok: boolean
-  source_dir: string
-  target_storage: string
-  projects_migrated: number
-  skipped_existing: number
-  photos_externalized: number
-  records_merged: number
-  memories_merged: number
-  evidence_docs_copied: number
-  errors: string[]
 }
 
 export interface GatewayProviderItem {

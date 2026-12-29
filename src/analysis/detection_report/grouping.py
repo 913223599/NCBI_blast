@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, List, Optional, Tuple
 
+from .constants import infer_control_category, is_control_name
+
 GROUP_FIELDS = ("category", "pond", "phase", "label", "scope", "reason", "name")
 _DEFAULT_ON_CONFLICT: Dict[str, str] = {
     "category": "待分类",
@@ -77,6 +79,18 @@ def plan_groups(
                 )
         elif gid in resolved_scopes and resolved_scopes[gid] != new_group["scope"]:
             raise ValueError("无范围冲突的组不在命名时更改范围，请在分类表中调整")
+
+        # 将普通组重命名/合并为质控/空白/对照名称时，自动切换为质控范围与对应材料类型
+        if (
+            is_control_name(gid)
+            and gid not in resolved_scopes
+            and new_group["scope"] == "include"
+        ):
+            new_group["scope"] = "control"
+            if new_group["category"] in ("", "待分类"):
+                new_group["category"] = infer_control_category(gid)
+            new_group["phase"] = "不适用"
+            new_group["phase_source"] = "auto"
 
         if len({str(item.get("reason", "")) for item in originals}) > 1:
             new_group["reason"] = "；".join(

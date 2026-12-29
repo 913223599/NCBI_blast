@@ -17,19 +17,21 @@ from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple
 
 from .constants import (
     COLUMN_ALIASES,
-    CONTROL_NAME_RE,
     MAX_IMPORT_FILE_BYTES,
     MAX_SHEET_COLS,
     MAX_SHEET_ROWS,
     MAX_XLSX_UNCOMPRESSED_BYTES,
     SCHEMA_VERSION,
-    TAGS,
     group_id_from_sample,
+    infer_control_category,
+    is_control_name,
     is_no_hit,
+    normalize_tag,
     now_iso,
+    prefill_no_hit_row,
 )
 from .flags_and_summary import compute_flags
-from .paths import load_report_config
+from .paths import DEFAULT_METHOD_TEXT, load_report_config, resolve_actual_16s_database_text
 
 
 class SheetSelectionError(ValueError):
@@ -407,15 +409,18 @@ def _normalize_records(
             "exclude_reason": "",
             "flags": [],
         }
+        is_ctrl = is_control_name(gid) or is_control_name(source_sid) or is_control_name(query_val)
         row_obj["flags"] = compute_flags(row_obj)
+        if no_hit:
+            prefill_no_hit_row(row_obj, is_ctrl)
         rows.append(row_obj)
 
         if gid not in groups:
-            is_ctrl = bool(CONTROL_NAME_RE.search(gid))
+            ctrl_cat = infer_control_category(f"{gid} {source_sid} {query_val}") if is_ctrl else "待分类"
             groups[gid] = {
                 "id": gid,
                 "name": "",
-                "category": "阴性对照" if is_ctrl else "待分类",
+                "category": ctrl_cat,
                 "pond": "",
                 "phase": "不适用" if is_ctrl else "待确认",
                 "phase_source": "auto" if is_ctrl else "",
@@ -424,6 +429,11 @@ def _normalize_records(
                 "confirmed": False,
                 "reason": "",
             }
+        elif is_ctrl and groups[gid].get("scope") != "control":
+            groups[gid]["scope"] = "control"
+            groups[gid]["category"] = infer_control_category(f"{gid} {source_sid} {query_val}")
+            groups[gid]["phase"] = "不适用"
+            groups[gid]["phase_source"] = "auto"
 
     return rows, groups, generated_ids
 
@@ -472,8 +482,8 @@ def build_project_from_table(
             "client": "",
             "logistics": "",
             "received": "",
-            "method": str(cfg.get("default_method") or "16S rRNA 基因序列比对分析；上游实验流程待核实"),
-            "database": str(cfg.get("default_database") or "上游导出结果含 NR 访问号；数据库版本待核实"),
+            "method": str(cfg.get("default_method") or DEFAULT_METHOD_TEXT),
+            "database": str(cfg.get("default_database") or resolve_actual_16s_database_text()),
             "reviewer": "",
         },
         "rows": rows,
@@ -608,10 +618,12 @@ def apply_annotations(project: Dict[str, Any], blob: bytes) -> Dict[str, Any]:
                 if comments:
                     row["note"] = "\n".join(comments)
                 tag_col = cols.get("标注") or cols.get("风险标签")
-                tag_val = ws.cell(n, tag_col).value if tag_col else None
-                if tag_val in TAGS:
-                    row["tag"] = tag_val
-                    row["tag_source"] = "标注表"
+                tag_val = str(ws.cell(n, tag_col).value or "").strip() if tag_col else ""
+                if tag_val:
+                    normalized = normalize_tag(tag_val)
+                    if normalized != "待判断" or tag_val in ("待判断", "资料不足待核实", "近缘种待复核"):
+                        row["tag"] = normalized
+                        row["tag_source"] = "标注表"
     finally:
         wb.close()
 

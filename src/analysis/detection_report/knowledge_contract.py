@@ -10,28 +10,56 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .paths import get_resource_dir
 
-REPORT_TOPICS: Dict[str, str] = {
-    "菌群背景": "相关研究背景",
-    "定量与比较边界": "数量与比较限制",
-    "质控与资料完整性": "质控说明",
+LEGACY_TOPIC_ALIASES: Dict[str, str] = {
+    "检出意义": "重点检出解读",
+    "菌群背景": "常见风险与影响",
+    "样本关联": "样本情况说明",
+    "鉴定分辨率": "16S 鉴定局限",
+    "定量与比较边界": "数量与对比说明",
+    "质控与资料完整性": "质控情况说明",
+    "优先复核": "建议优先核查",
+    "补充证据": "建议补充检查",
+    "结果使用": "结果参考提醒",
+    "相关研究背景": "常见风险与影响",
+    "数量与比较限制": "数量与对比说明",
+    "质控说明": "质控情况说明",
 }
+
+REPORT_TOPICS: Dict[str, str] = dict(LEGACY_TOPIC_ALIASES)
 
 _TEMPLATE_CACHE: Optional[Dict[str, Any]] = None
 _CONTRACT_CACHE: Optional[Dict[str, str]] = None
+_CACHE_SIG: Optional[Tuple[int, int]] = None
+
+
+def canonical_topic(name: Any) -> str:
+    """将历史主题名归一为当前自然表达的主题名。"""
+    raw = str(name or "").strip()
+    return LEGACY_TOPIC_ALIASES.get(raw, raw)
+
+
+def _topic_prefixes(topic: str) -> List[str]:
+    prefixes = [f"{topic}："]
+    for old_name, new_name in LEGACY_TOPIC_ALIASES.items():
+        if new_name == topic:
+            prefixes.append(f"{old_name}：")
+    return prefixes
 
 
 def load_template() -> Tuple[Dict[str, Any], Dict[str, str], str]:
-    """延迟加载知识模板、规范哈希与提示词正文。"""
-    global _TEMPLATE_CACHE, _CONTRACT_CACHE
+    """延迟加载知识模板、规范哈希与提示词正文（文件更新时自动刷新缓存）。"""
+    global _TEMPLATE_CACHE, _CONTRACT_CACHE, _CACHE_SIG
     res_dir = get_resource_dir()
     tmpl_path = res_dir / "knowledge_template.json"
     prompt_path = res_dir / "knowledge_prompt.md"
+    sig = (tmpl_path.stat().st_mtime_ns, prompt_path.stat().st_mtime_ns)
     prompt_text = prompt_path.read_text(encoding="utf-8")
-    if _TEMPLATE_CACHE is None or _CONTRACT_CACHE is None:
+    if _TEMPLATE_CACHE is None or _CONTRACT_CACHE is None or _CACHE_SIG != sig:
         loaded_tmpl: Dict[str, Any] = json.loads(tmpl_path.read_text(encoding="utf-8"))
         sha = hashlib.sha256(tmpl_path.read_bytes() + b"\n" + prompt_path.read_bytes()).hexdigest()
         _TEMPLATE_CACHE = loaded_tmpl
         _CONTRACT_CACHE = {"id": str(loaded_tmpl["id"]), "sha256": sha}
+        _CACHE_SIG = sig
     return _TEMPLATE_CACHE, _CONTRACT_CACHE, prompt_text
 
 
@@ -210,15 +238,14 @@ def decode_sections(
         found: Dict[str, Any] = {}
         bad = False
         for item in values:
-            if (
-                not isinstance(item, dict)
-                or set(item) != {"topic", "text"}
-                or item.get("topic") not in topics_map[key]
-                or item["topic"] in found
-            ):
+            if not isinstance(item, dict) or set(item) != {"topic", "text"}:
                 bad = True
                 continue
-            found[item["topic"]] = item.get("text")
+            canon = canonical_topic(item.get("topic"))
+            if canon not in topics_map[key] or canon in found:
+                bad = True
+                continue
+            found[canon] = item.get("text")
         if bad or set(found) != set(topics_map[key]):
             issues.append(f"{key} 的主题缺失、重复或不符合固定规范")
             continue
@@ -249,11 +276,11 @@ def check_knowledge(knowledge: Dict[str, Any], include_references: bool = True) 
             continue
         populated = False
         for topic, text in zip(topics_map[key], chunks):
-            prefix = f"{topic}："
-            if not text.startswith(prefix):
+            matched_prefix = next((p for p in _topic_prefixes(topic) if text.startswith(p)), None)
+            if matched_prefix is None:
                 issues.append(f"{key} 须依次包含{'、'.join(topics_map[key])}")
                 break
-            body = text[len(prefix):]
+            body = text[len(matched_prefix):]
             if has_body(body):
                 populated = True
             issues.extend(text_errors(body, topic, allow_empty=True))

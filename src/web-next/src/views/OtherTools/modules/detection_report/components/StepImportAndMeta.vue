@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
 import type { DetectionReportSnapshot, ReportMeta, SheetOption } from '../detectionReportTypes'
 
 const props = defineProps<{
@@ -181,7 +182,15 @@ function saveMeta(): void {
         </div>
         <div class="dr-field">
           <label for="dr-meta-rdate">收样日期</label>
-          <input id="dr-meta-rdate" v-model="metaDraft.received_date" type="date" class="dr-input" />
+          <div class="dr-inline-copy">
+            <input id="dr-meta-rdate" v-model="metaDraft.received_date" type="date" class="dr-input" />
+            <CopyAboveButton
+              label="同采样"
+              title="复制采样日期到收样日期"
+              :disabled="!metaDraft.collection_date"
+              @click="metaDraft && (metaDraft.received_date = metaDraft.collection_date)"
+            />
+          </div>
         </div>
         <div class="dr-field">
           <label for="dr-meta-method">检测方法</label>

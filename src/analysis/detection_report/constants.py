@@ -21,29 +21,30 @@ MAX_PHOTO_DIMENSION = 2000
 TAGS: List[str] = [
     "待判断",
     "重点关注",
-    "致病相关待核实",
-    "条件致病待核实",
-    "环境相关待核实",
-    "一般环境相关",
-    "本次未见致病证据",
-    "本次不作病原关注",
-    "非致病性已核实（本菌株）",
-    "资料不足待核实",
-    "近缘种待复核",
+    "致病相关",
+    "条件致病",
+    "环境/常驻菌",
+    "暂不关注",
+    "测序失败",
     "未匹配",
 ]
 
-LOW_TAGS = frozenset(
-    {
-        "本次未见致病证据",
-        "本次不作病原关注",
-        "非致病性已核实（本菌株）",
-        "一般环境相关",
-    }
-)
+LEGACY_TAG_MAP: Dict[str, str] = {
+    "致病相关待核实": "致病相关",
+    "条件致病待核实": "条件致病",
+    "环境相关待核实": "环境/常驻菌",
+    "一般环境相关": "环境/常驻菌",
+    "本次未见致病证据": "暂不关注",
+    "本次不作病原关注": "暂不关注",
+    "非致病性已核实（本菌株）": "暂不关注",
+    "资料不足待核实": "待判断",
+    "近缘种待复核": "待判断",
+}
 
-FOCUS_TAGS = frozenset({"重点关注", "致病相关待核实", "条件致病待核实"})
-NON_REUSABLE_MEMORY_TAGS = frozenset({"待判断", "未匹配", "非致病性已核实（本菌株）"})
+LOW_TAGS = frozenset({"环境/常驻菌", "暂不关注"})
+
+FOCUS_TAGS = frozenset({"重点关注", "致病相关", "条件致病"})
+NON_REUSABLE_MEMORY_TAGS = frozenset({"待判断", "未匹配", "测序失败", "非致病性已核实（本菌株）"})
 MANUAL_TAG_SOURCES = frozenset({"人工标注", "标注表"})
 KNOWLEDGE_KINDS = frozenset(
     {"pathogen", "opportunist", "strain_dependent", "environment", "colonization", "unknown"}
@@ -55,7 +56,13 @@ PHOTO_KINDS: Dict[str, str] = {
 }
 
 NO_HIT_RE = re.compile(r"no\s*hits?|未找到匹配|未匹配|测序失败|处理中|sequencing\s*fail", re.I)
-CONTROL_NAME_RE = re.compile(r"空白|blank|negative|阴性", re.I)
+SEQ_FAIL_RE = re.compile(r"测序失败|sequencing\s*fail", re.I)
+CONTROL_NAME_RE = re.compile(
+    r"质控|空白|对照|阴性|阳性|blank|control|negative|positive|(?<![A-Za-z0-9])(?:qc|nc|pc|ck)(?![A-Za-z0-9])",
+    re.I,
+)
+_POSITIVE_CTRL_RE = re.compile(r"阳性|positive|(?<![A-Za-z0-9])pc(?![A-Za-z0-9])", re.I)
+_NEGATIVE_CTRL_RE = re.compile(r"阴性|空白|blank|negative|(?<![A-Za-z0-9])(?:nc|ck)(?![A-Za-z0-9])", re.I)
 TASK_ID_RE = re.compile(r"QCHI-[a-f0-9]{24}")
 
 COLUMN_ALIASES: Dict[str, List[str]] = {
@@ -100,6 +107,62 @@ def now_iso() -> str:
 def norm_text(value: Any) -> str:
     """空白折叠并转小写，用于学名与宿主匹配。"""
     return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+
+
+def normalize_tag(tag: Any) -> str:
+    """将历史标签无损归一到当前精简后的 8 个标准标签。"""
+    text = str(tag or "").strip()
+    if text in TAGS:
+        return text
+    return LEGACY_TAG_MAP.get(text, "待判断")
+
+
+def is_control_name(text: Any) -> bool:
+    """判定样本组名/编号是否属于质控、空白、阴性或阳性对照。"""
+    return bool(CONTROL_NAME_RE.search(str(text or "").strip()))
+
+
+def infer_control_category(text: Any) -> str:
+    """依据名称细化对照材料类型。"""
+    raw = str(text or "").strip()
+    if _POSITIVE_CTRL_RE.search(raw):
+        return "阳性对照"
+    if _NEGATIVE_CTRL_RE.search(raw):
+        return "阴性对照"
+    return "质控对照"
+
+
+def is_sequencing_failed(row: Dict[str, Any]) -> bool:
+    """判定记录是否为测序失败。"""
+    combined = f"{row.get('species') or ''} {row.get('latin') or ''}"
+    return bool(SEQ_FAIL_RE.search(combined))
+
+
+def extract_sequencing_fail_reason(row: Dict[str, Any]) -> str:
+    """从测序失败行提取具体失败原因说明。"""
+    species = str(row.get("species") or "").strip()
+    cleaned = re.sub(r"^(?:测序失败|sequencing\s*fail(?:ed)?)\s*[:：\-]?\s*", "", species, flags=re.I).strip()
+    return cleaned
+
+
+def prefill_no_hit_row(row: Dict[str, Any], is_control: bool) -> None:
+    """对测序失败或未匹配记录自动预填标签与说明备注（不覆盖人工备注）。"""
+    if is_sequencing_failed(row):
+        reason = extract_sequencing_fail_reason(row)
+        row["tag"] = "测序失败"
+        row["tag_source"] = "auto"
+        if not str(row.get("note") or "").strip():
+            prefix = "质控测序失败，不能作为有效阴性对照，建议核查或复测" if is_control else "测序失败"
+            if reason:
+                row["note"] = f"{prefix}（{reason}）" if not is_control else f"{prefix}：{reason}"
+            else:
+                row["note"] = prefix if is_control else "测序失败，建议核查原始峰图或重测"
+        return
+    if is_no_hit(row):
+        row["tag"] = "未匹配"
+        row["tag_source"] = "auto"
+        if not str(row.get("note") or "").strip():
+            row["note"] = "质控无匹配序列，符合阴性预期" if is_control else "序列未匹配到库内物种，建议核查原始序列质量"
 
 
 def is_no_hit(row: Dict[str, Any]) -> bool:

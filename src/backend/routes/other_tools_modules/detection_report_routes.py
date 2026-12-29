@@ -23,7 +23,6 @@ from src.analysis.detection_report import (
     html_renderer as HR,
     importer as IMP,
     knowledge_contract as KC,
-    legacy_migrator as LM,
     pathogen_kb as PK,
     photos as PH,
     project_store as PS,
@@ -55,7 +54,6 @@ from src.backend.services.other_tools.detection_report_schemas import (
     DetectionReportFromSangonRequest,
     DetectionReportGatewayGenerateRequest,
     DetectionReportGroupPlanRequest,
-    DetectionReportLegacyMigrateRequest,
     DetectionReportLoadRequest,
     DetectionReportPhotoMetaUpdateRequest,
     DetectionReportSaveRequest,
@@ -399,6 +397,37 @@ async def update_animal_memory(req: DetectionReportAnimalMemoryUpdateRequest) ->
         raise _http_err(exc) from exc
 
 
+@detection_report_router.post("/animal-knowledge/seed")
+async def seed_animal_memories() -> Dict[str, Any]:
+    """扫描本机已保存项目，将已复核的人工标注汇总为宿主标注记忆。"""
+    try:
+        store = _store()
+        kb = _kb_store()
+        added = 0
+        for item in store.list_projects():
+            proj = store.load_optional(str(item["id"]))
+            if not proj:
+                continue
+            host = PK.host_name(proj, store=kb)
+            if host:
+                added += kb.remember(proj, host, seed=True)
+        return {"ok": True, "added": added}
+    except ValueError as exc:
+        raise _http_err(exc) from exc
+
+
+@detection_report_router.get("/animal-knowledge/export")
+async def export_animal_knowledge() -> Response:
+    """导出本机人工病原资料与宿主标注记忆 JSON 备份。"""
+    data = _kb_store().snapshot()
+    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return Response(
+        content=raw,
+        media_type="application/json; charset=utf-8",
+        headers=_attachment_headers("animal_pathogen_knowledge_backup.json"),
+    )
+
+
 @detection_report_router.get("/ai/prompt")
 async def get_ai_prompt(project_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
     try:
@@ -518,7 +547,7 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
                 name="16S 报告起草员",
                 provider=req.draft_provider,
                 model=req.draft_model,
-                instructions="根据提供的 16S 检测项目数据与模板要求，撰写完整的三节九段中文病原学解读与参考资料初稿，严格遵循模板标记格式输出。",
+                instructions="你是一位一线水产/畜禽检测技术员。请根据项目数据用平实、直白、口语化但不失严谨的中文撰写三节九段解读初稿，先说检出了什么、要紧不要紧、下一步具体查什么；禁止堆砌公文套话和重复免责声明，严格保留模板 JSON 与九主题结构。",
                 output_format="text",
             ),
         )
@@ -528,7 +557,7 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
                 name="16S 报告审校员",
                 provider=req.review_provider,
                 model=req.review_model,
-                instructions="复核上游起草的三节九段解读初稿，核查病原学事实严谨性、物种中文学名一致性、表述克制性与分段标记完整性，直接输出修订后的完整定稿。",
+                instructions="请审校上游初稿：核对数据事实不越界（16S 只是候选线索、不编造症状和结论），同时把生硬的机器腔、重复免责和抽象黑话改写成一线技术员能直接看懂的平实短句，确保 JSON 键名与九主题格式完整无误，直接输出定稿。",
                 output_format="text",
             ),
         )
@@ -857,14 +886,5 @@ async def export_report(
                 headers=_attachment_headers(f"{base_name}_项目备份.json"),
             )
         raise ValueError(f"不支持的导出格式：{fmt}")
-    except ValueError as exc:
-        raise _http_err(exc) from exc
-
-
-@detection_report_router.post("/migrate-legacy")
-async def migrate_legacy(req: DetectionReportLegacyMigrateRequest) -> Dict[str, Any]:
-    try:
-        result = LM.migrate_legacy_directory(req.legacy_dir, target_storage=get_storage_root())
-        return {"ok": True, **result, "projects": _store().list_projects()}
     except ValueError as exc:
         raise _http_err(exc) from exc

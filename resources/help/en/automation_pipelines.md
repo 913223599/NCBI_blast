@@ -33,7 +33,7 @@ Automation Pipelines streamline recurring laboratory intake tasks by combining a
 
 - **Menu Path**: `Automation Pipelines -> 16S Detection Report`.
 - **Steps**:
-1. **Import Data or Migrate Legacy Directory**: Upload `.csv` / `.tsv` / `.xlsx` / `.xls` tables (or send directly from a Sangon 16S order) and fill in host metadata. To migrate from a standalone legacy report directory, use **Legacy Migration** to copy projects, externalize embedded photos, merge host annotation memories, and import literature copies read-only.
+1. **Import Data**: Upload `.csv` / `.tsv` / `.xlsx` / `.xls` tables (or send directly from a Sangon 16S order) and fill in host metadata.
 2. **Grouping & Pathogen Review**: Confirm sample groups and scopes (`include`, `control`, `exclude`), inspect quality flags and pathogen evidence matches, verify pending Chinese taxon names, and optionally re-import legacy annotation `.xlsx` files.
 3. **Sample Photos**: Upload receipt or plate photos linked to sample groups; images are stored as standalone files and excluded from AI prompts.
 4. **AI Drafting & Review**: Choose among Bio-Station LLM API direct call, built-in Electron AI collaboration window, Chrome/Edge extension capture, or manual paste parsing. Review the structured 3-section / 9-topic draft and verify both source authenticity and claim support checkboxes when citing references. The built-in **Unified AI Gateway & Collaborative Review** panel also manages isolated Electron workers for 7 web platforms and supports a 2-step draft-then-review DAG with explicit acknowledgement before uncertain resume.

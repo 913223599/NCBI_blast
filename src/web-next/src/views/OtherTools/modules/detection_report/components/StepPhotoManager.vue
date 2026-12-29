@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { photoUrl } from '../detectionReportApi'
 import type { DetectionReportSnapshot } from '../detectionReportTypes'
@@ -122,18 +123,26 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
       暂无附图，可直接点击下方「下一步」继续 AI 解读与审校。
     </div>
     <div v-else class="dr-photo-grid">
-      <article v-for="p in snapshot.project.photos" :key="p.id" class="dr-photo-card">
+      <article v-for="(p, pIdx) in snapshot.project.photos" :key="p.id" class="dr-photo-card">
         <img :src="photoUrl(snapshot.project.project_id, p.id)" :alt="p.caption || p.filename" />
         <div class="dr-photo-body">
           <strong style="font-size: 12.5px; word-break: break-all">{{ p.filename }}</strong>
           <span style="font-size: 11.5px; color: #64748b">{{ photoKinds[p.kind] || p.kind }} · {{ p.width }} x {{ p.height }}</span>
-          <input
-            type="text"
-            class="dr-input compact"
-            :value="p.caption"
-            placeholder="编辑图注"
-            @change="emit('update', { photo_id: p.id, caption: ($event.target as HTMLInputElement).value })"
-          />
+          <div class="dr-inline-copy">
+            <input
+              type="text"
+              class="dr-input compact"
+              :value="p.caption"
+              placeholder="编辑图注"
+              @change="emit('update', { photo_id: p.id, caption: ($event.target as HTMLInputElement).value })"
+            />
+            <CopyAboveButton
+              v-if="pIdx > 0"
+              title="沿用上一张附图的图注"
+              :disabled="!snapshot.project.photos[pIdx - 1]?.caption"
+              @click="emit('update', { photo_id: p.id, caption: snapshot.project!.photos[pIdx - 1]!.caption })"
+            />
+          </div>
           <div class="dr-bar-between">
             <label class="dr-check-inline">
               <input

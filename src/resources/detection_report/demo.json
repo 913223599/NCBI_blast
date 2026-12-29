@@ -14,8 +14,8 @@
     "client": "",
     "logistics": "",
     "received": "",
-    "method": "16S rRNA基因序列比对分析；上游实验流程待核实",
-    "database": "上游导出结果含NR访问号；数据库版本待核实",
+    "method": "样本经细菌分离纯化后提取模板，扩增 16S rRNA 基因并进行 Sanger 测序与序列比对鉴定",
+    "database": "NCBI RefSeq 16S rRNA 细菌与古菌模式菌株参考数据库（16S_ribosomal_RNA，更新日期 2026-10-22，收录 27,646 条参考序列，本地 BLASTN 比对）",
     "reviewer": ""
   },
   "rows": [

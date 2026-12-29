@@ -12,6 +12,7 @@ import StepGroupingAndReview from './detection_report/components/StepGroupingAnd
 import StepPhotoManager from './detection_report/components/StepPhotoManager.vue'
 import StepAiKnowledgeReview from './detection_report/components/StepAiKnowledgeReview.vue'
 import StepPreviewAndExport from './detection_report/components/StepPreviewAndExport.vue'
+import PathogenLibraryPanel from './detection_report/components/PathogenLibraryPanel.vue'
 import { useDetectionReport } from './detection_report/useDetectionReport'
 import type { ReportStepKey } from './detection_report/detectionReportTypes'
 
@@ -60,13 +61,11 @@ onMounted(async () => {
       :current-project="dr.snapshot.value.project"
       :config="dr.config.value"
       :busy="dr.busy.value"
-      :migration-result="dr.migrationResult.value"
       @select="dr.handleSelectProject"
       @demo="dr.handleLoadDemo"
       @refresh="dr.refreshOverview()"
       @delete="dr.handleDeleteProject"
       @save-config="dr.handleSaveConfig"
-      @migrate="dr.handleMigrateLegacy"
     />
 
     <div v-if="dr.errorMessage.value" class="dr-banner error">{{ dr.errorMessage.value }}</div>
@@ -85,6 +84,17 @@ onMounted(async () => {
         <span class="dr-step-num">{{ s.num }}</span>
         {{ t(s.labelKey) }}
       </button>
+      <div class="dr-steps-right">
+        <button
+          type="button"
+          class="dr-btn sm"
+          :class="{ primary: dr.activeStep.value === 'library' }"
+          data-testid="open-pathogen-library-btn"
+          @click="dr.openPathogenLibrary()"
+        >
+          病原资料库
+        </button>
+      </div>
     </nav>
 
     <StepImportAndMeta
@@ -106,6 +116,7 @@ onMounted(async () => {
       :busy="dr.busy.value"
       @save="dr.handleSaveProject"
       @apply-groups="dr.handleApplyGroups"
+      @open-library="dr.openPathogenLibrary"
     />
 
     <StepPhotoManager
@@ -144,6 +155,7 @@ onMounted(async () => {
       @use-reply="dr.handleUseInboxReply"
       @save-kb-record="dr.handleSaveKbRecord"
       @archive-kb-record="dr.handleArchiveKbRecord"
+      @open-library="dr.openPathogenLibrary()"
       @refresh-gateway="dr.refreshGatewayStatus"
       @gateway-login="dr.handleGatewayOpenLogin"
       @gateway-toggle-worker="dr.handleGatewayToggleWorker"
@@ -161,7 +173,22 @@ onMounted(async () => {
       @refresh-preview="dr.refreshOverview()"
     />
 
-    <div class="dr-step-footer">
+    <PathogenLibraryPanel
+      v-else-if="dr.activeStep.value === 'library'"
+      :literature="dr.literature.value"
+      :animal-kb="dr.animalKb.value"
+      :busy="dr.busy.value"
+      :prefill="dr.kbPrefill.value"
+      :has-project="Boolean(dr.snapshot.value.project)"
+      @refresh="dr.refreshLiterature()"
+      @back="dr.activeStep.value = 'review'"
+      @save-record="dr.handleSaveKbRecord"
+      @archive-record="dr.handleArchiveKbRecord"
+      @update-memory="dr.handleUpdateKbMemory"
+      @seed-memories="dr.handleSeedKbMemories"
+    />
+
+    <div v-if="dr.activeStep.value !== 'library'" class="dr-step-footer">
       <button
         type="button"
         class="dr-btn"

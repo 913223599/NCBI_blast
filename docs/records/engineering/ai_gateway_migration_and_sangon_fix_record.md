@@ -51,3 +51,14 @@
 - Electron 语法检查 + `lint:electron`：0 errors。
 - 前端：`vitest run src/views/OtherTools/__tests__/`（`4 passed / 11 passed`）、`npm run lint`（0 errors）、`npm run build`（`vue-tsc -b && vite build` 成功）。
 - 敏感文件追踪检查：`git ls-files config.json mail_config.json detection_report_config.json .idea` 无输出。
+
+## 5. v2.7.155 检测报告工作台迭代与预览修复留档
+
+- **质控/空白/对照自动识别与联动**：升级 `constants.py` 中 `CONTROL_NAME_RE`（覆盖 `质控`/`空白`/`对照`/`阴性`/`阳性`/`QC`/`NC`/`PC`/`CK`），新增 `is_control_name()` 与 `infer_control_category()`；导入、重命名分组及前端修改名称/材料类型时自动切换为 `control`、`不适用` 及对应对照类别。
+- **测序失败与未匹配自动预填**：新增 `is_sequencing_failed()`、`extract_sequencing_fail_reason()` 与 `prefill_no_hit_row()`，按普通样本与质控样本分别预填 `测序失败` / `未匹配` 标签与带原因说明的备注（不覆盖人工备注）。
+- **8 标签精简与完整病原资料库迁移协同**：将 `TAGS` 精简为 8 个标准标签，提供 `LEGACY_TAG_MAP` 与 `normalize_tag()` 无损兼容旧数据；补齐 `POST /animal-knowledge/seed` 与 `GET /animal-knowledge/export`；新增 `PathogenLibraryPanel.vue`（内置 138 菌种/79 文献库、本地病原与宿主关联、宿主标注记忆三标签）；复核页接入病原库协同摘要条、建议列、单条/批量采用与「维护该菌宿主资料」直达。
+- **通用「同上」组件与多处复用**：新增 `src/web-next/src/utils/copyAbove.ts`（含跳过质控/测序失败行、首行向下填充与撤销快照）与 `src/web-next/src/components/common/CopyAboveButton.vue`，复用至分组表、复核表、收样日期及附图图注。
+- **默认实验方法与实际 16S 数据库元数据**：更新 `detection_report_config.default.json`、`paths.py`、`importer.py` 与 `demo.json`；默认检测方法改为细菌分离纯化、16S rRNA 扩增子 PCR 与 Sanger 测序比对说明；新增 `resolve_actual_16s_database_text()` 自动读取本地 `database/16S/ncbi/16S_ribosomal_RNA-nucl-metadata.json` 元数据，并自动升级旧占位配置文案。
+- **彻底移除旧目录迁移代码与按钮**：删除 `src/analysis/detection_report/legacy_migrator.py`，清理 `POST /migrate-legacy`、`DetectionReportLegacyMigrateRequest`、前端弹窗/按钮/API/类型及中英文帮助说明。
+- **九主题标题与提示词自然化改造及向后兼容**：重写 `knowledge_prompt.md` 与 `knowledge_template.json` 为直白自然的表达（新 9 主题：`重点检出解读`/`常见风险与影响`/`样本情况说明`/`16S 鉴定局限`/`数量与对比说明`/`质控情况说明`/`建议优先核查`/`建议补充检查`/`结果参考提醒`），同步更新 `StepAiKnowledgeReview.vue`；`knowledge_contract.py` 增加 `LEGACY_TOPIC_ALIASES`、`canonical_topic()`、`_topic_prefixes()` 与基于 `mtime_ns` 的缓存刷新，兼容旧项目与旧回包。
+- **修复报告预览页无法预览问题**：在 `electron-shell/main.js` 开发态与生产态 CSP 均补齐 `frame-src 'self' blob: http://127.0.0.1:${API_PORT} http://localhost:${API_PORT}`；在 `detectionReportApi.ts` 新增 `fetchPreviewHtml()`，并在 `StepPreviewAndExport.vue` 改用 `fetch(..., { cache: 'no-store' })` + `<iframe :srcdoc="previewHtml" sandbox="allow-same-origin">` 渲染（含防竞态序号、加载态、错误详情与重试按钮）。

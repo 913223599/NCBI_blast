@@ -185,3 +185,51 @@ def test_taxonomy_priority_dictionary_lookup_and_cache(tmp_path) -> None:
     updated = cache.catalog(p, store=store, dict_lookup=fake_dict_lookup)
     by_latin_updated = {item["latin"]: item for item in updated}
     assert by_latin_updated["Custom bacterium"]["display"] == "人工指定菌名"
+
+
+def test_simplified_tags_legacy_mapping_and_kb_alignment(tmp_path) -> None:
+    from src.analysis.detection_report import animal_knowledge as AK
+    from src.analysis.detection_report import constants as C
+    from src.analysis.detection_report import pathogen_kb as PK
+
+    assert C.TAGS == [
+        "待判断",
+        "重点关注",
+        "致病相关",
+        "条件致病",
+        "环境/常驻菌",
+        "暂不关注",
+        "测序失败",
+        "未匹配",
+    ]
+    assert C.normalize_tag("致病相关待核实") == "致病相关"
+    assert C.normalize_tag("条件致病待核实") == "条件致病"
+    assert C.normalize_tag("环境相关待核实") == "环境/常驻菌"
+    assert C.normalize_tag("一般环境相关") == "环境/常驻菌"
+    assert C.normalize_tag("本次未见致病证据") == "暂不关注"
+    assert C.normalize_tag("本次不作病原关注") == "暂不关注"
+    assert C.normalize_tag("资料不足待核实") == "待判断"
+    assert C.normalize_tag("近缘种待复核") == "待判断"
+    assert C.normalize_tag("未知标签") == "待判断"
+
+    # pathogen_kb 全部建议标签严格落在精简后的 TAGS 内
+    assert set(PK._SUGGESTED_TAGS.values()) <= set(C.TAGS)
+
+    # 测序失败行应得到专属建议标签与优先级
+    p = _mini_project("牛蛙", [("S1", "测序失败")])
+    p["rows"][0]["species"] = "测序失败 浓度低"
+    p["rows"][0]["flags"] = ["测序失败", "未匹配"]
+    adv_fail = PK.advice(p, p["rows"][0])
+    assert adv_fail["association"] == "测序失败"
+    assert adv_fail["suggested_tag"] == "测序失败"
+
+    # 记忆排除 测序失败 / 待判断 / 未匹配 / 非致病性已核实（本菌株）
+    store = AK.Store(tmp_path / "mem.json")
+    p_mem = _mini_project("牛蛙", [("S1", "Aeromonas veronii"), ("S2", "测序失败")])
+    p_mem["rows"][0]["tag"] = "致病相关"
+    p_mem["rows"][0]["tag_source"] = "人工标注"
+    p_mem["rows"][1]["tag"] = "测序失败"
+    p_mem["rows"][1]["tag_source"] = "人工标注"
+    assert store.remember(p_mem, "牛蛙") == 1
+    assert store.memory("Aeromonas veronii", "牛蛙") is not None
+    assert store.memory("测序失败", "牛蛙") is None

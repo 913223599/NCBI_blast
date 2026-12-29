@@ -104,10 +104,6 @@ class DetectionReportAnimalMemoryUpdateRequest(BaseModel):
     active: bool = True
 
 
-class DetectionReportLegacyMigrateRequest(BaseModel):
-    legacy_dir: str
-
-
 class DetectionReportFromSangonRequest(BaseModel):
     order_dir: Optional[str] = None
     order_name: Optional[str] = None

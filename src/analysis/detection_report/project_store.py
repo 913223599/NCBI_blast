@@ -22,7 +22,7 @@ from . import importer as IMP
 from . import knowledge_contract as KC
 from . import pathogen_kb as PK
 from . import photos as PH
-from .constants import SCHEMA_VERSION, has_chinese, is_no_hit, now_iso
+from .constants import SCHEMA_VERSION, has_chinese, is_no_hit, normalize_tag, now_iso
 from .paths import atomic_write_text, get_resource_dir, get_storage_root
 from .taxonomy import catalog, genus_name
 
@@ -322,6 +322,7 @@ def validate_project(project: Dict[str, Any], storage_root: Optional[Path] = Non
             raise ValueError("项目存在重复编号或无效分组")
         seen.add(r["id"])
         r["identity"] = IMP.identity_value(r.get("identity"), allow_missing=is_no_hit(r))
+        r["tag"] = normalize_tag(r.get("tag"))
         r["flags"] = FS.compute_flags(r)
 
     valid_taxa = {r["latin"] for r in project["rows"]}

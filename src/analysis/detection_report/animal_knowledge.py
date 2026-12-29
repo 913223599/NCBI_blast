@@ -16,7 +16,9 @@ from .constants import (
     KNOWLEDGE_KINDS,
     MANUAL_TAG_SOURCES,
     NON_REUSABLE_MEMORY_TAGS,
+    is_sequencing_failed,
     norm_text,
+    normalize_tag,
     now_iso,
 )
 from .paths import atomic_write_text, get_storage_root
@@ -194,9 +196,9 @@ class Store:
         for row in project["rows"]:
             if project["groups"][row["group"]]["scope"] != "include" or not row.get("included", True):
                 continue
-            if row.get("tag_source") not in MANUAL_TAG_SOURCES or row.get("tag") in ("待判断", "未匹配"):
+            if row.get("tag_source") not in MANUAL_TAG_SOURCES or row.get("tag") in ("待判断", "未匹配", "测序失败"):
                 continue
-            if re.search(r"no\s*hits?|未匹配|未找到匹配", str(row.get("latin", "")), re.I):
+            if is_sequencing_failed(row) or re.search(r"no\s*hits?|未匹配|未找到匹配", str(row.get("latin", "")), re.I):
                 continue
             if seed:
                 if not row.get("reviewed"):
@@ -280,26 +282,28 @@ class Store:
             if row.get("reviewed") and not (switching and row.get("tag_source") == "历史记忆"):
                 continue
             memory = self.memory(row.get("latin", ""), host)
-            if memory and (
-                row.get("tag_source") != "历史记忆"
-                or row.get("tag_memory", {}).get("id") != memory["id"]
-                or row.get("tag") != memory["tag"]
-            ):
-                row.update(
-                    tag=memory["tag"],
-                    tag_source="历史记忆",
-                    tag_memory={
-                        "id": memory["id"],
-                        "host": memory["host"],
-                        "tag": memory["tag"],
-                        "updated": memory["updated"],
-                    },
-                    reviewed=False,
-                )
-                row.pop("tag_advice", None)
-                count += 1
+            if memory:
+                mem_tag = normalize_tag(memory["tag"])
+                if (
+                    row.get("tag_source") != "历史记忆"
+                    or row.get("tag_memory", {}).get("id") != memory["id"]
+                    or row.get("tag") != mem_tag
+                ):
+                    row.update(
+                        tag=mem_tag,
+                        tag_source="历史记忆",
+                        tag_memory={
+                            "id": memory["id"],
+                            "host": memory["host"],
+                            "tag": mem_tag,
+                            "updated": memory["updated"],
+                        },
+                        reviewed=False,
+                    )
+                    row.pop("tag_advice", None)
+                    count += 1
             elif not memory and switching and row.get("tag_source") == "历史记忆":
-                row.update(tag="资料不足待核实", tag_source="auto", reviewed=False)
+                row.update(tag="待判断", tag_source="auto", reviewed=False)
                 row.pop("tag_memory", None)
         return count
 

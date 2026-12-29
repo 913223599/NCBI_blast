@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""检测报告模块：AI 三通道、生工联动、旧目录迁移与 API 路由离线单测。"""
+"""检测报告模块：AI 三通道、生工联动与 API 路由离线单测。"""
 from __future__ import annotations
 
 import asyncio
-import base64
 import io
 import json
 import zipfile
@@ -63,19 +62,19 @@ def test_ai_llm_client_validates_url_and_parses_structured_reply() -> None:
         "schema_version": "QCHI-KNOWLEDGE-1.1",
         "task_id": "QCHI-" + "a" * 24,
         "interpretation": [
-            {"topic": "检出意义", "text": "本批样本检出维氏气单胞菌相关序列。"},
-            {"topic": "菌群背景", "text": ""},
-            {"topic": "样本关联", "text": ""},
+            {"topic": "重点检出解读", "text": "本批样本检出维氏气单胞菌相关序列。"},
+            {"topic": "常见风险与影响", "text": ""},
+            {"topic": "样本情况说明", "text": ""},
         ],
         "limitations": [
-            {"topic": "鉴定分辨率", "text": "16S rRNA序列比对提供候选鉴定线索。"},
-            {"topic": "定量与比较边界", "text": ""},
-            {"topic": "质控与资料完整性", "text": ""},
+            {"topic": "16S 鉴定局限", "text": "16S rRNA序列比对提供候选鉴定线索。"},
+            {"topic": "数量与对比说明", "text": ""},
+            {"topic": "质控情况说明", "text": ""},
         ],
         "recommendations": [
-            {"topic": "优先复核", "text": "建议复核候选菌株并核对质控记录。"},
-            {"topic": "补充证据", "text": ""},
-            {"topic": "结果使用", "text": ""},
+            {"topic": "建议优先核查", "text": "建议复核候选菌株并核对质控记录。"},
+            {"topic": "建议补充检查", "text": ""},
+            {"topic": "结果参考提醒", "text": ""},
         ],
         "references": [],
     }
@@ -88,126 +87,6 @@ def test_ai_llm_client_validates_url_and_parses_structured_reply() -> None:
             base_url="https://api.deepseek.com/v1",
         )
     assert res["recognition"]["complete"] is True
-
-
-def test_legacy_migrator_copies_readonly_and_externalizes_photos(tmp_path) -> None:
-    Image = pytest.importorskip("PIL.Image")
-    from src.analysis.detection_report.legacy_migrator import migrate_legacy_directory
-
-    legacy_root = tmp_path / "legacy_src"
-    (legacy_root / "报告生成工具" / "data" / "knowledge").mkdir(parents=True)
-    (legacy_root / "报告生成工具" / "assets" / "evidence").mkdir(parents=True)
-
-    im = Image.new("RGB", (60, 40), (10, 150, 90))
-    buf = io.BytesIO()
-    im.save(buf, format="JPEG")
-    jpg_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-    legacy_project = {
-        "schema": 1,
-        "project_id": "c" * 32,
-        "created": "2026-10-01T10:00:00+08:00",
-        "modified": "2026-10-02T10:00:00+08:00",
-        "source_name": "old.csv",
-        "source_sha256": "1" * 64,
-        "meta": {"title": "旧项目", "species": "牛蛙"},
-        "rows": [
-            {
-                "id": "S1-1",
-                "group": "S1",
-                "species": "维氏气单胞菌",
-                "latin": "Aeromonas veronii",
-                "distribution": "维氏气单胞菌(100%)",
-                "identity": 99.6,
-                "evalue": "0",
-                "accession": "NR_1",
-                "title": "",
-                "query": "q1",
-                "raw": {},
-                "tag": "重点关注",
-                "note": "",
-                "reviewed": True,
-                "included": True,
-                "exclude_reason": "",
-                "flags": [],
-            }
-        ],
-        "groups": {
-            "S1": {
-                "id": "S1",
-                "name": "",
-                "category": "牛蛙",
-                "pond": "A1",
-                "phase": "待确认",
-                "label": "",
-                "scope": "include",
-                "confirmed": True,
-                "reason": "",
-            }
-        },
-        "photos": [
-            {
-                "id": "d" * 32,
-                "filename": "inline.jpg",
-                "mime": "image/jpeg",
-                "data": jpg_b64,
-                "width": 60,
-                "height": 40,
-                "sha256": __import__("hashlib").sha256(buf.getvalue()).hexdigest(),
-                "record_ids": ["S1-1"],
-                "kind": "plate",
-                "caption": "旧内联图",
-                "included": True,
-            }
-        ],
-        "knowledge": {"reference_mode": "cited", "references": [], "approved": False},
-        "audit": [],
-    }
-    legacy_file = legacy_root / "报告生成工具" / "data" / f"{'c' * 32}.json"
-    legacy_file.write_text(json.dumps(legacy_project, ensure_ascii=False), encoding="utf-8")
-    (legacy_root / "报告生成工具" / "data" / "knowledge" / "animal_library.json").write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "records": {
-                    "r1": {
-                        "id": "r1",
-                        "latin": "Aeromonas veronii",
-                        "host": "牛蛙",
-                        "category": "特种养殖",
-                        "kind": "pathogen",
-                        "active": True,
-                    }
-                },
-                "memories": {
-                    "m1": {
-                        "id": "m1",
-                        "latin": "Aeromonas veronii",
-                        "host": "牛蛙",
-                        "tag": "重点关注",
-                        "active": True,
-                    }
-                },
-                "audit": [],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    (legacy_root / "报告生成工具" / "assets" / "evidence" / "paper_demo.xml").write_text("<doc/>", encoding="utf-8")
-
-    target_storage = tmp_path / "new_storage"
-    result = migrate_legacy_directory(legacy_root, target_storage=target_storage)
-    assert result["projects_migrated"] == 1
-    assert result["photos_externalized"] == 1
-    assert result["evidence_docs_copied"] == 1
-    assert result["records_merged"] == 1
-    assert result["memories_merged"] == 1
-    # 源目录完好无损
-    assert legacy_file.is_file()
-    migrated_json = json.loads((target_storage / "projects" / f"{'c' * 32}.json").read_text(encoding="utf-8"))
-    assert "data" not in migrated_json["photos"][0]
-    assert (target_storage / "photos" / ("c" * 32) / f"{'d' * 32}.jpg").is_file()
 
 
 def test_sangon_bridge_and_delete_last6_verification(tmp_path) -> None:

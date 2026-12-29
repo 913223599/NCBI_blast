@@ -11,7 +11,7 @@ import type {
   DetectionReportSnapshot,
   GatewayCollabRun,
   GatewayProviderItem,
-  MigrationResult,
+  LiteratureState,
   OverviewResponse,
   ReportProject,
   ReportProjectListItem,
@@ -173,6 +173,10 @@ export function fetchAnimalKb(): Promise<AnimalKbState> {
   return requestJson('/animal-knowledge')
 }
 
+export function fetchLiterature(): Promise<LiteratureState> {
+  return requestJson('/literature')
+}
+
 export function saveAnimalKbRecord(record: Record<string, unknown>): Promise<{ ok: boolean }> {
   return requestJson('/animal-knowledge/save', {
     method: 'POST',
@@ -187,6 +191,22 @@ export function archiveAnimalKbRecord(recordId: string): Promise<{ ok: boolean }
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ record_id: recordId }),
   })
+}
+
+export function updateAnimalKbMemory(memoryId: string, tag: string, active: boolean): Promise<{ ok: boolean }> {
+  return requestJson('/animal-knowledge/memory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ memory_id: memoryId, tag, active }),
+  })
+}
+
+export function seedAnimalKbMemories(): Promise<{ ok: boolean; added: number }> {
+  return requestJson('/animal-knowledge/seed', { method: 'POST' })
+}
+
+export function animalKbExportUrl(): string {
+  return resolveApiUrl(`${BASE}/animal-knowledge/export`)
 }
 
 export function fetchAiPrompt(projectId: string): Promise<{ prompt: string; format_errors: string[]; quality_warnings: string[] }> {
@@ -286,16 +306,24 @@ export function saveReportEdits(
   })
 }
 
-export function migrateLegacyDir(legacyDir: string): Promise<MigrationResult & { projects: ReportProjectListItem[] }> {
-  return requestJson('/migrate-legacy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ legacy_dir: legacyDir }),
-  })
-}
-
 export function previewHtmlUrl(projectId: string, final = false, edit = false): string {
   return resolveApiUrl(`${BASE}/preview/html?project_id=${encodeURIComponent(projectId)}&final=${final}&edit=${edit}`)
+}
+
+export async function fetchPreviewHtml(projectId: string, final = false, edit = false): Promise<string> {
+  const resp = await fetch(previewHtmlUrl(projectId, final, edit), { cache: 'no-store' })
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`
+    try {
+      const data = (await resp.json()) as Record<string, unknown>
+      if (data.detail) detail = String(data.detail)
+    } catch {
+      const text = await resp.text().catch(() => '')
+      if (text) detail = text.slice(0, 200)
+    }
+    throw new Error(detail)
+  }
+  return resp.text()
 }
 
 export function exportDownloadUrl(projectId: string, fmt: 'docx' | 'html' | 'csv' | 'json', final = false): string {
