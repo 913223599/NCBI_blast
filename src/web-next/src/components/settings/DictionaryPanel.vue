@@ -4,6 +4,7 @@ import { getBridge, onEvent } from '../../bridge'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import { useVirtualList } from '@vueuse/core'
+import { BioEmptyState, BioPagination } from '../ui'
 
 const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
@@ -36,58 +37,12 @@ const isAuditing = ref(false)
 const realTotal = ref(0)
 const realPending = ref(0)
 
-// 极光分页状态与计算属性
 const currentPage = ref(1)
 const pageSize = ref(100)
 const totalCount = ref(0)
-const totalPages = computed(() => Math.ceil(totalCount.value / pageSize.value) || 1)
+const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSize.value)))
 
-const visiblePageRange = computed(() => {
-  const range: (number | string)[] = []
-  const maxVisible = 5
-  const total = totalPages.value
-  const current = currentPage.value
-
-  if (total <= maxVisible) {
-    for (let i = 1; i <= total; i++) range.push(i)
-  } else {
-    range.push(1)
-
-    let start = Math.max(2, current - 1)
-    let end = Math.min(total - 1, current + 1)
-
-    if (current <= 2) {
-      end = 4
-    } else if (current >= total - 1) {
-      start = total - 3
-    }
-
-    if (start > 2) {
-      range.push('...')
-    }
-
-    for (let i = start; i <= end; i++) {
-      range.push(i)
-    }
-
-    if (end < total - 1) {
-      range.push('...')
-    }
-
-    range.push(total)
-  }
-  return range
-})
-
-function goToPage(page: number | string) {
-  if (typeof page === 'string') return
-  if (page < 1 || page > totalPages.value) return
-  currentPage.value = page
-  loadDictionary()
-}
-
-function handlePageSizeChange() {
-  currentPage.value = 1
+function handlePaginationChange() {
   loadDictionary()
 }
 
@@ -400,9 +355,12 @@ onUnmounted(() => {
           <span>正在检索词库...</span>
         </div>
 
-        <div v-if="filteredResults.length === 0 && !loadingDict" class="empty-placeholder">
-          没有找到相关词条
-        </div>
+        <BioEmptyState
+          v-if="filteredResults.length === 0 && !loadingDict"
+          title="没有找到相关词条"
+          :compact="true"
+          icon="search"
+        />
 
         <div v-bind="wrapperProps">
           <div v-for="item in list" :key="item.index" class="p-table-row dict-row"
@@ -428,45 +386,14 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 极光美学分页器 -->
-      <div class="pagination-bar">
-        <div class="page-info">
-          共 <span class="highlight">{{ totalCount }}</span> 条记录
-          <span class="divider">|</span>
-          第 <span class="highlight">{{ currentPage }}</span> / {{ totalPages }} 页
-        </div>
-
-        <div class="page-controls">
-          <button type="button" class="p-btn p-btn-icon" :disabled="currentPage === 1"
-            @click="goToPage(currentPage - 1)" title="上一页">
-            ◀
-          </button>
-
-          <div class="page-numbers">
-            <button type="button" v-for="(p, idx) in visiblePageRange" :key="idx" class="p-btn page-num-btn"
-              :class="{ 'page-num-active': p === currentPage, 'page-num-ellipsis': p === '...' }"
-              :disabled="p === '...'" @click="goToPage(p)">
-              {{ p }}
-            </button>
-          </div>
-
-          <button type="button" class="p-btn p-btn-icon" :disabled="currentPage === totalPages"
-            @click="goToPage(currentPage + 1)" title="下一页">
-            ▶
-          </button>
-        </div>
-
-        <div class="page-size-selector">
-          <span>每页</span>
-          <select v-model="pageSize" @change="handlePageSizeChange" class="p-input size-select">
-            <option :value="100">100</option>
-            <option :value="200">200</option>
-            <option :value="500">500</option>
-            <option :value="1000">1000</option>
-          </select>
-          <span>条</span>
-        </div>
-      </div>
+      <BioPagination
+        v-model:page="currentPage"
+        v-model:page-size="pageSize"
+        :total="totalCount"
+        :page-size-options="[100, 200, 500, 1000]"
+        :loading="loadingDict"
+        @change="handlePaginationChange"
+      />
     </div>
   </div>
 </template>

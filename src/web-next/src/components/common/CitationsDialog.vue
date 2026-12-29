@@ -5,9 +5,9 @@
  * - 原生 <dialog> + showModal() + closedby="any" + pointerdown/pointerup 回退
  * - 关闭时立即重置 dialog.returnValue = ''
  */
-import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { apiGet } from '../../bridge/electron-bridge'
-import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
+import { BioDialog, BioEmptyState } from '../ui'
 import { notifyUser } from '../../utils/notify'
 import { useI18n } from '../../locales'
 import { createLogger } from '../../utils/logger'
@@ -39,11 +39,9 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const isLoading = ref(false)
 const citations = ref<CitationItem[]>([])
 const selectedModule = ref<string>(props.defaultModule)
-let pressedOutside = false
 
 const moduleOptions = computed(() => [
   { id: 'all', label: t('citations.mod_all') },
@@ -117,249 +115,96 @@ function copyAllBibtex(): void {
   void copyText(text, t('citations.copied_bibtex_all', { count: list.length }))
 }
 
-function closeDialog(): void {
-  const dialog = dialogRef.value
-  if (dialog && typeof dialog.close === 'function' && dialog.open) {
-    safeCloseDialog(dialog, 'close')
-  } else {
-    safeCloseDialog(dialog, 'close')
-    handleDialogClose()
-  }
-}
-
-function handleDialogClose(): void {
-  const dialog = dialogRef.value
-  if (dialog) {
-    dialog.returnValue = ''
-  }
-  emit('update:open', false)
-}
-
-function isPointerOutside(event: PointerEvent, dialog: HTMLDialogElement): boolean {
-  const rect = dialog.getBoundingClientRect()
-  return (
-    event.clientX < rect.left ||
-    event.clientX > rect.right ||
-    event.clientY < rect.top ||
-    event.clientY > rect.bottom
-  )
-}
-
-function handlePointerDown(event: PointerEvent): void {
-  const dialog = dialogRef.value
-  if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
-  pressedOutside = isPointerOutside(event, dialog)
-}
-
-function handlePointerUp(event: PointerEvent): void {
-  const dialog = dialogRef.value
-  if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
-  if (pressedOutside && isPointerOutside(event, dialog)) {
-    closeDialog()
-  }
-  pressedOutside = false
-}
-
 watch(
   () => props.open,
-  async (val) => {
+  (val) => {
     if (val) {
       selectedModule.value = props.defaultModule || 'all'
       void loadCitations()
-    }
-    await nextTick()
-    const dialog = dialogRef.value
-    if (!dialog) return
-    if (val) {
-      safeShowModal(dialog)
-    } else {
-      safeCloseDialog(dialog, 'close')
     }
   },
   { immediate: true }
 )
 
 onMounted(() => {
-  const dialog = dialogRef.value
-  if (!dialog) return
-  dialog.addEventListener('pointerdown', handlePointerDown)
-  dialog.addEventListener('pointerup', handlePointerUp)
   if (props.open) {
     void loadCitations()
-    safeShowModal(dialog)
   }
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onUnmounted(() => {
-  const dialog = dialogRef.value
-  if (!dialog) return
-  dialog.removeEventListener('pointerdown', handlePointerDown)
-  dialog.removeEventListener('pointerup', handlePointerUp)
 })
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="citations-dialog"
-    closedby="any"
-    aria-labelledby="citations-dialog-title"
-    @close="handleDialogClose"
+  <BioDialog
+    :open="open"
+    :title="t('citations.title')"
+    :subtitle="t('citations.subtitle')"
+    size="lg"
+    :body-padding="false"
+    @update:open="emit('update:open', $event)"
   >
-    <div class="citations-shell">
-      <header class="citations-header">
-        <div>
-          <h1 id="citations-dialog-title" class="citations-title">{{ t('citations.title') }}</h1>
-          <p class="citations-sub">{{ t('citations.subtitle') }}</p>
-        </div>
-        <button type="button" class="close-icon-btn" :aria-label="t('citations.close_aria')" @click="closeDialog">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
+    <div class="citations-toolbar">
+      <div class="module-tabs" role="tablist" :aria-label="t('citations.filter_aria')">
+        <button
+          v-for="mod in moduleOptions"
+          :key="mod.id"
+          type="button"
+          class="mod-tab"
+          :class="{ active: selectedModule === mod.id }"
+          @click="selectedModule = mod.id"
+        >
+          {{ mod.label }}
         </button>
-      </header>
-
-      <div class="citations-toolbar">
-        <div class="module-tabs" role="tablist" :aria-label="t('citations.filter_aria')">
-          <button
-            v-for="mod in moduleOptions"
-            :key="mod.id"
-            type="button"
-            class="mod-tab"
-            :class="{ active: selectedModule === mod.id }"
-            @click="selectedModule = mod.id"
-          >
-            {{ mod.label }}
-          </button>
-        </div>
-        <div class="export-btns">
-          <button type="button" class="btn-outline" :disabled="filteredCitations.length === 0" @click="copyAllPlain">
-            {{ t('citations.copy_plain_all', { count: filteredCitations.length }) }}
-          </button>
-          <button type="button" class="btn-primary" :disabled="filteredCitations.length === 0" @click="copyAllBibtex">
-            {{ t('citations.copy_bibtex_all') }}
-          </button>
-        </div>
       </div>
-
-      <div class="citations-body">
-        <div v-if="isLoading" class="state-hint">{{ t('citations.loading') }}</div>
-        <div v-else-if="filteredCitations.length === 0" class="state-hint">{{ t('citations.empty') }}</div>
-        <ul v-else class="citation-list">
-          <li v-for="item in filteredCitations" :key="item.id" class="citation-card">
-            <div class="cit-top">
-              <div class="cit-name-row">
-                <strong class="cit-name">{{ item.name }}</strong>
-                <span class="cit-badge">{{ item.module }}</span>
-                <span class="cit-year">{{ item.year }}</span>
-              </div>
-              <div class="cit-item-actions">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  @click="copyText(formatPlainReference(item), t('citations.copied_item_plain', { name: item.name }))"
-                >
-                  {{ t('citations.btn_cite') }}
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  @click="copyText(formatBibtexEntry(item), t('citations.copied_item_bibtex', { name: item.name }))"
-                >
-                  {{ t('citations.btn_bibtex') }}
-                </button>
-              </div>
-            </div>
-            <p class="cit-ref selectable">{{ formatPlainReference(item) }}</p>
-            <div class="cit-doi">
-              <span>DOI:</span>
-              <a :href="`https://doi.org/${item.doi}`" target="_blank" rel="noopener noreferrer">{{ item.doi }}</a>
-            </div>
-          </li>
-        </ul>
+      <div class="export-btns">
+        <button type="button" class="btn-outline" :disabled="filteredCitations.length === 0" @click="copyAllPlain">
+          {{ t('citations.copy_plain_all', { count: filteredCitations.length }) }}
+        </button>
+        <button type="button" class="btn-primary" :disabled="filteredCitations.length === 0" @click="copyAllBibtex">
+          {{ t('citations.copy_bibtex_all') }}
+        </button>
       </div>
     </div>
-  </dialog>
+
+    <div class="citations-body">
+      <div v-if="isLoading" class="state-hint">{{ t('citations.loading') }}</div>
+      <BioEmptyState v-else-if="filteredCitations.length === 0" :title="t('citations.empty')" compact icon="search" />
+      <ul v-else class="citation-list">
+        <li v-for="item in filteredCitations" :key="item.id" class="citation-card">
+          <div class="cit-top">
+            <div class="cit-name-row">
+              <strong class="cit-name">{{ item.name }}</strong>
+              <span class="cit-badge">{{ item.module }}</span>
+              <span class="cit-year">{{ item.year }}</span>
+            </div>
+            <div class="cit-item-actions">
+              <button
+                type="button"
+                class="mini-btn"
+                @click="copyText(formatPlainReference(item), t('citations.copied_item_plain', { name: item.name }))"
+              >
+                {{ t('citations.btn_cite') }}
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                @click="copyText(formatBibtexEntry(item), t('citations.copied_item_bibtex', { name: item.name }))"
+              >
+                {{ t('citations.btn_bibtex') }}
+              </button>
+            </div>
+          </div>
+          <p class="cit-ref selectable">{{ formatPlainReference(item) }}</p>
+          <div class="cit-doi">
+            <span>DOI:</span>
+            <a :href="`https://doi.org/${item.doi}`" target="_blank" rel="noopener noreferrer">{{ item.doi }}</a>
+          </div>
+        </li>
+      </ul>
+    </div>
+  </BioDialog>
 </template>
 
 <style scoped>
-.citations-dialog {
-  padding: 0;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
-  background: var(--bg-card);
-  color: var(--text-primary);
-  width: min(820px, calc(100vw - 32px));
-  max-height: 82vh;
-  margin: auto;
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-}
-
-.citations-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-.citations-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.45);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-.citations-shell {
-  display: flex;
-  flex-direction: column;
-  max-height: 82vh;
-}
-
-.citations-header {
-  padding: 18px 22px;
-  border-bottom: 1px solid var(--border-color);
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.citations-title {
-  font-size: 1.05rem;
-  font-weight: 700;
-  color: var(--text-primary);
-  margin: 0;
-}
-
-.citations-sub {
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  margin: 4px 0 0;
-}
-
-.close-icon-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
-  background: #f1f5f9;
-  color: var(--text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.close-icon-btn:hover {
-  background: #e2e8f0;
-  color: var(--text-primary);
-}
-
 .citations-toolbar {
   padding: 12px 22px;
   background: #f8fafc;

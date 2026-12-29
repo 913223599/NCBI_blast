@@ -5,7 +5,7 @@
  * Step 2: 拉取并预览差异、自动识别表头与列映射微调、增改冲突统计
  * Step 3: 冲突策略选择并事务写入本地库 + 落盘离线快照
  */
-import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
@@ -15,8 +15,14 @@ import type {
   SyncPreviewResponse,
 } from '../../../../../bridge/domains/biobankConnectors'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
+import {
+  BioDrawer,
+  BioEmptyState,
+  BioMetricStrip,
+  BioStatusBadge,
+  type BioMetricItem,
+} from '../../../../../components/ui'
 import { useAppStore } from '../../../../../stores/app'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { hasBridgeError } from '../composables/useConnectorsWorkspace'
 
 type TargetType = 'matching_assays' | 'strain_records'
@@ -91,7 +97,6 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
-const dialogRef = ref<HTMLDialogElement | null>(null)
 
 const currentStep = ref<1 | 2 | 3>(1)
 const targetType = ref<TargetType>('matching_assays')
@@ -155,13 +160,21 @@ function clearColumnMapping(): void {
   wideAssayType.value = 'spot'
 }
 
-function syncDialogVisibility(open: boolean): void {
-  if (open) {
-    safeShowModal(dialogRef.value)
-  } else {
-    safeCloseDialog(dialogRef.value, 'cancel')
+const diffMetricItems = computed<BioMetricItem[]>(() => {
+  const items: BioMetricItem[] = [
+    { key: 'insert', label: '新增 (Insert)', value: diffCounts.insert, tone: 'green' },
+    { key: 'update', label: '更新 (Update)', value: diffCounts.update, tone: 'blue' },
+    { key: 'conflict', label: '冲突 (Conflict)', value: diffCounts.conflict, tone: 'amber' },
+    { key: 'skip', label: '跳过 (Skip)', value: diffCounts.skip, tone: 'slate' },
+  ]
+  if (targetType.value === 'strain_records' || diffCounts.deleted > 0 || diffCounts.missingProtected > 0) {
+    items.push({ key: 'deleted', label: '远端已删 (待清理)', value: diffCounts.deleted, tone: 'red' })
   }
-}
+  if (diffCounts.missingProtected > 0) {
+    items.push({ key: 'protected', label: '受保护保留', value: diffCounts.missingProtected, tone: 'amber' })
+  }
+  return items
+})
 
 async function loadSheets(forceRefresh = true): Promise<void> {
   if (!props.connector || isClipboardConnector.value) return
@@ -219,31 +232,13 @@ function initFromConnector(): void {
 
 watch(
   () => [props.open, props.connector?.id] as const,
-  async ([open]) => {
+  ([open]) => {
     if (open) {
       initFromConnector()
     }
-    await nextTick()
-    syncDialogVisibility(open)
   },
   { immediate: true }
 )
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
 
 function buildMappingPayload(): Record<string, unknown> | undefined {
   if (targetType.value === 'matching_assays' && layoutMode.value === 'wide_matrix') {
@@ -403,11 +398,11 @@ function actionLabel(action: DiffAction): string {
   return '跳过'
 }
 
-function actionChipClass(action: DiffAction): string {
-  if (action === 'insert') return 'ok'
+function actionStatusTone(action: DiffAction): string {
+  if (action === 'insert') return 'completed'
   if (action === 'update') return 'info'
-  if (action === 'conflict' || action === 'delete' || action === 'missing_protected') return 'warn'
-  return ''
+  if (action === 'conflict' || action === 'delete' || action === 'missing_protected') return 'warning'
+  return 'neutral'
 }
 
 function formatCell(value: unknown): string {
@@ -423,25 +418,16 @@ function handleDialogClose(): void {
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="sync-wizard-dialog"
-    closedby="any"
-    aria-labelledby="sync-wizard-title"
+  <BioDrawer
+    :open="Boolean(open && connector)"
+    side="right"
+    size="xl"
+    :title="connector ? `向导同步：${connector.name}` : '向导同步'"
+    subtitle="支持差异预检、长表/宽表转换与本地备份"
+    :body-padding="false"
     @close="handleDialogClose"
   >
     <div v-if="open && connector" class="wizard-shell">
-      <header class="wb-dialog-header">
-        <div>
-          <h3 id="sync-wizard-title" class="wizard-title">
-            向导同步：{{ connector.name }}
-          </h3>
-          <p class="wizard-subtitle">
-            支持差异预检、长表/宽表转换与本地备份
-          </p>
-        </div>
-        <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
-      </header>
 
       <div class="step-indicator-bar">
         <button
@@ -628,32 +614,7 @@ function handleDialogClose(): void {
             </div>
           </div>
 
-          <div class="wb-kpi-grid">
-            <div class="wb-kpi-card success">
-              <div class="kpi-label">新增 (Insert)</div>
-              <div class="kpi-value">{{ diffCounts.insert }}</div>
-            </div>
-            <div class="wb-kpi-card primary">
-              <div class="kpi-label">更新 (Update)</div>
-              <div class="kpi-value">{{ diffCounts.update }}</div>
-            </div>
-            <div class="wb-kpi-card">
-              <div class="kpi-label">冲突 (Conflict)</div>
-              <div class="kpi-value warn-text">{{ diffCounts.conflict }}</div>
-            </div>
-            <div class="wb-kpi-card">
-              <div class="kpi-label">跳过 (Skip)</div>
-              <div class="kpi-value">{{ diffCounts.skip }}</div>
-            </div>
-            <div v-if="targetType === 'strain_records' || diffCounts.deleted > 0 || diffCounts.missingProtected > 0" class="wb-kpi-card">
-              <div class="kpi-label">远端已删 (待清理)</div>
-              <div class="kpi-value warn-text">{{ diffCounts.deleted }}</div>
-            </div>
-            <div v-if="diffCounts.missingProtected > 0" class="wb-kpi-card">
-              <div class="kpi-label">受保护保留</div>
-              <div class="kpi-value warn-text">{{ diffCounts.missingProtected }}</div>
-            </div>
-          </div>
+          <BioMetricStrip :items="diffMetricItems" compact />
 
           <div v-if="cleanedStats" class="cleaned-summary-bar wb-surface-muted" data-testid="sync-cleaned-summary">
             <div class="cleaned-metrics">
@@ -668,9 +629,13 @@ function handleDialogClose(): void {
             </ul>
           </div>
 
-          <div v-if="previewRows.length === 0" class="empty-preview">
-            未解析出可入库的数据行，请检查工作表内容、粘贴文本或列映射。
-          </div>
+          <BioEmptyState
+            v-if="previewRows.length === 0"
+            title="未解析出可入库的数据行"
+            description="请检查工作表内容、粘贴文本或列映射。"
+            compact
+            icon="search"
+          />
 
           <div v-else class="preview-table-wrap">
             <table class="preview-table">
@@ -700,9 +665,11 @@ function handleDialogClose(): void {
               <tbody>
                 <tr v-for="(item, idx) in previewRows.slice(0, 50)" :key="`${item.keyLabel}-${idx}`">
                   <td>
-                    <span class="wb-chip" :class="actionChipClass(item.action)">
-                      {{ actionLabel(item.action) }}
-                    </span>
+                    <BioStatusBadge
+                      :status="actionStatusTone(item.action)"
+                      :label="actionLabel(item.action)"
+                      size="xs"
+                    />
                   </td>
                   <template v-if="targetType === 'matching_assays'">
                     <td>{{ formatCell(item.data.phage_name) }}</td>
@@ -759,43 +726,14 @@ function handleDialogClose(): void {
         </section>
       </div>
     </div>
-  </dialog>
+  </BioDrawer>
 </template>
 
 <style scoped>
-.sync-wizard-dialog {
-  margin: auto 0 auto auto;
-  padding: 0;
-  border: none;
-  border-left: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #0f172a;
-  width: min(920px, 95vw);
-  height: 100vh;
-  max-height: 100vh;
-  box-shadow: -12px 0 36px rgba(15, 23, 42, 0.16);
-}
-
-.sync-wizard-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.45);
-}
-
 .wizard-shell {
   display: flex;
   flex-direction: column;
   height: 100%;
-}
-
-.wizard-title {
-  margin: 0;
-  font-size: 1.02rem;
-  font-weight: 700;
-}
-
-.wizard-subtitle {
-  margin: 4px 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
 }
 
 .step-indicator-bar {

@@ -3,13 +3,13 @@
  * EntityResolveModal - 自动实体匹配与逻辑建档确认弹窗
  * 基于原生 <dialog> 呈现，无冗余 ARIA 属性；支持勾选未建档噬菌体/宿主一键逻辑入库。
  */
-import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   AutoCreateEntityInput,
   ResolveEntitiesResponse,
   UnresolvedEntity,
 } from '../../../../../bridge/domains/biobankMatching'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
+import { BioDialog, BioEmptyState } from '../../../../../components/ui'
 
 interface Props {
   open: boolean
@@ -34,7 +34,6 @@ interface NormalizedUnresolvedRow {
   assayCount: number
 }
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const selectedKeys = ref<string[]>([])
 
 function normalizeUnresolvedItem(
@@ -80,35 +79,13 @@ const allRows = computed<NormalizedUnresolvedRow[]>(() => [
 
 watch(
   () => [props.open, props.resolveResult] as const,
-  async ([isOpen]) => {
+  ([isOpen]) => {
     if (isOpen) {
       selectedKeys.value = allRows.value.map((r) => r.key)
-    }
-    await nextTick()
-    if (isOpen) {
-      safeShowModal(dialogRef.value)
-    } else {
-      safeCloseDialog(dialogRef.value)
     }
   },
   { immediate: true }
 )
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
 
 function handleDialogClose(): void {
   if (props.open) {
@@ -139,40 +116,29 @@ function submitSelected(): void {
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="resolve-dialog"
-    data-testid="entity-resolve-modal"
+  <BioDialog
+    :open="open"
+    title="实体自动匹配与补录档案"
+    subtitle="已按样本编码、Accession 与名称自动匹配，请确认需要补录档案的实体。"
+    size="md"
+    dialog-test-id="entity-resolve-modal"
+    close-test-id="close-resolve-modal-btn"
     @close="handleDialogClose"
   >
-    <div v-if="open" class="resolve-dialog-shell">
-      <div class="wb-dialog-header">
-        <div>
-          <h3 class="dialog-title">实体自动匹配与补录档案</h3>
-          <p class="dialog-subtitle">
-            已按样本编码、Accession 与名称自动匹配，请确认需要补录档案的实体。
-          </p>
-        </div>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="close-resolve-modal-btn"
-          @click="emit('close')"
-        >
-          关闭
-        </button>
+    <div class="resolve-body">
+      <div class="wb-surface-muted summary-banner">
+        <span>自动匹配并回填关联：</span>
+        <strong>{{ resolveResult?.auto_linked_count ?? 0 }}</strong>
+        <span>条测定记录</span>
       </div>
 
-      <div class="wb-dialog-body resolve-body">
-        <div class="wb-surface-muted summary-banner">
-          <span>自动匹配并回填关联：</span>
-          <strong>{{ resolveResult?.auto_linked_count ?? 0 }}</strong>
-          <span>条测定记录</span>
-        </div>
-
-        <div v-if="allRows.length === 0" class="wb-surface-muted empty-resolve">
-          所有噬菌体与宿主菌均已关联至菌毒种档案库，无待补录实体。
-        </div>
+      <BioEmptyState
+        v-if="allRows.length === 0"
+        title="无待补录实体"
+        description="所有噬菌体与宿主菌均已关联至菌毒种档案库。"
+        compact
+        icon="inbox"
+      />
 
         <template v-else>
           <div v-if="unresolvedPhages.length > 0" class="entity-section">
@@ -211,58 +177,25 @@ function submitSelected(): void {
             </ul>
           </div>
         </template>
-      </div>
-
-      <div class="dialog-footer">
-        <button type="button" class="wb-btn-outline" @click="emit('close')">取消</button>
-        <button
-          v-if="allRows.length > 0"
-          type="button"
-          class="wb-btn-primary"
-          data-testid="auto-create-entities-btn"
-          :disabled="resolving || selectedKeys.length === 0"
-          @click="submitSelected"
-        >
-          {{ resolving ? '补录中...' : `补录并关联 (${selectedKeys.length})` }}
-        </button>
-      </div>
     </div>
-  </dialog>
+
+    <template #footer>
+      <button type="button" class="wb-btn-outline" @click="emit('close')">取消</button>
+      <button
+        v-if="allRows.length > 0"
+        type="button"
+        class="wb-btn-primary"
+        data-testid="auto-create-entities-btn"
+        :disabled="resolving || selectedKeys.length === 0"
+        @click="submitSelected"
+      >
+        {{ resolving ? '补录中...' : `补录并关联 (${selectedKeys.length})` }}
+      </button>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.resolve-dialog {
-  border: none;
-  border-radius: 12px;
-  padding: 0;
-  width: min(640px, 92vw);
-  max-height: 85vh;
-  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
-}
-
-.resolve-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.45);
-}
-
-.resolve-dialog-shell {
-  display: flex;
-  flex-direction: column;
-  max-height: 85vh;
-  background: #ffffff;
-}
-
-.dialog-title {
-  margin: 0;
-  font-size: 1rem;
-  color: #0f172a;
-}
-
-.dialog-subtitle {
-  margin: 4px 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
-}
-
 .resolve-body {
   display: flex;
   flex-direction: column;

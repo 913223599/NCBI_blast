@@ -3,8 +3,8 @@
  * SangonMailConfigModal - 生工 16S 原地邮箱配置弹窗（原生 <dialog>）
  * 支持在当前页直接配置收件/发件邮箱账号、服务器端口与授权码，无需跳转至其他模块。
  */
-import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue'
-import { safeCloseDialog, safeShowModal } from '../../../utils/dialogHelper'
+import { computed, ref, watch } from 'vue'
+import { BioAlertBanner, BioDialog, BioStatusBadge } from '../../../components/ui'
 
 export interface SangonMailConfigSnapshot {
   imap_server: string
@@ -54,9 +54,6 @@ const emit = defineEmits<{
   (e: 'save', payload: SangonMailConfigSubmitPayload): void
 }>()
 
-const titleId = `sangon-mail-config-title-${useId()}`
-const dialogRef = ref<HTMLDialogElement | null>(null)
-
 const imapServer = ref('imap.qq.com')
 const imapPort = ref(993)
 const account = ref('')
@@ -68,8 +65,6 @@ const smtpDisplayName = ref('元昇生物注释服务')
 const replyTo = ref('')
 const smtpAuthCode = ref('')
 const validationError = ref('')
-
-let pressedOutside = false
 
 const smtpSummaryText = computed(() => {
   const effectiveAccount = smtpAccount.value.trim() || account.value.trim()
@@ -108,55 +103,17 @@ function applyProviderPreset(provider: 'qq' | '163'): void {
   smtpPort.value = 465
 }
 
-function syncDialogVisibility(open: boolean): void {
-  const dlg = dialogRef.value
-  if (!dlg) return
-  if (open) {
-    hydrateForm()
-    safeShowModal(dlg)
-  } else {
-    safeCloseDialog(dlg)
-  }
-}
-
 watch(
   () => props.visible,
   (open) => {
-    syncDialogVisibility(open)
-  }
+    if (open) {
+      hydrateForm()
+    }
+  },
+  { immediate: true }
 )
 
-function isOutsideDialog(ev: PointerEvent, dlg: HTMLDialogElement): boolean {
-  const rect = dlg.getBoundingClientRect()
-  return ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom
-}
-
-function handlePointerDown(ev: PointerEvent): void {
-  if ('closedBy' in HTMLDialogElement.prototype) return
-  const dlg = dialogRef.value
-  pressedOutside = dlg ? isOutsideDialog(ev, dlg) : false
-}
-
-function handlePointerUp(ev: PointerEvent): void {
-  if ('closedBy' in HTMLDialogElement.prototype) return
-  const dlg = dialogRef.value
-  if (dlg && pressedOutside && isOutsideDialog(ev, dlg)) {
-    requestClose()
-  }
-  pressedOutside = false
-}
-
-function handleNativeClose(): void {
-  if (dialogRef.value) {
-    dialogRef.value.returnValue = ''
-  }
-  if (props.visible) {
-    emit('close')
-  }
-}
-
 function requestClose(): void {
-  safeCloseDialog(dialogRef.value)
   if (props.visible) {
     emit('close')
   }
@@ -194,48 +151,24 @@ function handleSubmit(): void {
     smtp_auth_code: nextSmtpCode ? nextSmtpCode : null,
   })
 }
-
-onMounted(() => {
-  if (props.visible) {
-    syncDialogVisibility(true)
-  }
-})
-
-onUnmounted(() => {
-  safeCloseDialog(dialogRef.value)
-})
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="mail-config-dialog"
-    closedby="any"
-    :aria-labelledby="titleId"
-    @close="handleNativeClose"
-    @pointerdown="handlePointerDown"
-    @pointerup="handlePointerUp"
+  <BioDialog
+    :open="visible"
+    title="邮箱配置"
+    subtitle="配置后立即用于本页「检查新订单」与结果邮件发送，与全站邮件配置共享保存。"
+    size="md"
+    dialog-class="mail-config-dialog"
+    mount-when-closed
+    :teleport="false"
+    :body-padding="false"
+    @close="requestClose"
   >
-    <div class="dialog-shell">
-      <div class="dialog-header">
-        <div>
-          <h1 :id="titleId" class="dialog-title">邮箱配置</h1>
-          <p class="dialog-subtitle">配置后立即用于本页「检查新订单」与结果邮件发送，与全站邮件配置共享保存。</p>
-        </div>
-        <button
-          type="button"
-          class="close-btn"
-          aria-label="关闭邮箱配置弹窗"
-          @click="requestClose"
-        >
-          &times;
-        </button>
-      </div>
-
-      <form class="dialog-form" @submit.prevent="handleSubmit">
-        <div class="dialog-body">
-          <div v-if="hintText" class="hint-banner">{{ hintText }}</div>
-          <div v-if="validationError" class="error-banner">{{ validationError }}</div>
+    <form class="dialog-form" @submit.prevent="handleSubmit">
+      <div class="dialog-body">
+        <BioAlertBanner v-if="hintText" tone="warning" :message="hintText" compact />
+        <BioAlertBanner v-if="validationError" tone="error" :message="validationError" compact />
 
           <div class="section-head">
             <span class="section-title">收件邮箱（检查生工新订单）</span>
@@ -262,9 +195,11 @@ onUnmounted(() => {
             <label class="field-label full-span">
               <span class="label-row">
                 <span>邮箱授权码（IMAP）</span>
-                <span :class="['status-pill', auth.imap_ready ? 'ok' : 'warn']">
-                  {{ auth.imap_ready ? `已保存 (${auth.imap_masked})` : '未配置' }}
-                </span>
+                <BioStatusBadge
+                  :status="auth.imap_ready ? 'completed' : 'warning'"
+                  :label="auth.imap_ready ? `已保存 (${auth.imap_masked})` : '未配置'"
+                  size="xs"
+                />
               </span>
               <input
                 v-model="imapAuthCode"
@@ -366,15 +301,17 @@ onUnmounted(() => {
               <label class="field-label full-span">
                 <span class="label-row">
                   <span>独立发件授权码（SMTP，可选）</span>
-                  <span :class="['status-pill', auth.smtp_ready ? 'ok' : 'muted']">
-                    {{
+                  <BioStatusBadge
+                    :status="auth.smtp_ready ? 'completed' : 'neutral'"
+                    :label="
                       auth.smtp_separate
                         ? `独立配置 (${auth.smtp_masked})`
                         : auth.smtp_ready
                           ? '复用收件授权码'
                           : '未配置'
-                    }}
-                  </span>
+                    "
+                    size="xs"
+                  />
                 </span>
                 <input
                   v-model="smtpAuthCode"
@@ -400,82 +337,10 @@ onUnmounted(() => {
           </button>
         </div>
       </form>
-    </div>
-  </dialog>
+  </BioDialog>
 </template>
 
 <style scoped>
-.mail-config-dialog {
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  width: min(560px, calc(100vw - 32px));
-  max-height: calc(100vh - 48px);
-  background: #ffffff;
-  color: #1e293b;
-  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.24);
-  overflow: hidden;
-}
-
-.mail-config-dialog[open] {
-  display: flex;
-  flex-direction: column;
-}
-
-.mail-config-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-.mail-config-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.45);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-.dialog-shell {
-  display: flex;
-  flex-direction: column;
-  max-height: calc(100vh - 48px);
-}
-
-.dialog-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px 20px 12px;
-  border-bottom: 1px solid #e2e8f0;
-}
-
-.dialog-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.dialog-subtitle {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: #64748b;
-}
-
-.close-btn {
-  border: none;
-  background: transparent;
-  font-size: 20px;
-  line-height: 1;
-  color: #64748b;
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 6px;
-}
-
-.close-btn:hover {
-  background: #f1f5f9;
-  color: #0f172a;
-}
-
 .dialog-form {
   display: flex;
   flex-direction: column;

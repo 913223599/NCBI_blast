@@ -17,7 +17,7 @@ import type { LabelInfoPatchFields } from '../../bridge/domains/biobankPreservat
 import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
 import { isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
-import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
+import { BioAlertBanner, BioDialog } from '../ui'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { formatTiterScientific } from '../../utils/titerFormat'
 import { createLogger } from '../../utils/logger'
@@ -52,7 +52,6 @@ try {
   router = undefined
 }
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const leftCanvasRef = ref<HTMLCanvasElement | null>(null)
 const rightCanvasRef = ref<HTMLCanvasElement | null>(null)
 
@@ -338,10 +337,7 @@ watch(
   async (open) => {
     await nextTick()
     if (open) {
-      safeShowModal(dialogRef.value)
       await initModalData()
-    } else {
-      safeCloseDialog(dialogRef.value, 'cancel')
     }
   },
   { immediate: true }
@@ -626,15 +622,14 @@ async function handleConfirmPrint(): Promise<void> {
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="label-quick-dialog"
-    closedby="any"
-    aria-labelledby="label-quick-modal-title"
+  <BioDialog
+    :open="strainStore.labelPrintQuickModalOpen"
+    size="xl"
+    :show-close-button="false"
     @close="strainStore.closeLabelPrintModal()"
   >
-    <div v-if="strainStore.labelPrintQuickModalOpen" class="modal-shell">
-      <header class="wb-dialog-header">
+    <template #header>
+      <div class="label-quick-header-row">
         <div>
           <h3 id="label-quick-modal-title" class="modal-title">
             斑马标签打印确认 · {{ strainStore.labelPrintContext?.title || '冻存管标签' }}
@@ -662,9 +657,10 @@ async function handleConfirmPrint(): Promise<void> {
             关闭
           </button>
         </div>
-      </header>
+      </div>
+    </template>
 
-      <div class="wb-dialog-body modal-body">
+    <div class="modal-body">
         <div class="controls-grid wb-surface-muted">
           <div class="ctrl-item">
             <label for="qp-printer">目标打印机</label>
@@ -954,12 +950,16 @@ async function handleConfirmPrint(): Promise<void> {
           </table>
         </div>
 
-        <div v-if="lastResultMsg" class="result-banner" :class="lastResultMsg.ok ? 'ok' : 'err'">
-          {{ lastResultMsg.text }}
-        </div>
-      </div>
+        <BioAlertBanner
+          v-if="lastResultMsg"
+          :tone="lastResultMsg.ok ? 'success' : 'error'"
+          :message="lastResultMsg.text"
+          compact
+        />
+    </div>
 
-      <footer class="wb-dialog-footer modal-footer">
+    <template #footer>
+      <div class="modal-footer-row">
         <span class="footer-note">
           203 DPI 高保真 ^GFA 光栅化输出 · 兼容 Zebra GT820 与离线仿真模式
         </span>
@@ -977,30 +977,25 @@ async function handleConfirmPrint(): Promise<void> {
             {{ printing ? '正在下发打印任务...' : `确认打印 (${expandedRecords.length} 张)` }}
           </button>
         </div>
-      </footer>
-    </div>
-  </dialog>
+      </div>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.label-quick-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  width: min(960px, 94vw);
-  max-height: 90vh;
-  background: #ffffff;
-  color: #0f172a;
-  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.24);
-}
-.label-quick-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.5);
-}
-.modal-shell {
+.label-quick-header-row {
   display: flex;
-  flex-direction: column;
-  max-height: 90vh;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+}
+.modal-footer-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
 }
 .modal-title {
   margin: 0;

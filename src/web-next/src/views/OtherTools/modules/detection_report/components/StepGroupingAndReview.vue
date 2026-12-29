@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
+import { BioAlertBanner, BioDialog, BioMetricStrip, type BioMetricItem } from '../../../../../components/ui'
 import {
   applyCopyAbove,
   planCopyAbove,
@@ -51,7 +51,6 @@ const lastUndo = ref<UndoEntry | null>(null)
 const quickNotice = ref('')
 
 const reviewBodyRef = ref<HTMLElement | null>(null)
-const adviceDialogRef = ref<HTMLDialogElement | null>(null)
 const selectedRowIds = ref<string[]>([])
 const mergeTargetName = ref('')
 const mergeScope = ref('')
@@ -131,13 +130,9 @@ const selectedAdvice = computed(() => {
 
 function openAdviceDetail(rowId: string): void {
   activeLatinDetail.value = rowId
-  void nextTick(() => {
-    if (adviceDialogRef.value) safeShowModal(adviceDialogRef.value)
-  })
 }
 
 function closeAdviceDetail(): void {
-  if (adviceDialogRef.value) safeCloseDialog(adviceDialogRef.value)
   activeLatinDetail.value = null
 }
 
@@ -471,28 +466,30 @@ function handleKeydown(ev: KeyboardEvent): void {
 const pendingTaxonNames = computed(() =>
   (props.snapshot.stats?.name_catalog || []).filter((x) => x.pending)
 )
+
+const reviewKpis = computed<BioMetricItem[]>(() => {
+  const st = props.snapshot.stats
+  if (!st) return []
+  return [
+    { label: '总记录数', value: st.total },
+    { label: '纳入样本记录', value: st.included },
+    {
+      label: '已复核记录',
+      value: `${st.reviewed} / ${st.included}`,
+      tone: st.reviewed >= st.included && st.included > 0 ? 'green' : 'blue',
+    },
+    {
+      label: '质量提示项',
+      value: st.review_flags,
+      tone: st.review_flags > 0 ? 'amber' : 'green',
+    },
+  ]
+})
 </script>
 
 <template>
   <div v-if="snapshot.project && snapshot.stats" class="dr-root">
-    <div class="dr-kpi-strip" aria-label="项目复核概览">
-      <div class="dr-kpi-card">
-        <span class="dr-kpi-label">总记录数</span>
-        <span class="dr-kpi-value">{{ snapshot.stats.total }}</span>
-      </div>
-      <div class="dr-kpi-card">
-        <span class="dr-kpi-label">纳入样本记录</span>
-        <span class="dr-kpi-value">{{ snapshot.stats.included }}</span>
-      </div>
-      <div class="dr-kpi-card" :class="snapshot.stats.reviewed >= snapshot.stats.included && snapshot.stats.included > 0 ? 'ok' : ''">
-        <span class="dr-kpi-label">已复核记录</span>
-        <span class="dr-kpi-value">{{ snapshot.stats.reviewed }} / {{ snapshot.stats.included }}</span>
-      </div>
-      <div class="dr-kpi-card" :class="snapshot.stats.review_flags > 0 ? 'warn' : 'ok'">
-        <span class="dr-kpi-label">质量提示项</span>
-        <span class="dr-kpi-value">{{ snapshot.stats.review_flags }}</span>
-      </div>
-    </div>
+    <BioMetricStrip :items="reviewKpis" :columns="4" aria-label="项目复核概览" />
 
     <div class="dr-kb-bar" data-testid="pathogen-sync-bar">
       <span>
@@ -518,13 +515,14 @@ const pendingTaxonNames = computed(() =>
       </div>
     </div>
 
-    <div v-if="quickNotice" class="dr-banner info" style="display: flex; justify-content: space-between; align-items: center; gap: 10px">
-      <span>{{ quickNotice }}</span>
-      <div class="dr-bar-right">
-        <button v-if="lastUndo" type="button" class="dr-btn sm" @click="handleUndoCopy">撤销</button>
-        <button type="button" class="dr-btn sm" @click="quickNotice = ''">关闭</button>
-      </div>
-    </div>
+    <BioAlertBanner v-if="quickNotice" tone="info" :message="quickNotice">
+      <template #actions>
+        <div class="dr-bar-right">
+          <button v-if="lastUndo" type="button" class="dr-btn sm" @click="handleUndoCopy">撤销</button>
+          <button type="button" class="dr-btn sm" @click="quickNotice = ''">关闭</button>
+        </div>
+      </template>
+    </BioAlertBanner>
 
     <section class="dr-panel" aria-labelledby="dr-group-heading">
       <div class="dr-section-head">
@@ -915,15 +913,15 @@ const pendingTaxonNames = computed(() =>
 
     </section>
 
-    <dialog
-      ref="adviceDialogRef"
-      class="dr-dialog dr-advice-dialog"
-      closedby="any"
-      aria-labelledby="dr-advice-title"
-      data-testid="advice-detail-dialog"
-      @close="activeLatinDetail = null"
+    <BioDialog
+      :open="Boolean(selectedAdvice)"
+      size="md"
+      title-id="dr-advice-title"
+      dialog-class="dr-dialog dr-advice-dialog"
+      dialog-test-id="advice-detail-dialog"
+      @close="closeAdviceDetail"
     >
-      <div class="dr-dialog-header dr-bar-between">
+      <template #header>
         <div v-if="selectedAdvice">
           <h4 id="dr-advice-title">
             {{ speciesMap[selectedAdvice.row.latin] || selectedAdvice.row.species || '未匹配' }}
@@ -934,9 +932,9 @@ const pendingTaxonNames = computed(() =>
           </p>
         </div>
         <h4 v-else id="dr-advice-title">病原库关联依据</h4>
-      </div>
+      </template>
 
-      <div v-if="selectedAdvice" class="dr-dialog-body dr-advice-detail-list">
+      <div v-if="selectedAdvice" class="dr-advice-detail-list">
         <template v-if="selectedAdvice.advice">
           <p class="dr-advice-line"><strong>关联结论：</strong>{{ selectedAdvice.advice.association }}（{{ selectedAdvice.advice.host_context }}）</p>
           <p class="dr-advice-line"><strong>建议标签：</strong>{{ selectedAdvice.advice.suggested_tag }} · <strong>关注优先级：</strong>{{ selectedAdvice.advice.priority }}</p>
@@ -959,7 +957,7 @@ const pendingTaxonNames = computed(() =>
         <p v-else class="dr-advice-line" style="color: #64748b">当前记录暂无病原库关联依据。</p>
       </div>
 
-      <div v-if="selectedAdvice" class="dr-dialog-footer">
+      <template v-if="selectedAdvice" #footer>
         <button
           v-if="selectedAdvice.advice"
           type="button"
@@ -977,7 +975,7 @@ const pendingTaxonNames = computed(() =>
           维护该菌宿主资料
         </button>
         <button type="button" class="dr-btn" @click="closeAdviceDetail">关闭</button>
-      </div>
-    </dialog>
+      </template>
+    </BioDialog>
   </div>
 </template>

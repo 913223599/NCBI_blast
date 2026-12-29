@@ -3,9 +3,9 @@
  * ConnectorsModule - 在线文档与数据插件子工作台主入口
  * 集成数据源连接器配置、向导式差异同步、能力插件市场与本地离线快照回看。
  */
-import { computed, getCurrentInstance, nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, getCurrentInstance, onMounted } from 'vue'
+import { BioDialog, BioEmptyState, BioTabs, type BioTabItem } from '../../../../components/ui'
 import { useI18n } from '../../../../locales'
-import { safeCloseDialog, safeShowModal } from '../../../../utils/dialogHelper'
 import ConnectorConfigModal from './components/ConnectorConfigModal.vue'
 import PluginCatalogPanel from './components/PluginCatalogPanel.vue'
 import SyncPreviewDrawer from './components/SyncPreviewDrawer.vue'
@@ -74,8 +74,6 @@ const {
   deleteSyncRun,
   cleanupSyncRuns,
 } = useConnectorsWorkspace()
-
-const snapshotDialogRef = ref<HTMLDialogElement | null>(null)
 
 const pluginNameMap = computed(() => {
   const map = new Map<string, string>()
@@ -186,23 +184,6 @@ function handleAutoSyncIntervalChange(
   void saveConnectorAutoSync(conn, enabled, interval)
 }
 
-function syncSnapshotDialog(isOpen: boolean): void {
-  if (isOpen) {
-    safeShowModal(snapshotDialogRef.value)
-  } else {
-    safeCloseDialog(snapshotDialogRef.value, 'cancel')
-  }
-}
-
-watch(
-  () => Boolean(selectedSnapshot.value),
-  async (open) => {
-    await nextTick()
-    syncSnapshotDialog(open)
-  },
-  { immediate: true }
-)
-
 const currentInstance = getCurrentInstance()
 
 onMounted(async () => {
@@ -221,40 +202,33 @@ onMounted(async () => {
       void globalProps.$router.replace({ query: {} })
     }
   }
-  void nextTick(() => {
-    if (selectedSnapshot.value && !snapshotDialogRef.value?.open) {
-      safeShowModal(snapshotDialogRef.value)
-    }
-  })
 })
 
-onActivated(() => {
-  void nextTick(() => {
-    if (selectedSnapshot.value && !snapshotDialogRef.value?.open) {
-      safeShowModal(snapshotDialogRef.value)
-    }
-  })
-})
+const connectorTabs = computed<BioTabItem[]>(() => [
+  { value: 'sources', label: t('strain.connectors.tab_sources'), testId: 'connectors-tab-sources' },
+  { value: 'plugins', label: t('strain.connectors.tab_plugins'), testId: 'connectors-tab-plugins' },
+  { value: 'snapshots', label: t('strain.connectors.tab_snapshots'), testId: 'connectors-tab-snapshots' },
+])
+
+function onSelectConnectorTab(val: string): void {
+  if (val === 'sources' || val === 'plugins' || val === 'snapshots') {
+    activeTab.value = val
+  }
+}
 </script>
 
 <template>
   <div class="connectors-workspace">
     <!-- 紧凑单行导航与操作栏（避免与工作台顶栏标题三重重复） -->
     <div class="wb-card connectors-toolbar">
-      <nav class="wb-tabs-bar toolbar-tabs" aria-label="连接器子工作台导航">
-        <button type="button" class="wb-tab-btn" :class="{ active: activeTab === 'sources' }"
-          data-testid="connectors-tab-sources" @click="activeTab = 'sources'">
-          {{ t('strain.connectors.tab_sources') }}
-        </button>
-        <button type="button" class="wb-tab-btn" :class="{ active: activeTab === 'plugins' }"
-          data-testid="connectors-tab-plugins" @click="activeTab = 'plugins'">
-          {{ t('strain.connectors.tab_plugins') }}
-        </button>
-        <button type="button" class="wb-tab-btn" :class="{ active: activeTab === 'snapshots' }"
-          data-testid="connectors-tab-snapshots" @click="activeTab = 'snapshots'">
-          {{ t('strain.connectors.tab_snapshots') }}
-        </button>
-      </nav>
+      <div class="toolbar-tabs">
+        <BioTabs
+          :model-value="activeTab"
+          :items="connectorTabs"
+          aria-label="连接器子工作台导航"
+          @update:model-value="onSelectConnectorTab"
+        />
+      </div>
 
       <div class="top-bar-actions">
         <button type="button" class="wb-btn-primary" data-testid="connectors-new-btn" @click="openCreateConnector()">
@@ -477,8 +451,11 @@ onActivated(() => {
     <!-- Tab 3: 同步历史与本地快照 -->
     <section v-else class="tab-panel">
       <div v-if="syncRuns.length === 0" class="wb-card empty-state">
-        <h3>暂无同步记录</h3>
-        <p>完成任意连接器的向导同步后，系统会自动将原始数据归档至本地快照目录，便于离线追溯。</p>
+        <BioEmptyState
+          title="暂无同步记录"
+          description="完成任意连接器的向导同步后，系统会自动将原始数据归档至本地快照目录，便于离线追溯。"
+          icon="inbox"
+        />
       </div>
 
       <div v-else class="wb-card runs-card">
@@ -548,42 +525,39 @@ onActivated(() => {
     </section>
 
     <!-- 本地快照回看弹窗 -->
-    <dialog ref="snapshotDialogRef" class="snapshot-dialog" closedby="any" aria-labelledby="snapshot-modal-title"
-      @close="closeSnapshot">
-      <div v-if="selectedSnapshot" class="snapshot-shell">
-        <header class="wb-dialog-header">
-          <div>
-            <h3 id="snapshot-modal-title" class="snapshot-title">
-              离线同步快照预览 ({{ snapshotMeta.runId }})
-            </h3>
-            <p class="snapshot-meta">
-              来源: {{ snapshotMeta.sourceLabel }} · 时间: {{ formatTime(snapshotMeta.fetchedAt) }} · 路径: {{
-                snapshotMeta.relPath }}
-            </p>
-          </div>
-          <button type="button" class="wb-btn-outline" @click="closeSnapshot">关闭</button>
-        </header>
-        <div class="wb-dialog-body">
-          <div v-if="snapshotTable.headers.length === 0" class="empty-snapshot">
-            快照中没有可显示的表格数据。
-          </div>
-          <div v-else class="table-wrap">
-            <table class="runs-table">
-              <thead>
-                <tr>
-                  <th v-for="hdr in snapshotTable.headers" :key="hdr">{{ hdr }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(row, rIdx) in snapshotTable.rows" :key="rIdx">
-                  <td v-for="(cell, cIdx) in row" :key="cIdx">{{ cell || '-' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+    <BioDialog
+      :open="Boolean(selectedSnapshot)"
+      size="xl"
+      title-id="snapshot-modal-title"
+      :title="`离线同步快照预览 (${snapshotMeta.runId})`"
+      :subtitle="`来源: ${snapshotMeta.sourceLabel} · 时间: ${formatTime(snapshotMeta.fetchedAt)} · 路径: ${snapshotMeta.relPath}`"
+      dialog-class="snapshot-dialog"
+      @close="closeSnapshot"
+    >
+      <BioEmptyState
+        v-if="snapshotTable.headers.length === 0"
+        title="快照中没有可显示的表格数据"
+        :compact="true"
+        icon="inbox"
+      />
+      <div v-else class="table-wrap">
+        <table class="runs-table">
+          <thead>
+            <tr>
+              <th v-for="hdr in snapshotTable.headers" :key="hdr">{{ hdr }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, rIdx) in snapshotTable.rows" :key="rIdx">
+              <td v-for="(cell, cIdx) in row" :key="cIdx">{{ cell || '-' }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </dialog>
+      <template #footer>
+        <button type="button" class="wb-btn-outline" @click="closeSnapshot">关闭</button>
+      </template>
+    </BioDialog>
 
     <!-- 动态连接器配置弹窗 -->
     <ConnectorConfigModal :open="configModalOpen" :plugins="plugins" :connector="editingConnector"

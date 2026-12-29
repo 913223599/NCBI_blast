@@ -7,7 +7,7 @@
  * 3. 切换筛选或翻页均不重新连接 IMAP 邮箱，消除筛选副作用与等待延迟。
  */
 import { ref, computed, watch } from 'vue'
-import PaginationBar from './PaginationBar.vue'
+import { BioPagination } from '../../../components/ui'
 import type { ScannedMailItem, MailScanSummary, MailDedupStatus } from '../sangonTypes'
 
 type RecordFilterKey = 'all' | 'fresh' | 'existing' | 'non_sequencing' | 'history_skipped' | 'ignored'
@@ -230,7 +230,7 @@ defineExpose({
         </tbody>
       </table>
 
-      <PaginationBar
+      <BioPagination
         v-if="filteredMails.length > 0"
         v-model:page="page"
         v-model:page-size="pageSize"

@@ -5,6 +5,7 @@
  */
 import { ref, computed } from 'vue';
 import type { SampleDeconvResult, DiagnosisCategory } from '../types';
+import { BioPagination } from '../../../../../components/ui'
 import { createLogger } from '../../../../../utils/logger'
 const logger = createLogger('DeconvResultsTable')
 
@@ -88,11 +89,6 @@ const filteredSamples = computed(() => {
 // 分页与每页条数 (默认 50 条，充分展示所有样本)
 const pageSize = ref<number>(50);
 const currentPage = ref<number>(1);
-
-const totalPages = computed(() => {
-  if (pageSize.value <= 0) return 1;
-  return Math.ceil(filteredSamples.value.length / pageSize.value) || 1;
-});
 
 const paginatedSamples = computed(() => {
   if (pageSize.value <= 0) return filteredSamples.value;
@@ -350,30 +346,21 @@ async function copySeq(text: string) {
     </div>
 
     <!-- 表格底部工具栏与分页控制 -->
-    <div class="table-pagination-bar">
-      <div class="page-info">
+    <BioPagination
+      v-model:page="currentPage"
+      v-model:page-size="pageSize"
+      :total="filteredSamples.length"
+      :page-size-options="[15, 30, 50, 100, -1]"
+      :show-first-last="false"
+      :show-page-numbers="false"
+    >
+      <template #summary>
         共 <strong>{{ filteredSamples.length }}</strong> 项样本
         <span v-if="filteredSamples.length > 0">
           (当前显示 {{ Math.min(filteredSamples.length, (currentPage - 1) * (pageSize > 0 ? pageSize : 1) + 1) }} ~ {{ pageSize > 0 ? Math.min(filteredSamples.length, currentPage * pageSize) : filteredSamples.length }} 项)
         </span>
-      </div>
-      <div class="page-controls">
-        <span class="ctrl-label">每页行数:</span>
-        <select v-model.number="pageSize" class="page-size-select" @change="currentPage = 1">
-          <option :value="15">15 行</option>
-          <option :value="30">30 行</option>
-          <option :value="50">50 行 (推荐)</option>
-          <option :value="100">100 行</option>
-          <option :value="-1">全部展开显示</option>
-        </select>
-        
-        <div v-if="pageSize > 0 && totalPages > 1" class="page-nav">
-          <button type="button" :disabled="currentPage <= 1" @click="currentPage--" class="btn-page">上一页</button>
-          <span class="cur-page">{{ currentPage }} / {{ totalPages }}</span>
-          <button type="button" :disabled="currentPage >= totalPages" @click="currentPage++" class="btn-page">下一页</button>
-        </div>
-      </div>
-    </div>
+      </template>
+    </BioPagination>
 
     <!-- 复制成功提示浮层 -->
     <div v-if="copySuccess" class="toast-notice">序列已复制到剪贴板</div>

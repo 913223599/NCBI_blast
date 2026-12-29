@@ -3,9 +3,8 @@
  * MoveBoxesModal - 物理冻存盒挪盒与互换位置弹窗
  * 支持单盒/多盒从原架层抽屉取出，迁移或互换至同冰箱/跨冰箱指定空槽位，严格保留逻辑编号。
  */
-import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import type { BoxLocationRef } from '../../bridge/domains/biobankPreservation'
-import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
+import { BioAlertBanner, BioDialog, BioEmptyState, BioStatusBadge } from '../ui'
 import { useMoveBoxesModal } from './freezer/useMoveBoxesModal'
 
 const props = withDefaults(
@@ -23,8 +22,6 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'close'): void
 }>()
-
-const dialogRef = ref<HTMLDialogElement | null>(null)
 
 const {
   strain,
@@ -83,85 +80,24 @@ const {
   getInitialFreezerId: () => props.initialFreezerId,
   onClose: () => emit('close'),
 })
-
-function syncDialogVisibility(isOpen: boolean): void {
-  const dlg = dialogRef.value
-  if (!dlg) return
-  if (isOpen) {
-    safeShowModal(dlg)
-  } else {
-    safeCloseDialog(dlg)
-  }
-}
-
-function handleBackdropFallbackClick(event: MouseEvent): void {
-  const dlg = dialogRef.value
-  if (!dlg || event.target !== dlg) return
-  if (!('closedBy' in HTMLDialogElement.prototype)) {
-    emit('close')
-  }
-}
-
-function handleDialogCancel(event: Event): void {
-  event.preventDefault()
-  emit('close')
-}
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    void nextTick(() => {
-      syncDialogVisibility(isOpen)
-    })
-  },
-)
-
-onMounted(() => {
-  if (props.open) {
-    syncDialogVisibility(true)
-  }
-})
-
-onActivated(() => {
-  if (props.open) {
-    syncDialogVisibility(true)
-  }
-})
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="move-boxes-dialog"
-    closedby="any"
-    aria-labelledby="move-boxes-title"
-    data-testid="move-boxes-modal"
-    @cancel="handleDialogCancel"
-    @click="handleBackdropFallbackClick"
+  <BioDialog
+    :open="open"
+    title="冻存盒挪盒整理"
+    subtitle="支持单盒或批量多盒取出换位（可跨层/跨架/跨冰箱）；仅迁移物理槽位，保留菌株逻辑编号与孔位坐标。"
+    size="xl"
+    dialog-test-id="move-boxes-modal"
+    close-test-id="move-boxes-close-btn"
+    @close="emit('close')"
   >
-    <div class="move-dialog-card">
-      <header class="move-dialog-header">
-        <div>
-          <h3 id="move-boxes-title" class="move-dialog-title">冻存盒挪盒整理</h3>
-          <p class="move-dialog-subtitle">
-            支持单盒或批量多盒取出换位（可跨层/跨架/跨冰箱）；仅迁移物理槽位，保留菌株逻辑编号与孔位坐标。
-          </p>
-        </div>
-        <button
-          type="button"
-          class="move-close-btn"
-          aria-label="关闭窗口"
-          data-testid="move-boxes-close-btn"
-          @click="emit('close')"
-        >
-          关闭
-        </button>
-      </header>
-
-      <div class="move-dialog-body">
-        <div v-if="strain.freezers.length === 0" class="move-empty-banner">
-          暂无物理冰箱拓扑，请先在保藏模块添加冰箱后再执行挪盒操作。
-        </div>
+    <div class="move-dialog-body">
+      <BioAlertBanner
+        v-if="strain.freezers.length === 0"
+        tone="warning"
+        message="暂无物理冰箱拓扑，请先在保藏模块添加冰箱后再执行挪盒操作。"
+      />
 
         <template v-else>
           <!-- 步骤 1：选择待挪出的源冻存盒 -->
@@ -306,9 +242,13 @@ onActivated(() => {
                 </span>
               </div>
 
-              <div v-if="filteredSourceBoxes.length === 0" class="empty-tip">
-                当前筛选条件下暂无符合要求的冻存盒；可取消“仅显示有样本实体盒”查看空盒位。
-              </div>
+              <BioEmptyState
+                v-if="filteredSourceBoxes.length === 0"
+                title="暂无符合条件的冻存盒"
+                description="可取消“仅显示有样本实体盒”查看空盒位。"
+                compact
+                icon="search"
+              />
             </div>
           </section>
 
@@ -521,48 +461,69 @@ onActivated(() => {
 
                     <td>
                       <template v-if="previewItemBySourceKey[src.key]">
-                        <span
+                        <BioStatusBadge
                           v-if="previewItemBySourceKey[src.key]!.conflict"
-                          class="status-tag err"
+                          status="failed"
+                          :label="previewItemBySourceKey[src.key]!.conflict_reason || '位置冲突'"
                           :title="previewItemBySourceKey[src.key]!.conflict_reason || ''"
-                        >
-                          {{ previewItemBySourceKey[src.key]!.conflict_reason || '位置冲突' }}
-                        </span>
-                        <span v-else-if="moveMode === 'swap'" class="status-tag swap">
-                          与 {{ previewItemBySourceKey[src.key]!.target_box_name }} 互换
-                        </span>
-                        <span v-else-if="src.kind === 'unplaced_new'" class="status-tag ok">
-                          就绪（写入目标空槽）
-                        </span>
-                        <span v-else class="status-tag ok">
-                          就绪（原槽复原为 {{ previewItemBySourceKey[src.key]!.source_reset_name || '空槽' }}）
-                        </span>
+                          size="xs"
+                        />
+                        <BioStatusBadge
+                          v-else-if="moveMode === 'swap'"
+                          status="warning"
+                          :label="`与 ${previewItemBySourceKey[src.key]!.target_box_name} 互换`"
+                          size="xs"
+                        />
+                        <BioStatusBadge
+                          v-else-if="src.kind === 'unplaced_new'"
+                          status="completed"
+                          label="就绪（写入目标空槽）"
+                          size="xs"
+                        />
+                        <BioStatusBadge
+                          v-else
+                          status="completed"
+                          :label="`就绪（原槽复原为 ${previewItemBySourceKey[src.key]!.source_reset_name || '空槽'}）`"
+                          size="xs"
+                        />
                       </template>
-                      <span v-else class="status-tag info">待校验</span>
+                      <BioStatusBadge v-else status="info" label="待校验" size="xs" />
                     </td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <div v-else class="empty-tip">
-              请先在上方勾选 1 个或多个需要挪出的冻存盒。
-            </div>
+            <BioEmptyState
+              v-else
+              title="请先在上方勾选 1 个或多个需要挪出的冻存盒"
+              compact
+              icon="inbox"
+            />
 
-            <div v-if="previewError" class="warn-box" data-testid="move-error-banner">
-              {{ previewError }}
-            </div>
+            <BioAlertBanner
+              v-if="previewError"
+              tone="error"
+              :message="previewError"
+              compact
+              data-testid="move-error-banner"
+            />
 
-            <div
+            <BioAlertBanner
               v-else-if="previewResult && previewResult.warnings && previewResult.warnings.length > 0"
-              class="warn-box"
+              tone="warning"
+              compact
               data-testid="move-warning-banner"
             >
               <div v-for="(warn, idx) in previewResult.warnings" :key="idx">{{ warn }}</div>
-            </div>
+            </BioAlertBanner>
 
-            <div v-else-if="previewResult && previewResult.can_commit" class="ok-summary-bar" data-testid="move-ready-summary">
-              预检通过：将{{ moveMode === 'swap' ? '互换' : '迁移' }} {{ previewResult.total_moved_boxes }} 盒（共 {{ previewResult.total_affected_records }} 株 / {{ previewResult.total_affected_tubes }} 管）。
-            </div>
+            <BioAlertBanner
+              v-else-if="previewResult && previewResult.can_commit"
+              tone="success"
+              compact
+              data-testid="move-ready-summary"
+              :message="`预检通过：将${moveMode === 'swap' ? '互换' : '迁移'} ${previewResult.total_moved_boxes} 盒（共 ${previewResult.total_affected_records} 株 / ${previewResult.total_affected_tubes} 管）。`"
+            />
 
             <!-- 提交完成结果卡 -->
             <div v-if="commitResult" class="commit-success-card" data-testid="move-commit-success">
@@ -582,92 +543,26 @@ onActivated(() => {
             </div>
           </section>
         </template>
-      </div>
-
-      <footer class="move-dialog-footer">
-        <button type="button" class="wb-btn-outline" @click="emit('close')">取消 / 关闭</button>
-        <button
-          v-if="!commitResult && strain.freezers.length > 0"
-          type="button"
-          class="wb-btn-primary"
-          data-testid="move-confirm-btn"
-          :disabled="!canConfirmMove"
-          @click="handleConfirmMove"
-        >
-          {{ committing ? '正在执行挪盒...' : moveMode === 'swap' ? '确认互换位置' : `确认挪盒 (${selectedSourceKeys.length})` }}
-        </button>
-      </footer>
     </div>
-  </dialog>
+
+    <template #footer>
+      <button type="button" class="wb-btn-outline" @click="emit('close')">取消 / 关闭</button>
+      <button
+        v-if="!commitResult && strain.freezers.length > 0"
+        type="button"
+        class="wb-btn-primary"
+        data-testid="move-confirm-btn"
+        :disabled="!canConfirmMove"
+        @click="handleConfirmMove"
+      >
+        {{ committing ? '正在执行挪盒...' : moveMode === 'swap' ? '确认互换位置' : `确认挪盒 (${selectedSourceKeys.length})` }}
+      </button>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.move-boxes-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  width: min(980px, 95vw);
-  max-height: 90vh;
-  background: #ffffff;
-  color: #0f172a;
-  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.22);
-}
-
-.move-boxes-dialog[open] {
-  display: flex;
-  flex-direction: column;
-}
-
-.move-boxes-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.5);
-  backdrop-filter: blur(2px);
-}
-
-.move-dialog-card {
-  display: flex;
-  flex-direction: column;
-  max-height: 90vh;
-  overflow: hidden;
-}
-
-.move-dialog-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 16px 20px;
-  border-bottom: 1px solid #e2e8f0;
-  background: #f8fafc;
-}
-
-.move-dialog-title {
-  margin: 0;
-  font-size: 1.05rem;
-  font-weight: 700;
-}
-
-.move-dialog-subtitle {
-  margin: 4px 0 0;
-  font-size: 0.8rem;
-  color: #64748b;
-}
-
-.move-close-btn {
-  padding: 6px 12px;
-  border-radius: 6px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #475569;
-  font-size: 0.8rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
 .move-dialog-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 16px;

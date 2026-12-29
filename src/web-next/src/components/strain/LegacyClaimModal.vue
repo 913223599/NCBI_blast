@@ -3,7 +3,7 @@
  * LegacyClaimModal - 属码架存量菌株一键认领至物理冰箱弹窗
  * 严格遵循原生 <dialog closedby="any"> 与 KeepAlive 安全挂载规范。
  */
-import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { getBridge } from '../../bridge'
 import type {
   ClaimLegacyCommitResponse,
@@ -13,7 +13,7 @@ import type {
 } from '../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
-import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
+import { BioAlertBanner, BioDialog, BioEmptyState, BioStatusBadge } from '../ui'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 
 const props = defineProps<{
@@ -27,7 +27,6 @@ const emit = defineEmits<{
 const strain = useStrainStore()
 const appStore = useAppStore()
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const selectedFreezerId = ref('')
 const selectedShelfId = ref('')
 const selectedCabinetId = ref('')
@@ -284,27 +283,9 @@ function handleGenusEnter(ev: KeyboardEvent): void {
   void runPreview()
 }
 
-function handleDialogClose(): void {
-  emit('close')
-}
-
-function handleBackdropClick(ev: MouseEvent): void {
-  if (!('closedBy' in HTMLDialogElement.prototype) && ev.target === dialogRef.value) {
-    emit('close')
-  }
-}
-
-function syncDialogVisibility(isOpen: boolean): void {
-  if (isOpen) {
-    safeShowModal(dialogRef.value)
-  } else {
-    safeCloseDialog(dialogRef.value, 'cancel')
-  }
-}
-
 watch(
   () => props.open,
-  async (val) => {
+  (val) => {
     if (val) {
       previewResult.value = null
       commitResult.value = null
@@ -312,53 +293,27 @@ watch(
       initDefaultSelections()
       void loadGenusRules()
     }
-    await nextTick()
-    syncDialogVisibility(val)
   },
   { immediate: true }
 )
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="legacy-claim-dialog"
-    closedby="any"
-    aria-labelledby="legacy-claim-title"
-    @close="handleDialogClose"
-    @click="handleBackdropClick"
+  <BioDialog
+    :open="open"
+    title="认领存量菌株至物理冰箱"
+    subtitle="将尚未绑定物理冰箱位置的在线/存量菌株按属码和逻辑盒号（如 HJBV-AA）批量绑定到指定冻存架。"
+    size="lg"
+    @close="emit('close')"
   >
-    <div v-if="open" class="claim-shell">
-      <header class="wb-dialog-header">
-        <div>
-          <h3 id="legacy-claim-title" class="claim-title">认领存量菌株至物理冰箱</h3>
-          <p class="claim-sub">
-            将尚未绑定物理冰箱位置的在线/存量菌株按属码和逻辑盒号（如 HJBV-AA）批量绑定到指定冻存架。
-          </p>
-        </div>
-        <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
-      </header>
-
-      <div class="wb-dialog-body claim-body">
-        <div v-if="strain.freezers.length === 0" class="empty-tip">
-          当前尚未配置物理冰箱，请先点击「添加冰箱」创建冰箱后再认领存量菌株。
-        </div>
+    <div class="claim-body">
+      <BioEmptyState
+        v-if="strain.freezers.length === 0"
+        title="尚未配置物理冰箱"
+        description="请先点击「添加冰箱」创建冰箱后再认领存量菌株。"
+        compact
+        icon="inbox"
+      />
 
         <template v-else>
           <div class="claim-form-grid">
@@ -489,9 +444,13 @@ onActivated(() => {
               </span>
             </div>
 
-            <div v-if="previewResult.warnings && previewResult.warnings.length > 0" class="warn-box">
+            <BioAlertBanner
+              v-if="previewResult.warnings && previewResult.warnings.length > 0"
+              tone="warning"
+              compact
+            >
               <div v-for="(warn, wIdx) in previewResult.warnings" :key="wIdx">{{ warn }}</div>
-            </div>
+            </BioAlertBanner>
 
             <div class="mapping-table-wrap">
               <table class="mapping-table" data-testid="claim-mapping-table">
@@ -517,11 +476,24 @@ onActivated(() => {
                     <td class="mono">{{ row.logical_box_code || '-' }}</td>
                     <td>{{ row.record_count }} 株 / {{ row.tube_count }} 孔</td>
                     <td>
-                      <span v-if="row.physical_conflict" class="status-tag err">
-                        {{ row.conflict_reason || `冲突 (${(row.conflict_slots || []).join(', ')})` }}
-                      </span>
-                      <span v-else-if="row.will_rename_box" class="status-tag ok">重命名并绑定</span>
-                      <span v-else class="status-tag info">保留绑定</span>
+                      <BioStatusBadge
+                        v-if="row.physical_conflict"
+                        status="failed"
+                        :label="row.conflict_reason || `冲突 (${(row.conflict_slots || []).join(', ')})`"
+                        size="xs"
+                      />
+                      <BioStatusBadge
+                        v-else-if="row.will_rename_box"
+                        status="completed"
+                        label="重命名并绑定"
+                        size="xs"
+                      />
+                      <BioStatusBadge
+                        v-else
+                        status="info"
+                        label="保留绑定"
+                        size="xs"
+                      />
                     </td>
                   </tr>
                   <tr v-if="!previewResult.box_mappings || previewResult.box_mappings.length === 0">
@@ -555,71 +527,25 @@ onActivated(() => {
             </div>
           </div>
         </template>
-      </div>
-
-      <footer class="wb-dialog-footer claim-footer">
-        <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
-        <button
-          v-if="!commitResult && strain.freezers.length > 0"
-          type="button"
-          class="wb-btn-primary"
-          :disabled="committing || loadingPreview || !previewResult || hasBlockingConflict"
-          data-testid="claim-confirm-btn"
-          @click="handleCommitClaim"
-        >
-          {{ committing ? '正在绑定至冰箱...' : '确认绑定至冰箱' }}
-        </button>
-      </footer>
     </div>
-  </dialog>
+
+    <template #footer>
+      <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
+      <button
+        v-if="!commitResult && strain.freezers.length > 0"
+        type="button"
+        class="wb-btn-primary"
+        :disabled="committing || loadingPreview || !previewResult || hasBlockingConflict"
+        data-testid="claim-confirm-btn"
+        @click="handleCommitClaim"
+      >
+        {{ committing ? '正在绑定至冰箱...' : '确认绑定至冰箱' }}
+      </button>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.legacy-claim-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  width: min(860px, 94vw);
-  max-height: 88vh;
-  background: #ffffff;
-  color: #0f172a;
-  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.22);
-}
-
-.legacy-claim-dialog[open] {
-  display: flex;
-  flex-direction: column;
-}
-
-.legacy-claim-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-.legacy-claim-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.5);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-.claim-shell {
-  display: flex;
-  flex-direction: column;
-  max-height: 88vh;
-}
-
-.claim-title {
-  margin: 0;
-  font-size: 1.02rem;
-  font-weight: 700;
-}
-
-.claim-sub {
-  margin: 4px 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
-}
-
 .claim-body {
   display: flex;
   flex-direction: column;

@@ -5,9 +5,9 @@
  * - 动态按需 import('3dmol')（独立 vendor-3dmol chunk，未打开时不加载）
  * - 支持：当前任务本地 .pdb/.cif、AlphaFold DB (UniProt ID)、RCSB PDB (4位ID)、本地文件上传、离线示例结构
  */
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { BioAlertBanner, BioDialog, BioEmptyState } from '../../../../../components/ui'
 import { useI18n } from '../../../../../locales'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import {
   DEMO_HELIX_PDB,
@@ -37,7 +37,6 @@ const emit = defineEmits<{
   (e: 'update:open', value: boolean): void
 }>()
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const canvasHostRef = ref<HTMLDivElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
@@ -105,7 +104,6 @@ interface ThreeDMolLib {
 let viewerInstance: ThreeDMolViewerInstance | null = null
 let cached3Dmol: ThreeDMolLib | null = null
 let currentContent = ''
-let pressedOutside = false
 
 const { t } = useI18n()
 
@@ -388,41 +386,7 @@ function exportPngSnapshot(): void {
   document.body.removeChild(link)
 }
 
-function isPointerOutsideDialog(e: PointerEvent, dialog: HTMLDialogElement): boolean {
-  const r = dialog.getBoundingClientRect()
-  return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
-}
-
-function onDialogPointerDown(e: PointerEvent): void {
-  const dialog = dialogRef.value
-  if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
-  pressedOutside = isPointerOutsideDialog(e, dialog)
-}
-
-function onDialogPointerUp(e: PointerEvent): void {
-  const dialog = dialogRef.value
-  if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
-  if (pressedOutside && isPointerOutsideDialog(e, dialog)) {
-    requestCloseDialog()
-  }
-  pressedOutside = false
-}
-
-function requestCloseDialog(): void {
-  const dialog = dialogRef.value
-  if (dialog && typeof dialog.close === 'function' && dialog.open) {
-    safeCloseDialog(dialog, 'close')
-  } else {
-    safeCloseDialog(dialog, 'close')
-    handleDialogClose()
-  }
-}
-
 function handleDialogClose(): void {
-  const dialog = dialogRef.value
-  if (dialog) {
-    dialog.returnValue = ''
-  }
   disposeViewer()
   if (props.open) {
     emit('update:open', false)
@@ -443,39 +407,20 @@ watch(
     const seq = ++modalLoadSeq
     await nextTick()
     if (seq !== modalLoadSeq) return
-    const dialog = dialogRef.value
-    if (!dialog) return
     if (isOpen) {
       errorMsg.value = ''
       highlightRangeInput.value = props.context?.defaultResidueRange || ''
-      safeShowModal(dialog)
       await loadTaskStructureList()
       if (seq !== modalLoadSeq || !props.open) return
       if (selectedTaskFile.value) {
         await handleLoadTaskFile()
       }
-    } else if (dialog.open || dialog.hasAttribute('open')) {
-      requestCloseDialog()
+    } else {
+      disposeViewer()
     }
   },
   { immediate: true }
 )
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
 
 onBeforeUnmount(() => {
   disposeViewer()
@@ -483,26 +428,17 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="protein-3d-dialog"
-    aria-labelledby="protein-3d-title"
-    closedby="any"
+  <BioDialog
+    :open="open"
+    :title="titleText"
+    :subtitle="subtitleText"
+    title-id="protein-3d-title"
+    mount-when-closed
+    size="full"
+    :body-padding="false"
+    dialog-class="protein-3d-dialog"
     @close="handleDialogClose"
-    @pointerdown="onDialogPointerDown"
-    @pointerup="onDialogPointerUp"
   >
-    <header class="p3d-header">
-      <div class="p3d-title-wrap">
-        <h1 id="protein-3d-title" class="p3d-title">{{ titleText }}</h1>
-        <p class="p3d-subtitle">{{ subtitleText }}</p>
-      </div>
-      <form method="dialog">
-        <button type="submit" value="close" class="p3d-close-btn" aria-label="关闭 3D 结构检视窗">
-          {{ t('structure3d.close_btn') }}
-        </button>
-      </form>
-    </header>
 
     <!-- 1. 结构来源加载条 -->
     <section class="p3d-source-bar" aria-label="3D 结构数据源">
@@ -596,103 +532,47 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <div v-if="errorMsg" class="p3d-error-banner" role="alert">{{ errorMsg }}</div>
+    <BioAlertBanner v-if="errorMsg" tone="error" :message="errorMsg" compact style="margin: 8px 16px 0; width: auto;" />
 
     <!-- 3. WebGL 3D 视口 -->
     <div class="p3d-stage-wrap">
       <div ref="canvasHostRef" class="p3d-canvas-host"></div>
       <div v-if="!loadedMeta && !isLoading" class="p3d-empty-hint">
-        <p>请选择任务目录内结构文件、输入 AlphaFold/PDB 编号，或直接导入本地 `.pdb` / `.cif` 文件。</p>
-        <p class="p3d-empty-sub">左键拖拽旋转 · 滚轮缩放 · 中键/右键平移</p>
+        <BioEmptyState
+          title="尚未加载 3D 蛋白结构"
+          description="请选择任务目录内结构文件、输入 AlphaFold/PDB 编号，或导入本地 .pdb / .cif 文件。左键拖拽旋转 · 滚轮缩放 · 中键/右键平移。"
+          icon="inbox"
+        />
       </div>
     </div>
 
     <!-- 4. 底部图例与元数据状态栏 -->
-    <footer class="p3d-footer">
-      <div class="p3d-legend">
-        <span class="leg-title">pLDDT 置信度:</span>
-        <span class="leg-item"><i class="leg-dot" style="background:#0053D6"></i>&ge;90 极高</span>
-        <span class="leg-item"><i class="leg-dot" style="background:#65CBF3"></i>70-90 良好</span>
-        <span class="leg-item"><i class="leg-dot" style="background:#FFDB13"></i>50-70 较低</span>
-        <span class="leg-item"><i class="leg-dot" style="background:#FF7D45"></i>&lt;50 无序</span>
+    <template #footer>
+      <div class="p3d-footer">
+        <div class="p3d-legend">
+          <span class="leg-title">pLDDT 置信度:</span>
+          <span class="leg-item"><i class="leg-dot" style="background:#0053D6"></i>&ge;90 极高</span>
+          <span class="leg-item"><i class="leg-dot" style="background:#65CBF3"></i>70-90 良好</span>
+          <span class="leg-item"><i class="leg-dot" style="background:#FFDB13"></i>50-70 较低</span>
+          <span class="leg-item"><i class="leg-dot" style="background:#FF7D45"></i>&lt;50 无序</span>
+        </div>
+        <div class="p3d-meta">
+          <template v-if="loadedMeta">
+            <span>{{ loadedMeta.filename }}</span>
+            <span>{{ loadedMeta.format.toUpperCase() }}</span>
+            <span>{{ (loadedMeta.sizeBytes / 1024).toFixed(1) }} KB</span>
+            <span>{{ loadedMeta.cached ? '本地/缓存' : '已缓存' }}</span>
+          </template>
+          <span v-else>就绪（3Dmol 按需引擎）</span>
+        </div>
       </div>
-      <div class="p3d-meta">
-        <template v-if="loadedMeta">
-          <span>{{ loadedMeta.filename }}</span>
-          <span>{{ loadedMeta.format.toUpperCase() }}</span>
-          <span>{{ (loadedMeta.sizeBytes / 1024).toFixed(1) }} KB</span>
-          <span>{{ loadedMeta.cached ? '本地/缓存' : '已缓存' }}</span>
-        </template>
-        <span v-else>就绪（3Dmol 按需引擎）</span>
-      </div>
-    </footer>
-  </dialog>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-dialog.protein-3d-dialog {
-  width: min(1040px, 94vw);
-  height: min(740px, 90vh);
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 14px;
-  background: #ffffff;
-  color: #0f172a;
-  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.24);
-  overflow: hidden;
-}
-
-dialog.protein-3d-dialog[open] {
-  display: flex;
-  flex-direction: column;
-}
-
-dialog.protein-3d-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-dialog.protein-3d-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.52);
-  backdrop-filter: blur(3px);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-.p3d-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 16px;
-  border-bottom: 1px solid #e2e8f0;
-  background: #f8fafc;
-}
-
-.p3d-title {
-  margin: 0;
-  font-size: 1rem;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.p3d-subtitle {
-  margin: 2px 0 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
-}
-
-.p3d-close-btn {
-  padding: 5px 12px;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  background: #ffffff;
-  color: #334155;
-  font-size: 0.8rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.p3d-close-btn:hover {
-  background: #f1f5f9;
+:deep(.protein-3d-dialog) {
+  height: min(740px, 90dvh);
 }
 
 .p3d-source-bar,

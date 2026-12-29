@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
+import { BioDialog } from '../../../../../components/ui'
 import { photoUrl } from '../detectionReportApi'
 import type { PhotoCropRect, ReportPhoto } from '../detectionReportTypes'
 
@@ -27,7 +27,6 @@ const MIN_CM = 2.0
 const MAX_CM = 15.0
 const TWO_COL_LIMIT_CM = 7.8
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const stageRef = ref<HTMLDivElement | null>(null)
 
 const crop = ref<PhotoCropRect>({ x: 0, y: 0, w: 1, h: 1 })
@@ -312,31 +311,21 @@ function handleSave(): void {
     width_cm: round1(clamp(widthCm.value, MIN_CM, MAX_CM)),
     height_cm: round1(clamp(heightCm.value, MIN_CM, MAX_CM)),
   })
-  if (dialogRef.value) safeCloseDialog(dialogRef.value)
 }
 
 function handleCancel(): void {
-  if (dialogRef.value) safeCloseDialog(dialogRef.value)
-  emit('close')
-}
-
-function onDialogClose(): void {
   emit('close')
 }
 
 watch(
   () => [props.photo?.id, props.photo?.sha256] as const,
-  ([nextId, _nextSha]) => {
-    const dlg = dialogRef.value
-    if (!dlg) return
+  ([nextId]) => {
     const next = props.photo
     if (next && nextId) {
       initFromPhoto(next)
-      if (!dlg.open) safeShowModal(dlg)
-    } else if (dlg.open) {
-      safeCloseDialog(dlg)
     }
-  }
+  },
+  { immediate: true }
 )
 
 const cropBoxStyle = computed(() => ({
@@ -348,26 +337,28 @@ const cropBoxStyle = computed(() => ({
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="dr-dialog dr-crop-dialog"
-    closedby="any"
-    aria-labelledby="dr-crop-title"
-    @close="onDialogClose"
+  <BioDialog
+    :open="Boolean(photo)"
+    size="lg"
+    :show-close-button="false"
+    dialog-class="dr-crop-dialog"
+    @close="handleCancel"
   >
-    <div class="dr-dialog-header dr-bar-between">
-      <div>
-        <h4 id="dr-crop-title">附图裁切与尺寸设置</h4>
-        <p v-if="photo" class="dr-section-sub" style="margin: 2px 0 0">
-          {{ photo.filename }}（原图 {{ photo.width }} × {{ photo.height }} px）
-        </p>
+    <template #header>
+      <div class="dr-bar-between" style="width: 100%">
+        <div>
+          <h4 id="dr-crop-title" style="margin: 0">附图裁切与尺寸设置</h4>
+          <p v-if="photo" class="dr-section-sub" style="margin: 2px 0 0">
+            {{ photo.filename }}（原图 {{ photo.width }} × {{ photo.height }} px）
+          </p>
+        </div>
+        <span class="dr-chip info" data-testid="crop-layout-badge">
+          {{ widthCm.toFixed(1) }} × {{ heightCm.toFixed(1) }} cm · {{ isTwoColumn ? '双栏并排' : '单栏大图' }}
+        </span>
       </div>
-      <span class="dr-chip info" data-testid="crop-layout-badge">
-        {{ widthCm.toFixed(1) }} × {{ heightCm.toFixed(1) }} cm · {{ isTwoColumn ? '双栏并排' : '单栏大图' }}
-      </span>
-    </div>
+    </template>
 
-    <div v-if="photo" class="dr-dialog-body dr-crop-body">
+    <div v-if="photo" class="dr-crop-body">
       <div class="dr-crop-toolbar">
         <div class="dr-pill-group" role="group" aria-label="裁切比例预设">
           <button
@@ -544,7 +535,7 @@ const cropBoxStyle = computed(() => ({
       </div>
     </div>
 
-    <div class="dr-dialog-footer">
+    <template #footer>
       <button type="button" class="dr-btn" @click="handleCancel">取消</button>
       <button
         type="button"
@@ -555,6 +546,6 @@ const cropBoxStyle = computed(() => ({
       >
         保存裁切与尺寸
       </button>
-    </div>
-  </dialog>
+    </template>
+  </BioDialog>
 </template>

@@ -2,7 +2,7 @@
 /**
  * PreservationWorkbenchModal - 新规则菌毒种批量保藏与算号工作台
  */
-import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { PRESERVATION_BATCH_HISTORY_LIMIT } from '../../../../../bridge/domains/biobankPreservation'
 import type {
   FreezerBindingBoxOption,
@@ -14,7 +14,7 @@ import type {
   PhysicalBoxBinding,
 } from '../../../../../bridge/domains/biobankPreservation'
 import OperationOverlay from '../../../../../components/common/OperationOverlay.vue'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
+import { BioAlertBanner, BioDialog, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { handleTableCellArrowNavigation } from '../../../../../utils/tableKeyboardNav'
 import { usePreservationWorkbench } from '../composables/usePreservationWorkbench'
@@ -27,7 +27,6 @@ const emit = defineEmits<{
   (e: 'close'): void
 }>()
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const planTableBodyRef = ref<HTMLElement | null>(null)
 
 function handlePlanTableKeydown(event: KeyboardEvent): void {
@@ -108,39 +107,6 @@ const {
   saveBatchInfoEditor,
 } = usePreservationWorkbench(() => props.open)
 
-function syncDialogVisibility(isOpen: boolean): void {
-  if (isOpen) {
-    safeShowModal(dialogRef.value)
-  } else {
-    safeCloseDialog(dialogRef.value, 'cancel')
-  }
-}
-
-watch(
-  () => props.open,
-  async (val) => {
-    await nextTick()
-    syncDialogVisibility(val)
-  },
-  { immediate: true }
-)
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
 function handleManualEnter(ev: KeyboardEvent): void {
   if (!shouldSubmitOnEnter(ev)) return
   ev.preventDefault()
@@ -216,6 +182,31 @@ const pendingPlacementBoxCodes = computed<string[]>(() => {
   }
   return Array.from(codes)
 })
+
+const preservationMainTabs = computed<BioTabItem[]>(() => [
+  { value: 'plan', label: '待保藏编号与提交', count: plannedItems.value.length, testId: 'preservation-tab-plan' },
+  { value: 'batches', label: '历史保藏批次与打印任务', count: batches.value.length, testId: 'preservation-tab-batches' },
+])
+
+const preservationEntityTabs: BioTabItem[] = [
+  { value: 'Bacteria', label: '细菌入库 (B)', testId: 'preservation-entity-bacteria-btn' },
+  { value: 'Phage', label: '噬菌体入库 (P)', testId: 'preservation-entity-phage-btn' },
+]
+
+function onSelectPreservationTab(val: string): void {
+  if (val === 'plan') {
+    activeTab.value = 'plan'
+  } else if (val === 'batches') {
+    activeTab.value = 'batches'
+    void loadBatches()
+  }
+}
+
+function onSelectPreservationEntity(val: string): void {
+  if (val === 'Bacteria' || val === 'Phage') {
+    switchEntityType(val)
+  }
+}
 
 function getFreezerShelves(freezerId?: string | null): FreezerBindingShelfOption[] {
   if (!freezerId) return []
@@ -365,11 +356,14 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="preservation-dialog"
-    closedby="any"
-    aria-labelledby="preservation-modal-title"
+  <BioDialog
+    :open="open"
+    title="菌毒种批量保藏（支持按株自定义管数 · 空位优先）"
+    subtitle="汇总待保藏菌株，自动分配编号与冻存盒位，支持导出标签数据并写回共享表。"
+    mount-when-closed
+    size="full"
+    :body-padding="false"
+    dialog-class="preservation-dialog"
     @close="emit('close')"
   >
     <div v-if="open" class="modal-shell">
@@ -382,62 +376,30 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             : '正在拉取远端最新在线表并计算编号与冻存孔位，请稍候…'
         "
       />
-      <header class="wb-dialog-header">
-        <div>
-          <h3 id="preservation-modal-title" class="modal-title">
-            菌毒种批量保藏（支持按株自定义管数 · 空位优先）
-          </h3>
-          <p class="modal-sub">
-            汇总待保藏菌株，自动分配编号与冻存盒位，支持导出标签数据并写回共享表。
-          </p>
-        </div>
-        <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
-      </header>
 
       <div class="tabs-bar">
-        <button
-          type="button"
-          class="wb-tab-btn"
-          :class="{ active: activeTab === 'plan' }"
-          data-testid="preservation-tab-plan"
-          @click="activeTab = 'plan'"
-        >
-          待保藏编号与提交 ({{ plannedItems.length }})
-        </button>
-        <button
-          type="button"
-          class="wb-tab-btn"
-          :class="{ active: activeTab === 'batches' }"
-          data-testid="preservation-tab-batches"
-          @click="activeTab = 'batches'; loadBatches()"
-        >
-          历史保藏批次与打印任务 ({{ batches.length }})
-        </button>
+        <BioTabs
+          :model-value="activeTab"
+          :items="preservationMainTabs"
+          variant="underline"
+          aria-label="保藏工作台页签"
+          @update:model-value="onSelectPreservationTab"
+        />
       </div>
 
       <div class="wb-dialog-body modal-body">
         <!-- Tab 1: 算号与提交 -->
         <section v-if="activeTab === 'plan'" class="tab-content">
           <div class="top-controls wb-surface-muted">
-            <div class="entity-switch-group" data-testid="preservation-entity-type-tabs" role="tablist" aria-label="保藏样本类别">
-              <button
-                type="button"
-                class="entity-switch-btn"
-                :class="{ active: !isPhageMode }"
-                data-testid="preservation-entity-bacteria-btn"
-                @click="switchEntityType('Bacteria')"
-              >
-                细菌入库 (B)
-              </button>
-              <button
-                type="button"
-                class="entity-switch-btn phage"
-                :class="{ active: isPhageMode }"
-                data-testid="preservation-entity-phage-btn"
-                @click="switchEntityType('Phage')"
-              >
-                噬菌体入库 (P)
-              </button>
+            <div class="entity-switch-group" data-testid="preservation-entity-type-tabs">
+              <BioTabs
+                :model-value="isPhageMode ? 'Phage' : 'Bacteria'"
+                :items="preservationEntityTabs"
+                variant="pill"
+                size="sm"
+                aria-label="保藏样本类别"
+                @update:model-value="onSelectPreservationEntity"
+              />
             </div>
 
             <div class="ctrl-group">
@@ -481,9 +443,12 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             </div>
           </div>
 
-          <div v-if="remoteWarning" class="warn-banner">
-            远端实时拉取未完成（{{ remoteWarning }}），当前按本地缓存分配编号，请确认编号或提交时重试。
-          </div>
+          <BioAlertBanner
+            v-if="remoteWarning"
+            tone="warning"
+            compact
+            :message="`远端实时拉取未完成（${remoteWarning}），当前按本地缓存分配编号，请确认编号或提交时重试。`"
+          />
 
           <div
             v-if="hasMissingGenusMatch || hasMissingRemoteSheet"
@@ -514,29 +479,27 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             </div>
           </div>
 
-          <div
+          <BioAlertBanner
             v-if="hasFormatErrors"
-            class="format-error-banner"
+            tone="error"
+            compact
+            title="格式规范校验未通过"
+            :message="formatValidation.errors.slice(0, 3).join('；')"
             data-testid="format-validation-error-banner"
-          >
-            <strong>格式规范校验未通过：</strong>
-            <span>{{ formatValidation.errors.slice(0, 3).join('；') }}</span>
-          </div>
+          />
 
-          <div
+          <BioAlertBanner
             v-if="hasMissingRequiredFields"
-            class="required-error-banner"
+            tone="error"
+            compact
+            :title="
+              isPhageMode
+                ? '必填项未完善（噬菌体原编号、传代代数、地址/毒株来源、宿主菌编号均为必填）'
+                : '必填项未完善（原编号、传代代数、采集地区、分离来源、宿主样本均为必填）'
+            "
+            :message="requiredFieldErrors.slice(0, 3).join('；')"
             data-testid="required-fields-error-banner"
-          >
-            <strong>
-              {{
-                isPhageMode
-                  ? '必填项未完善（噬菌体原编号、传代代数、地址/毒株来源、宿主菌编号均为必填）：'
-                  : '必填项未完善（原编号、传代代数、采集地区、分离来源、宿主样本均为必填）：'
-              }}
-            </strong>
-            <span>{{ requiredFieldErrors.slice(0, 3).join('；') }}</span>
-          </div>
+          />
 
           <!-- 批量默认值设置条 -->
           <div class="batch-defaults-bar">
@@ -1855,30 +1818,15 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
         </section>
       </div>
     </div>
-  </dialog>
+  </BioDialog>
 </template>
 
 <style scoped>
-.preservation-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  width: min(1160px, 95vw);
-  max-height: 90vh;
-  background: #ffffff;
-  color: #0f172a;
-  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.22);
-}
-
-.preservation-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.5);
-}
-
 .modal-shell {
   display: flex;
   flex-direction: column;
-  max-height: 90vh;
+  min-height: 0;
+  position: relative;
 }
 
 .modal-title {

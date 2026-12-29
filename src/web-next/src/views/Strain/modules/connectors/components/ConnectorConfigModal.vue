@@ -4,7 +4,7 @@
  * 基于原生 <dialog>（不附加冗余 role/aria-modal），按插件 manifest.config_schema 动态渲染表单，
  * 对密钥字段执行前端脱敏掩码隔离，并内置腾讯文档 OAuth2 授权跳转与 Code 换取流程。
  */
-import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
@@ -12,8 +12,8 @@ import type {
   ConfigFieldSchema,
   ConnectorSavePayload,
 } from '../../../../../bridge/domains/biobankConnectors'
+import { BioAlertBanner, BioDialog } from '../../../../../components/ui'
 import { useAppStore } from '../../../../../stores/app'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { createLogger } from '../../../../../utils/logger'
 import { hasBridgeError } from '../composables/useConnectorsWorkspace'
@@ -41,7 +41,6 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const saving = ref(false)
 const oauthBusy = ref(false)
 const urlParseBusy = ref(false)
@@ -208,41 +207,15 @@ function initFormFromProps(): void {
   populateSchemaDefaults(pid, {})
 }
 
-function syncDialogVisibility(open: boolean): void {
-  if (open) {
-    safeShowModal(dialogRef.value)
-  } else {
-    safeCloseDialog(dialogRef.value, 'cancel')
-  }
-}
-
 watch(
   () => [props.open, props.connector?.id, props.presetPluginId, props.presetTargetType] as const,
-  async ([open]) => {
+  ([open]) => {
     if (open) {
       initFormFromProps()
     }
-    await nextTick()
-    syncDialogVisibility(open)
   },
   { immediate: true }
 )
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.open && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
 
 function extractFileIdHint(rawFileId: string, rawDocUrl: string): string {
   const candidate = rawFileId.trim() || rawDocUrl.trim()
@@ -559,22 +532,14 @@ function handleDialogClose(): void {
 </script>
 
 <template>
-  <dialog ref="dialogRef" class="connector-config-dialog" closedby="any" aria-labelledby="connector-modal-title"
-    @close="handleDialogClose">
-    <div v-if="open" class="modal-shell">
-      <header class="wb-dialog-header">
-        <div>
-          <h3 id="connector-modal-title" class="modal-title">
-            {{ isEditing ? '编辑数据源连接器' : '新建数据源连接器' }}
-          </h3>
-          <p class="modal-subtitle">
-            密钥仅加密保存在本地，界面不显示明文。
-          </p>
-        </div>
-        <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
-      </header>
-
-      <div class="wb-dialog-body modal-body">
+  <BioDialog
+    :open="open"
+    :title="isEditing ? '编辑数据源连接器' : '新建数据源连接器'"
+    subtitle="密钥仅加密保存在本地，界面不显示明文。"
+    size="lg"
+    @close="handleDialogClose"
+  >
+    <div class="modal-body">
         <!-- 粘贴在线文档链接栏 -->
         <section class="smart-url-box" data-testid="smart-url-parser-box">
           <div class="smart-url-header">
@@ -720,64 +685,31 @@ function handleDialogClose(): void {
           </div>
         </section>
 
-        <div v-if="testResultMessage" class="test-result-banner" :class="testResultOk ? 'ok' : 'warn'">
-          {{ testResultMessage }}
-        </div>
-      </div>
-
-      <footer class="wb-dialog-footer">
-        <button type="button" class="wb-btn-outline" :disabled="saving" @click="emit('close')">
-          取消
-        </button>
-        <button type="button" class="wb-btn-outline" :disabled="saving" data-testid="connector-save-btn"
-          @click="persistConnector(false)">
-          保存配置
-        </button>
-        <button type="button" class="wb-btn-primary" :disabled="saving" data-testid="connector-save-test-btn"
-          @click="persistConnector(true)">
-          保存并测试连通
-        </button>
-      </footer>
+        <BioAlertBanner
+          v-if="testResultMessage"
+          :tone="testResultOk ? 'success' : 'warning'"
+          :message="testResultMessage"
+          compact
+        />
     </div>
-  </dialog>
+
+    <template #footer>
+      <button type="button" class="wb-btn-outline" :disabled="saving" @click="emit('close')">
+        取消
+      </button>
+      <button type="button" class="wb-btn-outline" :disabled="saving" data-testid="connector-save-btn"
+        @click="persistConnector(false)">
+        保存配置
+      </button>
+      <button type="button" class="wb-btn-primary" :disabled="saving" data-testid="connector-save-test-btn"
+        @click="persistConnector(true)">
+        保存并测试连通
+      </button>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.connector-config-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  background: #ffffff;
-  color: #0f172a;
-  width: min(760px, calc(100vw - 32px));
-  max-height: 88vh;
-  box-shadow: 0 20px 44px rgba(15, 23, 42, 0.18);
-}
-
-.connector-config-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.48);
-}
-
-.modal-shell {
-  display: flex;
-  flex-direction: column;
-  max-height: 88vh;
-}
-
-.modal-title {
-  margin: 0;
-  font-size: 1rem;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.modal-subtitle {
-  margin: 4px 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
-}
-
 .modal-body {
   display: flex;
   flex-direction: column;

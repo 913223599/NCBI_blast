@@ -6,15 +6,15 @@
  * - 区块 B：液体生长曲线 OD600（CSV 批量解析 / 逐行编辑 / 内联 SVG 曲线绘图 / AUC 与抑制率回写）
  * - 区块 C：本地实验原始资料归档（上传 / 缩略图预览 / 下载 / 确认删除）
  */
-import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   BiobankAttachmentItem,
   OdCurvePoint,
 } from '../../../../../bridge/domains/biobankMatching'
+import { BioDrawer, BioEmptyState } from '../../../../../components/ui'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useAppStore } from '../../../../../stores/app'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { createLogger } from '../../../../../utils/logger'
 import { SPOT_GRADE_OPTIONS } from '../../../../../utils/lysisGrading'
 import { mapSpotGradeToScore, type EditingCellDraft } from '../composables/useMatchingWorkspace'
@@ -49,7 +49,6 @@ const ASSAY_METHODS: Array<{ value: EditingCellDraft['assay_type']; label: strin
   { value: 'plaque', label: '双层琼脂噬斑法 (Plaque)' },
 ]
 
-const dialogRef = ref<HTMLDialogElement | null>(null)
 const draft = ref<EditingCellDraft | null>(null)
 const odRows = ref<EditableOdRow[]>([])
 const odCsvText = ref('')
@@ -127,7 +126,7 @@ async function loadAttachments(assayId: string | undefined): Promise<void> {
 
 watch(
   () => props.modelValue,
-  async (val) => {
+  (val) => {
     if (val) {
       draft.value = cloneDraft(val)
       syncOdRowsFromDraft(val)
@@ -138,32 +137,9 @@ watch(
       odCsvText.value = ''
       attachments.value = []
     }
-
-    await nextTick()
-    if (val) {
-      safeShowModal(dialogRef.value)
-    } else {
-      safeCloseDialog(dialogRef.value)
-    }
   },
   { immediate: true }
 )
-
-onMounted(() => {
-  void nextTick(() => {
-    if (props.modelValue && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
-
-onActivated(() => {
-  void nextTick(() => {
-    if (props.modelValue && !dialogRef.value?.open) {
-      safeShowModal(dialogRef.value)
-    }
-  })
-})
 
 function handleDialogClose(): void {
   if (props.modelValue) {
@@ -368,33 +344,17 @@ function formatFileSize(bytes: number): string {
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="assay-drawer-dialog"
-    data-testid="assay-cell-drawer"
+  <BioDrawer
+    :open="Boolean(draft)"
+    side="right"
+    size="lg"
+    :title="draft?.id ? '编辑配型测定记录' : '新增配型测定记录'"
+    :subtitle="draft ? `${draft.phage_name || '未命名噬菌体'} × ${draft.host_name || '未命名宿主'}` : ''"
+    drawer-test-id="assay-cell-drawer"
+    close-test-id="close-drawer-btn"
     @close="handleDialogClose"
   >
-    <div v-if="draft" class="drawer-shell">
-      <div class="wb-dialog-header drawer-header">
-        <div>
-          <h3 class="drawer-title">
-            {{ draft.id ? '编辑配型测定记录' : '新增配型测定记录' }}
-          </h3>
-          <p class="drawer-subtitle">
-            {{ draft.phage_name || '未命名噬菌体' }} × {{ draft.host_name || '未命名宿主' }}
-          </p>
-        </div>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="close-drawer-btn"
-          @click="emit('close')"
-        >
-          关闭
-        </button>
-      </div>
-
-      <div class="wb-dialog-body drawer-body">
+    <div v-if="draft" class="drawer-body">
         <!-- 区块 A：点滴法与双层琼脂指标 -->
         <section class="wb-card">
           <div class="block-header">
@@ -742,9 +702,7 @@ function formatFileSize(bytes: number): string {
             </div>
 
             <div v-if="attachmentsLoading" class="empty-od-hint">正在加载附件列表...</div>
-            <div v-else-if="attachments.length === 0" class="wb-surface-muted empty-od-hint">
-              暂无归档附件。
-            </div>
+            <BioEmptyState v-else-if="attachments.length === 0" title="暂无归档附件" compact icon="inbox" />
             <ul v-else class="att-list">
               <li v-for="att in attachments" :key="att.id" class="att-item">
                 <div class="att-preview">
@@ -786,49 +744,11 @@ function formatFileSize(bytes: number): string {
             </ul>
           </template>
         </section>
-      </div>
     </div>
-  </dialog>
+  </BioDrawer>
 </template>
 
 <style scoped>
-.assay-drawer-dialog {
-  border: none;
-  padding: 0;
-  margin: 0 0 0 auto;
-  width: min(620px, 96vw);
-  height: 100vh;
-  max-height: 100vh;
-  box-shadow: -8px 0 36px rgba(15, 23, 42, 0.22);
-}
-
-.assay-drawer-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.42);
-}
-
-.drawer-shell {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  background: #f8fafc;
-}
-
-.drawer-header {
-  background: #ffffff;
-}
-
-.drawer-title {
-  margin: 0;
-  font-size: 1rem;
-  color: #0f172a;
-}
-
-.drawer-subtitle {
-  margin: 3px 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
-}
-
 .drawer-body {
   display: flex;
   flex-direction: column;

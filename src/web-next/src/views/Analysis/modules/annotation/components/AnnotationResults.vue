@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { getActivePinia } from 'pinia'
 import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBadge.vue'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import { BioAlertBanner, BioMetricStrip, BioPagination, type BioMetricItem } from '../../../../../components/ui'
 import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type { AnnotationTaskItem, ClosestPhageHit } from '../types'
@@ -36,7 +37,6 @@ const {
   availableEngines,
   filteredFeatures,
   pagedFeatures,
-  totalPages,
   amrList,
   vfList,
   acrList,
@@ -209,6 +209,59 @@ const sendArtifact = computed<ArtifactInput>(() => {
     },
   }
 })
+
+const annotationMetricItems = computed<BioMetricItem[]>(() => {
+  const sum = props.task.summary
+  if (!sum) return []
+  const items: BioMetricItem[] = [
+    {
+      key: 'len',
+      label: '基因组全长',
+      value: `${formatNumber(sum.total_length)} bp`,
+      sub: `包含 ${sum.num_contigs || 1} 条 Contig`,
+      tone: 'slate',
+    },
+    {
+      key: 'gc',
+      label: 'GC 含量',
+      value: `${sum.gc_content || 0}%`,
+      sub: '全序列加权均值',
+      tone: 'teal',
+    },
+    {
+      key: 'cds',
+      label: '预测 CDS 编码基因',
+      value: `${formatNumber(sum.cds_count)} 个`,
+      sub: `编码密度: ${sum.coding_density_pct || 0}%`,
+      tone: 'blue',
+    },
+  ]
+  if (sum.annotated_count !== undefined) {
+    items.push({
+      key: 'coverage',
+      label: '功能注释覆盖度',
+      value: `${sum.annotated_count || 0} / ${effectiveCdsTotal.value} (${annotationCoveragePct.value}%)`,
+      sub: `假定/未知蛋白: ${sum.hypothetical_count || 0} 个`,
+      tone: 'green',
+    })
+  } else {
+    items.push({
+      key: 'rna',
+      label: 'RNA / 结构特征',
+      value: `tRNA: ${sum.trna_count || 0} · rRNA: ${sum.rrna_count || 0}`,
+      sub: `CRISPR: ${sum.crispr_count || 0}`,
+      tone: 'purple',
+    })
+  }
+  items.push({
+    key: 'avg_gene',
+    label: '平均基因长度',
+    value: `${sum.avg_gene_length || 0} bp`,
+    sub: `约 ${Math.round((sum.avg_gene_length || 0) / 3)} aa`,
+    tone: 'amber',
+  })
+  return items
+})
 </script>
 
 <template>
@@ -332,63 +385,17 @@ const sendArtifact = computed<ArtifactInput>(() => {
       </div>
     </div>
 
-    <div class="degradation-alert-banner" v-if="isDegraded">
-      <div class="degrade-alert-head">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-          <line x1="12" y1="9" x2="12" y2="13" />
-          <line x1="12" y1="17" x2="12.01" y2="17" />
-        </svg>
-        <span>引擎降级提示（当前主引擎：{{ actualPrimaryEngine }}）：请检查 WSL 运行状态或外部数据库完整度后按需重跑</span>
-      </div>
+    <BioAlertBanner
+      v-if="isDegraded"
+      tone="warning"
+      :title="`引擎降级提示（当前主引擎：${actualPrimaryEngine}）：请检查 WSL 运行状态或外部数据库完整度后按需重跑`"
+    >
       <ul class="degrade-reason-list" v-if="degradationReasons.length > 0">
         <li v-for="(reason, idx) in degradationReasons" :key="idx">{{ reason }}</li>
       </ul>
-    </div>
+    </BioAlertBanner>
 
-    <div class="wb-kpi-grid" v-if="task.summary">
-      <div class="wb-kpi-card">
-        <div class="kpi-label">基因组全长</div>
-        <div class="kpi-value">{{ formatNumber(task.summary.total_length) }} <span class="unit">bp</span></div>
-        <div class="kpi-sub">包含 {{ task.summary.num_contigs || 1 }} 条 Contig</div>
-      </div>
-
-      <div class="wb-kpi-card">
-        <div class="kpi-label">GC 含量</div>
-        <div class="kpi-value">{{ task.summary.gc_content || 0 }} <span class="unit">%</span></div>
-        <div class="kpi-sub">全序列加权均值</div>
-      </div>
-
-      <div class="wb-kpi-card primary">
-        <div class="kpi-label">预测 CDS 编码基因</div>
-        <div class="kpi-value">{{ formatNumber(task.summary.cds_count) }} <span class="unit">个</span></div>
-        <div class="kpi-sub">编码密度: {{ task.summary.coding_density_pct || 0 }}%</div>
-      </div>
-
-      <div class="wb-kpi-card success" v-if="task.summary.annotated_count !== undefined">
-        <div class="kpi-label">功能注释覆盖度</div>
-        <div class="kpi-value">
-          <span class="anno-stat-val">{{ task.summary.annotated_count || 0 }}</span>
-          <span class="unit">/ {{ effectiveCdsTotal }} ({{ annotationCoveragePct }}%)</span>
-        </div>
-        <div class="kpi-sub">假定/未知蛋白: {{ task.summary.hypothetical_count || 0 }} 个</div>
-      </div>
-
-      <div class="wb-kpi-card" v-else>
-        <div class="kpi-label">RNA / 结构特征</div>
-        <div class="kpi-value">
-          <span class="rna-stat">tRNA: {{ task.summary.trna_count || 0 }}</span>
-          <span class="rna-stat">rRNA: {{ task.summary.rrna_count || 0 }}</span>
-        </div>
-        <div class="kpi-sub">CRISPR: {{ task.summary.crispr_count || 0 }}</div>
-      </div>
-
-      <div class="wb-kpi-card">
-        <div class="kpi-label">平均基因长度</div>
-        <div class="kpi-value">{{ task.summary.avg_gene_length || 0 }} <span class="unit">bp</span></div>
-        <div class="kpi-sub">约 {{ Math.round((task.summary.avg_gene_length || 0) / 3) }} aa</div>
-      </div>
-    </div>
+    <BioMetricStrip v-if="task.summary" :items="annotationMetricItems" />
 
     <div class="engine-contrib-banner" v-if="task.summary?.engine_contributions && Object.keys(task.summary.engine_contributions).length > 1">
       <div class="contrib-title">多引擎级联互补贡献:</div>
@@ -769,22 +776,14 @@ const sendArtifact = computed<ArtifactInput>(() => {
         </table>
       </div>
 
-      <div class="pagination-bar">
-        <div class="page-size-wrap">
-          <span>每页条数:</span>
-          <select v-model.number="pageSize" class="wb-select filter-select">
-            <option :value="20">20</option>
-            <option :value="50">50</option>
-            <option :value="100">100</option>
-          </select>
-        </div>
-
-        <div class="page-nav">
-          <button type="button" class="wb-btn-outline" :disabled="currentPage <= 1" @click="currentPage--">上一页</button>
-          <span class="page-info">第 {{ currentPage }} / {{ totalPages }} 页</span>
-          <button type="button" class="wb-btn-outline" :disabled="currentPage >= totalPages" @click="currentPage++">下一页</button>
-        </div>
-      </div>
+      <BioPagination
+        v-model:page="currentPage"
+        v-model:page-size="pageSize"
+        :total="filteredFeatures.length"
+        :page-size-options="[20, 50, 100]"
+        :show-first-last="false"
+        :show-page-numbers="false"
+      />
     </div>
   </div>
 </template>
