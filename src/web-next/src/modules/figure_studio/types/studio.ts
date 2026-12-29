@@ -40,9 +40,38 @@ export interface StudioAnnotationSourceItem {
   created_at: string
 }
 
+export interface StudioSyntenySourceItem {
+  task_id: string
+  task_name: string
+  genome_count: number
+  total_blocks: number
+  inversion_blocks: number
+  align_mode: string
+  created_at: string
+}
+
+export interface StudioAssemblySourceItem {
+  task_id: string
+  name: string
+  sample_id?: string
+  sample_type: string
+  tech?: string
+  engine?: string
+  total_length: number
+  contigs: number
+  n50: number
+  gc_percent?: number
+  is_circular?: boolean
+  standardized?: boolean
+  fasta_path: string
+  created_at?: number
+}
+
 export interface StudioSourcesResponse {
   phylo_jobs: StudioPhyloSourceItem[]
   annotation_tasks: StudioAnnotationSourceItem[]
+  synteny_tasks?: StudioSyntenySourceItem[]
+  assembly_tasks?: StudioAssemblySourceItem[]
   sample_presets: { id: string; label: string }[]
 }
 
@@ -83,11 +112,16 @@ export interface GenomeMapRenderPayload {
 }
 
 export interface SyntenyRenderPayload {
-  mode: 'lovis4u' | 'clinker'
+  mode: 'lovis4u' | 'clinker' | 'nucleotide_ribbon'
+  synteny_task_id?: string | null
   annotation_task_ids?: string[]
+  assembly_task_ids?: string[]
   gbk_paths?: string[]
+  fasta_paths?: string[]
   use_demo?: boolean
   min_identity: number
+  min_block_length?: number
+  auto_orient_and_order?: boolean
   show_identity_labels: boolean
   show_labels: boolean
   palette: StudioPaletteType

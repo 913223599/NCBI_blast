@@ -110,6 +110,7 @@
   "task_center.engine.phage_discovery": "Phage Scan",
   "task_center.engine.phage_structure": "Phage Structure",
   "task_center.engine.pan_genomics": "Pan-Genomics",
+  "task_center.engine.synteny": "Genome Synteny",
   "task_center.engine.phylo": "Phylogeny",
   "task_center.engine.blast": "BLAST",
   "citations.title": "Academic Citations & BibTeX Library",

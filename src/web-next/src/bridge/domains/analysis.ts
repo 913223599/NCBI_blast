@@ -22,6 +22,13 @@ import type {
   PanGenomicsAnalysisResult,
   PanGenomicsHistoryItem,
 } from '../../views/Analysis/modules/pan_genomics/types'
+import type {
+  SyntenyHistoryItem,
+  SyntenyQueueSnapshot,
+  SyntenyResult,
+  SyntenyRunPayload,
+  SyntenySourcesResponse,
+} from '../../views/Analysis/modules/synteny/types'
 import type { BatchAnalysisResponse } from '../../views/Analysis/modules/sanger_trace/types'
 
 const log = createLogger('Bridge:Analysis')
@@ -399,6 +406,116 @@ export const analysisDomain = {
 
   async resume_pan_genomics_queue() {
     return await apiPost('/api/analysis/pan_genomics/queue/resume')
+  },
+
+  async get_synteny_sources() {
+    return await apiGet<{
+      success?: boolean
+      data?: SyntenySourcesResponse
+      error?: string
+    }>('/api/analysis/synteny/sources')
+  },
+
+  async get_synteny_history(limit: number = 200) {
+    return await apiGet<{
+      success?: boolean
+      data?: SyntenyHistoryItem[]
+      error?: string
+    }>(`/api/analysis/synteny/history?limit=${limit}`)
+  },
+
+  async get_synteny_queue_status() {
+    return await apiGet<{
+      success?: boolean
+      data?: SyntenyQueueSnapshot
+      error?: string
+    }>('/api/analysis/synteny/queue/status')
+  },
+
+  async pause_synteny_queue() {
+    return await apiPost<{ success?: boolean; data?: SyntenyQueueSnapshot }>(
+      '/api/analysis/synteny/queue/pause'
+    )
+  },
+
+  async resume_synteny_queue() {
+    return await apiPost<{ success?: boolean; data?: SyntenyQueueSnapshot }>(
+      '/api/analysis/synteny/queue/resume'
+    )
+  },
+
+  async submit_synteny_task(payload: SyntenyRunPayload) {
+    return await apiPost<{
+      success?: boolean
+      task_id?: string
+      task_name?: string
+      status?: string
+      queue_position?: number
+      is_busy?: boolean
+      is_paused?: boolean
+      message?: string
+      error?: string
+    }>('/api/analysis/synteny/submit', payload)
+  },
+
+  async get_synteny_status(taskId: string) {
+    return await apiGet<{
+      success?: boolean
+      data?: SyntenyHistoryItem
+      error?: string
+    }>(`/api/analysis/synteny/${encodeURIComponent(taskId)}/status`)
+  },
+
+  async get_synteny_result(taskId: string) {
+    return await apiGet<{
+      success?: boolean
+      data?: SyntenyResult
+      error?: string
+    }>(`/api/analysis/synteny/${encodeURIComponent(taskId)}/result`)
+  },
+
+  async cancel_synteny_task(taskId: string) {
+    return await apiPost<{
+      success?: boolean
+      status?: string
+      message?: string
+      error?: string
+    }>(`/api/analysis/synteny/${encodeURIComponent(taskId)}/cancel`, {})
+  },
+
+  async rename_synteny_task(taskId: string, taskName: string) {
+    return await apiPost<{
+      success?: boolean
+      data?: SyntenyHistoryItem
+      error?: string
+    }>(`/api/analysis/synteny/${encodeURIComponent(taskId)}/rename`, {
+      task_name: taskName,
+    })
+  },
+
+  async delete_synteny_task(taskId: string) {
+    return await apiDelete<{
+      success?: boolean
+      task_id?: string
+      error?: string
+    }>(`/api/analysis/synteny/${encodeURIComponent(taskId)}`)
+  },
+
+  async extract_synteny_region(
+    taskId: string,
+    payload: {
+      genome_id: string
+      contig_id?: string
+      start: number
+      end: number
+      use_reordered?: boolean
+    }
+  ) {
+    return await apiPost<{
+      success?: boolean
+      data?: { fasta: string }
+      error?: string
+    }>(`/api/analysis/synteny/${encodeURIComponent(taskId)}/extract-region`, payload)
   },
 
   async analyze_sanger_traces(filePaths: string[], trimThreshold: number = 20) {

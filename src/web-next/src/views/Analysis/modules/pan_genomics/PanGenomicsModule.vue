@@ -489,6 +489,24 @@ function consumeWorkflowPayload(): void {
 const sendToArtifact = computed<ArtifactInput>(() => {
   const res = analysisResult.value
   const ids = Object.keys(res?.sample_names || {})
+  const selectedById = new Map(selectedSamples.value.map((s) => [s.sample_id, s]))
+  const genomes = ids.map((sid) => {
+    const matched = selectedById.get(sid)
+    const label = res?.sample_names?.[sid] || matched?.sample_name || sid
+    if (matched?.source_type === 'external_file' && matched.file_path) {
+      return {
+        source_kind: 'file',
+        source_id: matched.file_path,
+        label,
+        file_path: matched.file_path,
+      }
+    }
+    return {
+      source_kind: 'annotation',
+      source_id: matched?.task_id || sid,
+      label,
+    }
+  })
   return {
     kind: 'sample_ids',
     label: `泛基因组样本集 (${ids.length} 株)`,
@@ -498,6 +516,7 @@ const sendToArtifact = computed<ArtifactInput>(() => {
     metadata: {
       selectedPair: selectedPair.value,
       sampleNames: res?.sample_names,
+      genomes,
     },
   }
 })

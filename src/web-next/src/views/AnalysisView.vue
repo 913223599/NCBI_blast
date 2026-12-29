@@ -38,6 +38,10 @@ const PanGenomicsModule = defineAsyncComponent({
   ...asyncOpts,
   loader: () => import('./Analysis/modules/pan_genomics/PanGenomicsModule.vue'),
 })
+const SyntenyModule = defineAsyncComponent({
+  ...asyncOpts,
+  loader: () => import('./Analysis/modules/synteny/SyntenyModule.vue'),
+})
 const SangerTraceModule = defineAsyncComponent({
   ...asyncOpts,
   loader: () => import('./Analysis/modules/sanger_trace/SangerTraceModule.vue'),
@@ -47,7 +51,7 @@ interface AnalysisTool {
   id: string;
   title: string;
   description: string;
-  iconType: 'chart' | 'dna' | 'book' | 'phage' | 'structure' | 'pangenome' | 'trace';
+  iconType: 'chart' | 'dna' | 'book' | 'phage' | 'structure' | 'pangenome' | 'synteny' | 'trace';
   status: 'ready' | 'beta' | 'coming_soon';
 }
 
@@ -90,6 +94,13 @@ const tools = computed<AnalysisTool[]>(() => [
     status: 'ready'
   },
   { 
+    id: 'synteny', 
+    title: t('analysis.tool.synteny.title'), 
+    description: t('analysis.tool.synteny.desc'), 
+    iconType: 'synteny',
+    status: 'ready'
+  },
+  { 
     id: 'viewer', 
     title: t('analysis.tool.viewer.title'), 
     description: t('analysis.tool.viewer.desc'), 
@@ -106,6 +117,7 @@ const ANALYSIS_TOOL_ROUTES: Record<string, string> = {
   phage_discovery: '/genome/phage-discovery',
   phage_structure: '/genome/phage-structure',
   pan_genomics: '/comparative/pan-genomics',
+  synteny: '/comparative/synteny',
   viewer: '/genome/viewer',
 }
 
@@ -289,6 +301,13 @@ function handleOpenStructureFromPhage(payload: { taskId: string; taskName: strin
             <line x1="12" y1="6" x2="12" y2="9" />
             <line x1="12" y1="15" x2="12" y2="18" />
           </svg>
+          <svg v-else-if="tool.iconType === 'synteny'" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.0">
+            <path d="M3 5h7l2 2-2 2H3z" />
+            <path d="M14 5h7l2 2-2 2h-7z" />
+            <path d="M3 15h7l2 2-2 2H3z" />
+            <path d="M14 15h7l2 2-2 2h-7z" />
+            <path d="M6.5 9v6M17.5 9l-3 6" stroke="#dc2626" stroke-width="1.6" />
+          </svg>
           <svg v-else-if="tool.iconType === 'dna'" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#7c3aed" stroke-width="2.2">
             <path d="M2 15c6.667-6 13.333 0 20-6" />
             <path d="M9 22c1.798-1.998 2.518-3.995 2.807-5.993" />
@@ -332,6 +351,7 @@ function handleOpenStructureFromPhage(payload: { taskId: string; taskName: strin
         @open-viewer="handleOpenViewerFromAnnotation"
       />
       <PanGenomicsModule v-else-if="activeTool === 'pan_genomics'" />
+      <SyntenyModule v-else-if="activeTool === 'synteny'" />
       <GenomeViewerModule
         v-else-if="activeTool === 'viewer'"
         :initial-gbk="viewerInitialGbk"

@@ -74,6 +74,8 @@
   "analysis.tool.phage_structure.desc": "Classify Myo/Sipho/Podo/Non-tailed morphotypes via TSP, MTP, TAP, TTPA/B, and Virfam connector modules with quantitative TMP molecular ruler analysis.",
   "analysis.tool.pan_genomics.title": "Multi-Sample Pan-Genomics Analysis",
   "analysis.tool.pan_genomics.desc": "Build core and accessory gene families via orthologous clustering to analyze gene gain/loss, receptor diversity, and therapeutic safety.",
+  "analysis.tool.synteny.title": "Genome Synteny & Collinearity Analysis",
+  "analysis.tool.synteny.desc": "Compare assembled FASTA and annotated genomes directly with reference-guided contig ordering, interactive ribbons, dotplots, inversions, and unique islands.",
   "analysis.tool.viewer.title": "Genome Sequence & Feature Map Viewer",
   "analysis.tool.viewer.desc": "Interactive circular and linear genome feature browser supporting GenBank and GFF3 annotation tracks.",
 
@@ -90,7 +92,7 @@
   "studio.tool.genome_map.title": "Single-Genome Circular & Multi-Track Map",
   "studio.tool.genome_map.desc": "Load completed Pharokka/Prokka tasks or GBK files to render circular maps with strand CDS, PHROG colors, GC content, and GC skew.",
   "studio.tool.synteny_ribbon.title": "Comparative Genome Synteny Ribbon Map",
-  "studio.tool.synteny_ribbon.desc": "Built-in multi-threaded protein alignment supporting LoVis4u highlights and clinker Bezier ribbons to display tail-fiber shifts and defense islands.",
+  "studio.tool.synteny_ribbon.desc": "Load synteny tasks, assembled genomes, or annotated GBK tasks to export nucleotide inversion ribbons, LoVis4u highlights, and clinker Bezier figures.",
   "studio.tool.diversity_window.title": "Intra-Species Nucleotide Diversity (Pi) Hotspot Map",
   "studio.tool.diversity_window.desc": "Highlight fine-scale variation across closely related isolates with sliding-window Pi curves and per-gene hotspot heatmaps.",
   "studio.tool.gene_network.title": "Protein Sharing Network & Waffle Composition",

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from Bio import SeqIO
 
 from ..analysis.annotation.manager import get_annotation_manager
+from ..analysis.synteny.manager import get_synteny_manager
 from ..phylo.runtime.tool_registry import get_project_root
 from ..phylo.storage.archive_store import PhyloArchiveStore
 from .models import GenomeFeatureItem, ParsedGenomeInput, StudioFigureFile, StudioHistoryItem
@@ -195,11 +196,38 @@ def list_available_sources() -> Dict[str, Any]:
                 }
             )
     except Exception as exc:
-        logger.warning("读取进化树任务数据源失败: %s", exc)
+        logger.warning("读取注释任务数据源失败: %s", exc)
+
+    synteny_tasks: List[Dict[str, Any]] = []
+    assembly_tasks: List[Dict[str, Any]] = []
+    try:
+        syn_mgr = get_synteny_manager()
+        for st in syn_mgr.list_history(limit=80):
+            if st.get("status") != "completed":
+                continue
+            raw_summary = st.get("summary")
+            summary: Dict[str, Any] = raw_summary if isinstance(raw_summary, dict) else {}
+            synteny_tasks.append(
+                {
+                    "task_id": st["task_id"],
+                    "task_name": st["task_name"],
+                    "genome_count": int(st.get("genome_count") or summary.get("genome_count") or 0),
+                    "total_blocks": int(summary.get("total_blocks") or 0),
+                    "inversion_blocks": int(summary.get("inversion_blocks") or 0),
+                    "align_mode": str(summary.get("align_mode_used") or "blastn"),
+                    "created_at": st.get("created_at", ""),
+                }
+            )
+        src_pool = syn_mgr.list_sources()
+        assembly_tasks = list(src_pool.get("assemblies") or [])
+    except Exception as exc:
+        logger.warning("读取共线性与拼接数据源失败: %s", exc)
 
     return {
         "phylo_jobs": phylo_jobs,
         "annotation_tasks": annotation_tasks,
+        "synteny_tasks": synteny_tasks,
+        "assembly_tasks": assembly_tasks,
         "sample_presets": [
             {"id": "tequintavirus", "label": "Tequintavirus 同种/近缘示范集"},
             {"id": "depocatalog", "label": "Klebsiella 荚膜解聚酶特异性示范集"},

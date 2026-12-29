@@ -26,6 +26,7 @@ export type WorkflowTargetModule =
   | 'phage_discovery'
   | 'phage_structure'
   | 'pan_genomics'
+  | 'synteny'
   | 'viewer'
   | 'phylo'
   | 'studio_genome_map'
@@ -84,6 +85,7 @@ export const WORKFLOW_ROUTE_MAP: Record<WorkflowTargetModule, string> = {
   phage_structure: '/genome/phage-structure',
   viewer: '/genome/viewer',
   pan_genomics: '/comparative/pan-genomics',
+  synteny: '/comparative/synteny',
   phylo: '/comparative/phylo',
   studio_genome_map: '/studio/genome-map',
   studio_synteny: '/studio/synteny',
@@ -137,6 +139,12 @@ export const WORKFLOW_TARGET_META: Record<WorkflowTargetModule, WorkflowTargetMe
     label: '泛基因组分析',
     group: '比较基因组',
     routePath: WORKFLOW_ROUTE_MAP.pan_genomics,
+  },
+  synteny: {
+    module: 'synteny',
+    label: '基因组共线性分析',
+    group: '比较基因组',
+    routePath: WORKFLOW_ROUTE_MAP.synteny,
   },
   phylo: {
     module: 'phylo',
@@ -197,16 +205,19 @@ export const WORKFLOW_TARGET_META: Record<WorkflowTargetModule, WorkflowTargetMe
 const RECOMMENDED_TARGETS_BY_KIND: Record<ArtifactKind, WorkflowTargetModule[]> = {
   fasta: [
     'annotation',
+    'synteny',
     'phage_discovery',
     'blast',
     'phylo',
     'phage_structure',
     'studio_viridic',
+    'studio_synteny',
     'viewer',
     'strain',
   ],
   gbk: [
     'viewer',
+    'synteny',
     'studio_genome_map',
     'studio_synteny',
     'phage_structure',
@@ -215,11 +226,12 @@ const RECOMMENDED_TARGETS_BY_KIND: Record<ArtifactKind, WorkflowTargetModule[]> 
     'studio_gene_network',
     'strain',
   ],
-  gff3: ['viewer', 'studio_genome_map', 'studio_synteny', 'pan_genomics'],
+  gff3: ['viewer', 'synteny', 'studio_genome_map', 'studio_synteny', 'pan_genomics'],
   newick: ['phylo', 'studio_host_matrix', 'studio_diversity'],
   tsv: ['studio_diversity', 'studio_host_matrix', 'studio_gene_network', 'strain'],
   host_matrix: ['studio_host_matrix', 'studio_diversity', 'phylo'],
   sample_ids: [
+    'synteny',
     'pan_genomics',
     'phylo',
     'studio_viridic',

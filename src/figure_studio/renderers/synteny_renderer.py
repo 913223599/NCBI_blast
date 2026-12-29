@@ -316,3 +316,160 @@ class SyntenyRibbonRenderer:
             formats=req.formats,
             dpi=req.dpi,
         )
+
+    @staticmethod
+    def render_from_synteny_result(
+        synteny_result: object,
+        out_dir: Path,
+        req: SyntenyRenderRequest,
+    ) -> List[Path]:
+        """
+        基于共线性分析结果 (SyntenyResult) 渲染出版级全基因组核酸/混合共线性丝带图：
+        - 正向共线性区块：蓝/青渐变丝带；反向倒位区块：红/橙交叉丝带；易位区块：紫/琥珀虚框
+        - 清晰呈现多 Contig 边界与参考引导翻转标识
+        - 当基因组含注释或原位预测 CDS 时，自动叠加基因箭头轨道
+        """
+        from ...analysis.synteny.types import SyntenyResult
+
+        if not isinstance(synteny_result, SyntenyResult):
+            raise ValueError("无效的共线性结果对象")
+        tracks = synteny_result.genomes
+        if len(tracks) < 2:
+            raise ValueError("共线性比较图至少需要 2 条基因组")
+
+        apply_journal_rcparams()
+        pal = get_journal_palette(req.palette)
+        n_g = len(tracks)
+        max_len = max((g.total_length for g in tracks), default=1) or 1
+        row_index = {g.genome_id: idx for idx, g in enumerate(tracks)}
+
+        fig_h = max(4.8, 2.2 + n_g * 1.45)
+        fig = plt.figure(figsize=(14.4, fig_h), dpi=req.dpi, facecolor="white")
+        gs = fig.add_gridspec(2, 1, height_ratios=[max(3.4, n_g * 1.3), 0.72], hspace=0.08)
+        ax = fig.add_subplot(gs[0, 0])
+        ax_leg = fig.add_subplot(gs[1, 0])
+
+        ax.set_xlim(-max_len * 0.17, max_len * 1.03)
+        y_spacing = 1.65
+        top_y = (n_g - 1) * y_spacing
+        ax.set_ylim(-0.85, top_y + 1.05)
+        ax.axis("off")
+
+        fwd_col = "#334155" if req.palette == "monochrome" else "#2563eb"
+        inv_col = "#64748b" if req.palette == "monochrome" else "#dc2626"
+        tra_col = "#475569" if req.palette == "monochrome" else "#7c3aed"
+
+        # 1. 绘制相邻轨道间的共线性丝带（支持正向、倒位交叉与易位高亮）
+        for blk in synteny_result.blocks:
+            idx_t = row_index.get(blk.target_genome_id)
+            idx_q = row_index.get(blk.query_genome_id)
+            if idx_t is None or idx_q is None or abs(idx_t - idx_q) != 1:
+                continue
+            top_idx, bot_idx = (idx_t, idx_q) if idx_t < idx_q else (idx_q, idx_t)
+            if top_idx == idx_t:
+                x_top_s, x_top_e = float(blk.t_start), float(blk.t_end)
+                x_bot_s, x_bot_e = float(blk.q_start), float(blk.q_end)
+            else:
+                x_top_s, x_top_e = float(blk.q_start), float(blk.q_end)
+                x_bot_s, x_bot_e = float(blk.t_start), float(blk.t_end)
+
+            y_top = (n_g - 1 - top_idx) * y_spacing - 0.18
+            y_bot = (n_g - 1 - bot_idx) * y_spacing + 0.18
+            shade = max(0.18, min(0.72, (blk.identity - 40.0) / 75.0))
+            if blk.event_type == "inversion":
+                fill_col = inv_col
+                poly = [(x_top_s, y_top), (x_top_e, y_top), (x_bot_s, y_bot), (x_bot_e, y_bot)]
+            elif blk.event_type == "translocation":
+                fill_col = tra_col
+                poly = [(x_top_s, y_top), (x_top_e, y_top), (x_bot_e, y_bot), (x_bot_s, y_bot)]
+            else:
+                fill_col = fwd_col
+                poly = [(x_top_s, y_top), (x_top_e, y_top), (x_bot_e, y_bot), (x_bot_s, y_bot)]
+            ax.add_patch(Polygon(poly, closed=True, facecolor=fill_col, edgecolor="none", alpha=shade * 0.65, zorder=1))
+
+            if req.show_identity_labels and blk.length_bp >= max_len * 0.04:
+                draw_text(
+                    ax,
+                    (x_top_s + x_top_e + x_bot_s + x_bot_e) * 0.25,
+                    (y_top + y_bot) * 0.5,
+                    f"{blk.identity:.0f}%",
+                    fontsize=5.8,
+                    ha="center",
+                    va="center",
+                    color="#0f172a",
+                    zorder=4,
+                )
+
+        # 2. 绘制每条基因组的 Contig 骨架条、边界刻度与可选 CDS 基因箭头
+        for g_idx, track in enumerate(tracks):
+            y_row = (n_g - 1 - g_idx) * y_spacing
+            label_txt = track.label if len(track.label) <= 28 else track.label[:25] + "..."
+            draw_text(ax, -max_len * 0.015, y_row + 0.05, label_txt, fontsize=8.0, fontweight="bold", ha="right", va="center", color="#0f172a")
+            sub_meta = f"{track.total_length:,} bp · {track.contig_count} contigs"
+            draw_text(ax, -max_len * 0.015, y_row - 0.20, sub_meta, fontsize=6.4, ha="right", va="center", color="#64748b")
+
+            for c_idx, ctg in enumerate(track.contigs):
+                c_fill = "#e2e8f0" if c_idx % 2 == 0 else "#cbd5e1"
+                if ctg.unplaced:
+                    c_fill = "#fef3c7"
+                elif ctg.flipped:
+                    c_fill = "#fee2e2"
+                ax.add_patch(
+                    Rectangle(
+                        (float(ctg.offset_start), y_row - 0.10),
+                        max(1.0, float(ctg.length)),
+                        0.20,
+                        facecolor=c_fill,
+                        edgecolor="#475569",
+                        linewidth=0.55,
+                        zorder=2,
+                    )
+                )
+                if c_idx > 0:
+                    ax.plot([ctg.offset_start, ctg.offset_start], [y_row - 0.15, y_row + 0.15], color="#334155", linewidth=0.75, zorder=3)
+
+            if track.features:
+                h_arrow = 0.18
+                for feat in track.features[:600]:
+                    st, en = float(feat.start), float(feat.end)
+                    if en <= st:
+                        continue
+                    cat = normalize_phrog_category(feat.category, "", feat.product, feat.feature_type)
+                    f_col = "#94a3b8" if feat.predicted else PHROG_CATEGORY_COLORS.get(cat, pal.taxon_colors[0])
+                    head = min((en - st) * 0.35, max_len * 0.006)
+                    if feat.strand != "-":
+                        pts = [(st, y_row - h_arrow * 0.5), (en - head, y_row - h_arrow * 0.5), (en, y_row), (en - head, y_row + h_arrow * 0.5), (st, y_row + h_arrow * 0.5)]
+                    else:
+                        pts = [(en, y_row - h_arrow * 0.5), (st + head, y_row - h_arrow * 0.5), (st, y_row), (st + head, y_row + h_arrow * 0.5), (en, y_row + h_arrow * 0.5)]
+                    ax.add_patch(Polygon(pts, closed=True, facecolor=f_col, edgecolor="#334155", linewidth=0.3, zorder=3))
+
+        # 3. 比例尺与图例
+        sb_bp = (
+            5000 if max_len <= 40000
+            else (10000 if max_len <= 120000 else (50000 if max_len <= 500000 else 250000))
+        )
+        ax.plot([0, sb_bp], [-0.52, -0.52], color="#0f172a", linewidth=1.2)
+        ax.plot([0, 0], [-0.57, -0.47], color="#0f172a", linewidth=1.0)
+        ax.plot([sb_bp, sb_bp], [-0.57, -0.47], color="#0f172a", linewidth=1.0)
+        draw_text(ax, sb_bp * 0.5, -0.62, f"{sb_bp:,} bp", fontsize=7.2, ha="center", va="top", color="#334155")
+
+        ax_leg.axis("off")
+        handles = [
+            Patch(facecolor=fwd_col, alpha=0.65, edgecolor="none", label="Collinear block (+)"),
+            Patch(facecolor=inv_col, alpha=0.65, edgecolor="none", label="Inversion block (-)"),
+            Patch(facecolor=tra_col, alpha=0.65, edgecolor="none", label="Translocation block"),
+            Patch(facecolor="#fee2e2", edgecolor="#475569", linewidth=0.5, label="Auto-flipped contig"),
+            Patch(facecolor="#fef3c7", edgecolor="#475569", linewidth=0.5, label="Unplaced contig"),
+        ]
+        ax_leg.legend(handles=handles, loc="center", ncol=5, frameon=False, fontsize=7.2, columnspacing=1.2)
+
+        if req.title:
+            fig.suptitle(req.title, fontsize=10.5, fontweight="bold", color="#0f172a", y=0.98)
+        fig.subplots_adjust(left=0.02, right=0.98, top=0.92, bottom=0.03)
+        return save_publication_figure(
+            fig,
+            out_dir=out_dir,
+            prefix=f"synteny_{req.mode}",
+            formats=req.formats,
+            dpi=req.dpi,
+        )

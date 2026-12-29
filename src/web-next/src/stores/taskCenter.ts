@@ -18,6 +18,7 @@ export type TaskEngine =
   | 'phage_discovery'
   | 'phage_structure'
   | 'pan_genomics'
+  | 'synteny'
   | 'phylo'
   | 'blast'
 
@@ -48,6 +49,7 @@ const ENGINE_META: Record<TaskEngine, EngineMeta> = {
   phage_discovery: { label: '前噬菌体扫描', routePath: '/genome/phage-discovery' },
   phage_structure: { label: '噬菌体结构预测', routePath: '/genome/phage-structure' },
   pan_genomics: { label: '泛基因组分析', routePath: '/comparative/pan-genomics' },
+  synteny: { label: '基因组共线性分析', routePath: '/comparative/synteny' },
   phylo: { label: '系统发育树', routePath: '/comparative/phylo' },
   blast: { label: 'BLAST 序列比对', routePath: '/sequence/blast' },
 }
@@ -643,6 +645,44 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
         return
       }
 
+      case 'synteny_queue_update':
+        reconcileEngineSnapshot('synteny', parseQueueSnapshot('synteny', payload))
+        return
+      case 'synteny_progress': {
+        const id = readString(obj, ['task_id', 'id'])
+        if (!id) return
+        const status = normalizeStatus(obj?.status, 'running')
+        upsertTask('synteny', id, {
+          status,
+          progress: clampProgress(obj?.progress),
+          stageText: readString(obj, ['message', 'current_step'], defaultStageText(status)),
+          canCancel: isActiveStatus(status),
+        })
+        return
+      }
+      case 'synteny_completed': {
+        const id = readString(obj, ['task_id', 'id'])
+        if (!id) return
+        upsertTask('synteny', id, {
+          status: 'completed',
+          progress: 100,
+          stageText: '共线性比较分析已完成',
+          canCancel: false,
+        })
+        return
+      }
+      case 'synteny_error': {
+        const id = readString(obj, ['task_id', 'id'])
+        if (!id) return
+        const status = normalizeStatus(obj?.status, 'failed')
+        upsertTask('synteny', id, {
+          status,
+          stageText: readString(obj, ['error', 'message'], defaultStageText(status)),
+          canCancel: false,
+        })
+        return
+      }
+
       case 'phylo_queue_update':
         reconcileEngineSnapshot('phylo', parsePhyloSnapshot(payload))
         return
@@ -707,11 +747,12 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
         apiGet('/api/analysis/phage_discovery/queue/status'),
         apiGet('/api/analysis/phage_structure/queue/status'),
         apiGet('/api/analysis/pan_genomics/queue/status'),
+        apiGet('/api/analysis/synteny/queue/status'),
         apiGet('/api/phylo/queue/status'),
         apiGet('/api/phylo/jobs/active'),
       ])
 
-      const [asmRes, annRes, pdRes, psRes, pgRes, phyloQueueRes, phyloActiveRes] = results
+      const [asmRes, annRes, pdRes, psRes, pgRes, synRes, phyloQueueRes, phyloActiveRes] = results
 
       if (asmRes.status === 'fulfilled') {
         if (hasQueueSnapshotShape(asmRes.value)) {
@@ -751,6 +792,14 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
         }
       } else {
         logger.warn('刷新泛基因组队列失败:', pgRes.reason)
+      }
+
+      if (synRes.status === 'fulfilled') {
+        if (hasQueueSnapshotShape(synRes.value)) {
+          reconcileEngineSnapshot('synteny', parseQueueSnapshot('synteny', synRes.value))
+        }
+      } else {
+        logger.warn('刷新共线性分析队列失败:', synRes.reason)
       }
 
       const phyloQ = phyloQueueRes.status === 'fulfilled' ? phyloQueueRes.value : null
@@ -806,6 +855,9 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
         break
       case 'pan_genomics':
         endpoint = `/api/analysis/pan_genomics/${encodedId}/cancel`
+        break
+      case 'synteny':
+        endpoint = `/api/analysis/synteny/${encodedId}/cancel`
         break
       case 'phylo':
         endpoint = `/api/phylo/jobs/${encodedId}/cancel`

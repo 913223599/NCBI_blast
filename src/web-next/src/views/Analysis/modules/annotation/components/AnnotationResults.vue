@@ -165,6 +165,7 @@ const resolvedSampleId = computed<string | undefined>(() => {
 const sendTargets = computed<WorkflowTargetModule[]>(() => {
   const sharedTargets: WorkflowTargetModule[] = [
     'pan_genomics',
+    'synteny',
     'viewer',
     'studio_genome_map',
     'studio_synteny',

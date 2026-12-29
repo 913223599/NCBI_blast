@@ -67,6 +67,7 @@ const navItems = computed<NavItem[]>(() => [
       '/genome/phage-discovery',
       '/genome/phage-structure',
       '/genome/viewer',
+      '/comparative/synteny',
       '/comparative/pan-genomics',
     ],
   },

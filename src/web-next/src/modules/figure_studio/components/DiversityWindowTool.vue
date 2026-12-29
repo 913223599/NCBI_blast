@@ -5,6 +5,7 @@ import SearchableSampleSelect, { type SampleOption } from '../../../components/c
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { formatLength } from '../../../utils/genomeTrackKernel'
 import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioAnnotationSourceItem, StudioPaletteType, StudioRenderResponse } from '../types/studio'
@@ -130,7 +131,17 @@ const annoSelectOptions = computed<SampleOption[]>(() =>
     type: task.sample_type || 'ANNOTATION',
     cdsCount: task.feature_count,
     createdAt: task.created_at,
+    timestamp: task.created_at,
+    tags: [
+      { label: task.sample_type || 'ANNOTATION', tone: 'blue' },
+      { label: `${task.feature_count} CDS`, tone: 'green' },
+    ],
+    stats: [{ label: '总长', value: formatLength(task.genome_length) }],
   }))
+)
+
+const compareSelectOptions = computed<SampleOption[]>(() =>
+  annoSelectOptions.value.filter((item) => item.id !== refTaskId.value)
 )
 
 async function loadSources(): Promise<void> {
@@ -213,20 +224,19 @@ onMounted(() => {
 
       <div v-if="annoTasks.length > 1" class="field">
         <label>{{ t('studio.diversity.compare_label', { count: compareIds.length }) }}</label>
-        <div class="check-list">
-          <label
-            v-for="task in annoTasks.filter((x) => x.task_id !== refTaskId)"
-            :key="task.task_id"
-            class="check-item"
-          >
-            <input
-              type="checkbox"
-              :checked="compareIds.includes(task.task_id)"
-              @change="toggleCompare(task.task_id)"
-            />
-            <span class="check-name">{{ task.task_name }}</span>
-          </label>
-        </div>
+        <SearchableSampleSelect
+          display-mode="inline"
+          :multiple="true"
+          :compact="true"
+          :show-sort="true"
+          max-height="180px"
+          :options="compareSelectOptions"
+          :selected-ids="compareIds"
+          search-placeholder="搜索比对注释任务..."
+          empty-text="暂无可比对的注释任务"
+          item-test-id="diversity-compare-card"
+          @toggle="(item) => toggleCompare(item.id)"
+        />
       </div>
 
       <div class="field">

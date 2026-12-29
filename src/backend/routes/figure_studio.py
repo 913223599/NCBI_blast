@@ -182,8 +182,69 @@ async def render_genome_map(req: GenomeMapRenderRequest):
 
 
 def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
-    genomes: List[ParsedGenomeInput] = []
+    from ...analysis.synteny.engine import SyntenyEngine
+    from ...analysis.synteny.types import SyntenyGenomeSource, SyntenyRunRequest
+
     is_demo = False
+    if req.synteny_task_id:
+        syn_res = data_bridge.get_synteny_manager().get_result(req.synteny_task_id)
+        if syn_res is None:
+            raise ValueError(f"未找到共线性分析任务: {req.synteny_task_id}")
+        render_id, out_dir = data_bridge.create_render_dir("synteny")
+        paths = SyntenyRibbonRenderer.render_from_synteny_result(
+            synteny_result=syn_res,
+            out_dir=out_dir,
+            req=req,
+        )
+        return data_bridge.build_figure_files_and_save_meta(
+            render_id,
+            "synteny",
+            req.title or syn_res.task_name,
+            out_dir,
+            paths,
+            metadata={"is_demo": False, "synteny_task_id": req.synteny_task_id},
+        )
+
+    if req.mode == "nucleotide_ribbon" or req.assembly_task_ids or req.fasta_paths:
+        sources: List[SyntenyGenomeSource] = []
+        for aid in req.assembly_task_ids:
+            sources.append(SyntenyGenomeSource(source_kind="assembly", source_id=aid, label=""))
+        for tid in req.annotation_task_ids:
+            sources.append(SyntenyGenomeSource(source_kind="annotation", source_id=tid, label=""))
+        for gp in req.gbk_paths:
+            sources.append(SyntenyGenomeSource(source_kind="file", source_id=gp, label="", file_path=gp))
+        for fp in req.fasta_paths:
+            sources.append(SyntenyGenomeSource(source_kind="file", source_id=fp, label="", file_path=fp))
+        if len(sources) < 2 and not req.use_demo:
+            raise ValueError("核酸共线性丝带图至少需要 2 条拼接任务、注释任务或 FASTA/GBK 文件")
+        if len(sources) >= 2:
+            syn_req = SyntenyRunRequest(
+                task_name=req.title,
+                genomes=sources,
+                align_mode="hybrid",
+                comparison_scope="adjacent",
+                auto_orient_and_order=req.auto_orient_and_order,
+                include_ani_matrix=False,
+                min_identity=max(30.0, req.min_identity),
+                min_block_length=req.min_block_length,
+            )
+            syn_res = SyntenyEngine().run_analysis(syn_req)
+            render_id, out_dir = data_bridge.create_render_dir("synteny")
+            paths = SyntenyRibbonRenderer.render_from_synteny_result(
+                synteny_result=syn_res,
+                out_dir=out_dir,
+                req=req,
+            )
+            return data_bridge.build_figure_files_and_save_meta(
+                render_id,
+                "synteny",
+                req.title,
+                out_dir,
+                paths,
+                metadata={"is_demo": False, "mode": req.mode},
+            )
+
+    genomes: List[ParsedGenomeInput] = []
     if req.use_demo:
         genomes = data_bridge._build_demo_genomes()
         is_demo = True
@@ -193,7 +254,7 @@ def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
         for gp in req.gbk_paths:
             genomes.append(data_bridge.parse_gbk_source(gbk_path=gp))
     else:
-        raise ValueError("请至少提供 1 个注释任务 ID 或 GenBank 路径，或开启示例模式 (use_demo=True)")
+        raise ValueError("请提供共线性分析任务、至少 2 条拼接/注释任务或序列路径，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("synteny")
     paths = SyntenyRibbonRenderer.render(genomes=genomes, out_dir=out_dir, req=req)

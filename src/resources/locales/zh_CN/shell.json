@@ -113,6 +113,7 @@
   "task_center.engine.phage_discovery": "前噬菌体扫描",
   "task_center.engine.phage_structure": "噬菌体结构",
   "task_center.engine.pan_genomics": "泛基因组",
+  "task_center.engine.synteny": "基因组共线性",
   "task_center.engine.phylo": "系统发育树",
   "task_center.engine.blast": "BLAST 比对",
 

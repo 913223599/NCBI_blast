@@ -334,6 +334,7 @@ async function exportHtmlReport() {
 
 const assemblySendTargets: WorkflowTargetModule[] = [
   'annotation',
+  'synteny',
   'phage_discovery',
   'phage_structure',
   'viewer',

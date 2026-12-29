@@ -2,12 +2,13 @@
 /**
  * AssemblyHistory - 基因组拼接历史任务与队列卡片列表
  */
+import { computed, ref } from 'vue';
 import { useI18n } from '../../../locales';
 import type { AssemblyTaskItem } from '../types';
 
 const { t } = useI18n();
 
-defineProps<{
+const props = defineProps<{
   tasks: AssemblyTaskItem[];
   activeId: string;
   isLoading: boolean;
@@ -17,7 +18,52 @@ const emit = defineEmits<{
   (e: 'select', item: AssemblyTaskItem): void;
   (e: 'delete', taskId: string): void;
   (e: 'refresh'): void;
+  (e: 'compare-synteny', items: AssemblyTaskItem[]): void;
 }>();
+
+const batchCompareMode = ref(false);
+const selectedCompareIds = ref<string[]>([]);
+
+const completedCount = computed(
+  () => props.tasks.filter((tItem) => tItem.status === 'completed').length
+);
+
+const selectedCompareTasks = computed(() => {
+  const set = new Set(selectedCompareIds.value);
+  return props.tasks.filter((tItem) => tItem.status === 'completed' && set.has(tItem.id));
+});
+
+function toggleBatchMode(): void {
+  batchCompareMode.value = !batchCompareMode.value;
+  if (!batchCompareMode.value) {
+    selectedCompareIds.value = [];
+  }
+}
+
+function toggleCompareSelection(item: AssemblyTaskItem): void {
+  if (item.status !== 'completed') return;
+  const idx = selectedCompareIds.value.indexOf(item.id);
+  if (idx >= 0) {
+    selectedCompareIds.value.splice(idx, 1);
+  } else if (selectedCompareIds.value.length < 20) {
+    selectedCompareIds.value.push(item.id);
+  }
+}
+
+function handleCardClick(item: AssemblyTaskItem): void {
+  if (batchCompareMode.value) {
+    toggleCompareSelection(item);
+    return;
+  }
+  emit('select', item);
+}
+
+function launchBatchSynteny(): void {
+  if (selectedCompareTasks.value.length < 2) return;
+  emit('compare-synteny', selectedCompareTasks.value);
+  batchCompareMode.value = false;
+  selectedCompareIds.value = [];
+}
 
 function formatTime(timestamp: number): string {
   if (!timestamp) return '-';
@@ -69,12 +115,25 @@ function getTaskEngineLabel(item: AssemblyTaskItem): string {
   <div class="assembly-history-container">
     <div class="history-header">
       <span class="total-count">{{ t('assembly.history.count', { count: tasks.length }) }}</span>
-      <button type="button" class="refresh-btn" :class="{ 'is-loading': isLoading }" @click="emit('refresh')" :title="t('assembly.history.refresh_title')">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-          <path d="M23 4v6h-6M1 20v-6h6" />
-          <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-        </svg>
-      </button>
+      <div class="header-right-tools">
+        <button
+          v-if="completedCount >= 2"
+          type="button"
+          data-testid="assembly-batch-synteny-toggle"
+          class="compare-toggle-btn"
+          :class="{ active: batchCompareMode }"
+          title="勾选多份已完成拼接任务发起共线性比较"
+          @click="toggleBatchMode"
+        >
+          {{ batchCompareMode ? '退出多选' : '共线性多选' }}
+        </button>
+        <button type="button" class="refresh-btn" :class="{ 'is-loading': isLoading }" @click="emit('refresh')" :title="t('assembly.history.refresh_title')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M23 4v6h-6M1 20v-6h6" />
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+          </svg>
+        </button>
+      </div>
     </div>
 
     <div v-if="tasks.length === 0" class="history-empty">
@@ -90,14 +149,27 @@ function getTaskEngineLabel(item: AssemblyTaskItem): string {
         v-for="item in tasks" 
         :key="item.id" 
         class="history-card"
-        :class="{ 'is-active': item.id === activeId }"
+        :class="{
+          'is-active': !batchCompareMode && item.id === activeId,
+          'is-compare-selected': batchCompareMode && selectedCompareIds.includes(item.id),
+          'is-compare-disabled': batchCompareMode && item.status !== 'completed',
+        }"
         role="button"
         tabindex="0"
-        @click="emit('select', item)"
-        @keydown.enter.prevent="emit('select', item)"
-        @keydown.space.prevent="emit('select', item)"
+        @click="handleCardClick(item)"
+        @keydown.enter.prevent="handleCardClick(item)"
+        @keydown.space.prevent="handleCardClick(item)"
       >
         <div class="card-top">
+          <input
+            v-if="batchCompareMode"
+            type="checkbox"
+            class="compare-chk"
+            :checked="selectedCompareIds.includes(item.id)"
+            :disabled="item.status !== 'completed'"
+            @click.stop
+            @change="toggleCompareSelection(item)"
+          />
           <span class="task-name" :title="item.name || item.id">{{ item.name || item.id }}</span>
           <span class="status-badge" :class="getStatusBadgeClass(item.status)">
             <span v-if="item.status === 'running'" class="pulse-dot"></span>
@@ -127,6 +199,19 @@ function getTaskEngineLabel(item: AssemblyTaskItem): string {
           </button>
         </div>
       </div>
+    </div>
+
+    <div v-if="batchCompareMode" class="batch-compare-footer">
+      <span class="batch-count">已选 {{ selectedCompareTasks.length }} 份</span>
+      <button
+        type="button"
+        data-testid="assembly-batch-synteny-launch"
+        class="batch-launch-btn"
+        :disabled="selectedCompareTasks.length < 2"
+        @click="launchBatchSynteny"
+      >
+        发起共线性比较 ({{ selectedCompareTasks.length }})
+      </button>
     </div>
   </div>
 </template>
@@ -338,5 +423,65 @@ function getTaskEngineLabel(item: AssemblyTaskItem): string {
   color: #ef4444;
   border-color: #fca5a5;
   background: #fee2e2;
+}
+.header-right-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.compare-toggle-btn {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.compare-toggle-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.compare-chk {
+  margin: 0;
+  cursor: pointer;
+}
+.history-card.is-compare-selected {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+.history-card.is-compare-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.batch-compare-footer {
+  padding: 8px 10px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.batch-count {
+  font-size: 0.74rem;
+  color: #475569;
+  font-weight: 600;
+}
+.batch-launch-btn {
+  border: none;
+  background: #2563eb;
+  color: #fff;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.batch-launch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

@@ -127,6 +127,7 @@ def _reset_all_interrupted_task_dbs() -> None:
         ("src.analysis.phage_finder.db", "phage_discovery_db"),
         ("src.analysis.phage_structure.db", "phage_structure_db"),
         ("src.analysis.pan_genomics.db", "pan_genomics_db"),
+        ("src.analysis.synteny.db", "synteny_db"),
     )
     for mod_path, attr_name in db_specs:
         try:
@@ -237,6 +238,7 @@ async def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Tas
         ("src.analysis.phage_finder.manager", "get_phage_discovery_manager", "phage_discovery_queue", "PhageDiscovery (V4.2) 队列引擎已启动 (max_workers=1)"),
         ("src.analysis.phage_structure.manager", "get_phage_structure_manager", "phage_structure_queue", "PhageStructure 结构预测队列引擎已启动 (max_workers=1)"),
         ("src.analysis.pan_genomics.manager", "get_pan_genomics_manager", "pan_genomics_queue", "PanGenomics 泛基因组异步持久化队列引擎已启动 (max_workers=1)"),
+        ("src.analysis.synteny.manager", "get_synteny_manager", "synteny_queue", "Synteny 共线性比较异步持久化队列引擎已启动 (max_workers=1)"),
     )
     for mod_path, getter_name, task_label, ready_msg in queue_registrations:
         try:
@@ -386,6 +388,7 @@ async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
         ("src.analysis.phage_finder.queue", "phage_discovery_queue"),
         ("src.analysis.phage_structure.queue", "phage_structure_queue"),
         ("src.analysis.pan_genomics.queue", "pan_genomics_queue"),
+        ("src.analysis.synteny.queue", "synteny_queue"),
     )
     for mod_path, attr_name in queue_singletons:
         try:
@@ -656,13 +659,14 @@ app.include_router(taxonomy.router)
 app.include_router(core.router)
 
 # 注册基因组拼接与数据库管理路由
-from .routes import assembly, database, annotation, phage_discovery, phage_structure, pan_genomics, sanger_trace, diversity, other_tools, ai_gateway  # noqa: E402
+from .routes import assembly, database, annotation, phage_discovery, phage_structure, pan_genomics, synteny, sanger_trace, diversity, other_tools, ai_gateway  # noqa: E402
 app.include_router(assembly.router, prefix="/api")
 app.include_router(database.router, prefix="/api")
 app.include_router(annotation.router, prefix="/api")
 app.include_router(phage_discovery.router, prefix="/api")
 app.include_router(phage_structure.router, prefix="/api")
 app.include_router(pan_genomics.router, prefix="/api")
+app.include_router(synteny.router, prefix="/api")
 app.include_router(sanger_trace.router)
 app.include_router(diversity.router, prefix="/api")
 app.include_router(other_tools.router, prefix="/api")

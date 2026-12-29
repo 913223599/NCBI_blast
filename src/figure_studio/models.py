@@ -93,15 +93,20 @@ class GenomeMapRenderRequest(BaseModel):
 
 
 class SyntenyRenderRequest(BaseModel):
-    mode: Literal["lovis4u", "clinker"] = "lovis4u"
+    mode: Literal["lovis4u", "clinker", "nucleotide_ribbon"] = "lovis4u"
+    synteny_task_id: Optional[str] = None
     annotation_task_ids: List[str] = Field(default_factory=list)
+    assembly_task_ids: List[str] = Field(default_factory=list)
     gbk_paths: List[str] = Field(default_factory=list)
+    fasta_paths: List[str] = Field(default_factory=list)
     use_demo: bool = False
     min_identity: float = Field(default=35.0, ge=15.0, le=99.0)
+    min_block_length: int = Field(default=500, ge=50, le=500000)
+    auto_orient_and_order: bool = True
     show_identity_labels: bool = False
     show_labels: bool = True
     palette: StudioPaletteType = "nature"
-    title: str = "Comparative Phage Genome Synteny"
+    title: str = "Comparative Genome Synteny"
     formats: List[StudioFormatType] = Field(default_factory=lambda: ["pdf", "svg", "png"])
     dpi: int = Field(default=300, ge=100, le=600)
 

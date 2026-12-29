@@ -74,6 +74,8 @@
   "analysis.tool.phage_structure.desc": "综合识别尾鞘 TSP、MTP、TAP、TTPA/B 与 Virfam 连接器模块区分肌尾/长尾/短尾/非有尾，并定量解析卷尺蛋白 (TMP) polyX 与串联重复标尺。",
   "analysis.tool.pan_genomics.title": "多样本泛基因组比较分析",
   "analysis.tool.pan_genomics.desc": "基于直系同源基因聚类构建核心基因组与特异基因组，解析同源家族得失、受体结合蛋白多态性及溶源/安全性特征。",
+  "analysis.tool.synteny.title": "基因组共线性比较分析",
+  "analysis.tool.synteny.desc": "支持多份拼接基因组（FASTA）与注释基因组直接比对，自动完成多 Contig 参考重排定向，交互探索共线性丝带、点阵图、倒位/易位与特异岛。",
   "analysis.tool.viewer.title": "基因组序列图谱可视化",
   "analysis.tool.viewer.desc": "提供交互式序列与基因特征图谱查看器，支持环形 (Circular) 与线性 (Linear) 双模式，兼容 GenBank 及 GFF3 格式。",
 
@@ -90,7 +92,7 @@
   "studio.tool.genome_map.title": "单株全基因组功能圈图与多轨图",
   "studio.tool.genome_map.desc": "接入 Pharokka/Prokka 注释任务或 GBK 文件，输出正负链 CDS、PHROGs 分类着色、GC Content 与 GC Skew 轨道图谱。",
   "studio.tool.synteny_ribbon.title": "比较基因组共线性丝带图",
-  "studio.tool.synteny_ribbon.desc": "多线程蛋白同源比对，支持 LoVis4u 高亮与 clinker 贝塞尔丝带风格，展示尾丝变异、缺失岛与抗防御基因。",
+  "studio.tool.synteny_ribbon.desc": "支持导入共线性分析任务、拼接基因组或注释基因组，输出核酸双色倒位丝带、LoVis4u 高亮与 clinker 贝塞尔出版级矢量图。",
   "studio.tool.diversity_window.title": "同种多株系核苷酸多样性 (Pi) 热点图",
   "studio.tool.diversity_window.desc": "通过滑窗 Pi 曲线与基因热图定量展示同种或近缘株的局部变异，定位高变受体与蛋白热点并附对照表。",
   "studio.tool.gene_network.title": "蛋白基因共享网络与构成华夫格图",

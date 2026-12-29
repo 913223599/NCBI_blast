@@ -200,6 +200,26 @@ async function handleDeleteTask(taskId: string) {
     }
   }
 }
+
+function handleBatchCompareSynteny(items: AssemblyTaskItem[]) {
+  if (items.length < 2) return;
+  const bus = getWorkflowBusSafe();
+  if (!bus) return;
+  bus.dispatchTo('synteny', {
+    kind: 'fasta',
+    label: `${items.length} 份拼接基因组`,
+    sourceModule: 'assembly',
+    metadata: {
+      genomes: items.map((item) => ({
+        source_kind: 'assembly',
+        source_id: item.id,
+        label: item.name || item.id,
+        sample_id: item.sample_id || undefined,
+        sample_type: item.sample_type || undefined,
+      })),
+    },
+  });
+}
 </script>
 
 <template>
@@ -226,6 +246,7 @@ async function handleDeleteTask(taskId: string) {
         @select="onSelectHistory"
         @delete="handleDeleteTask"
         @refresh="fetchHistory"
+        @compare-synteny="handleBatchCompareSynteny"
       />
     </template>
 

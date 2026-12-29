@@ -100,6 +100,10 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
       stage: '基因组与注释',
       hubTool: 'viewer',
     })
+    expect(router.resolve('/comparative/synteny').meta).toMatchObject({
+      stage: '比较与进化',
+      hubTool: 'synteny',
+    })
     expect(router.resolve('/comparative/pan-genomics').meta).toMatchObject({
       stage: '比较与进化',
       hubTool: 'pan_genomics',
@@ -160,6 +164,7 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
           PhageDiscoveryModule: { template: '<div data-testid="phage-mod">Phage</div>' },
           PhageStructureModule: true,
           PanGenomicsModule: true,
+          SyntenyModule: true,
           GenomeViewerModule: true,
           SangerTraceModule: true,
         },
@@ -173,7 +178,7 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     await analysisW.find('button[class*="back"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/analysis')
-    expect(analysisW.findAll('button.tool-card')).toHaveLength(6)
+    expect(analysisW.findAll('button.tool-card')).toHaveLength(7)
 
     await analysisW.findAll('button.tool-card')[2]!.trigger('click')
     await flushPromises()

@@ -42,6 +42,7 @@ describe('workflowBus 全局跨模块流转总线测试', () => {
       phage_structure: '/genome/phage-structure',
       viewer: '/genome/viewer',
       pan_genomics: '/comparative/pan-genomics',
+      synteny: '/comparative/synteny',
       phylo: '/comparative/phylo',
       studio_genome_map: '/studio/genome-map',
       studio_synteny: '/studio/synteny',

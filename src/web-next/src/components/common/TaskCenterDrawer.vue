@@ -30,6 +30,7 @@ const engineOptions = computed<Array<{ value: EngineFilter; label: string; count
     'phage_discovery',
     'phage_structure',
     'pan_genomics',
+    'synteny',
     'phylo',
     'blast',
   ]

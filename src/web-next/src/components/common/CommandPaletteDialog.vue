@@ -73,6 +73,7 @@ const commands = computed<PaletteCommand[]>(() => {
     { id: 'sub-phage-discovery', label: t('analysis.tool.phage_discovery.title'), group: t('palette.group_analysis_tools'), keywords: 'prophage phage discovery scan 前噬菌体 发现 扫描', route: '/genome/phage-discovery' },
     { id: 'sub-phage-structure', label: t('analysis.tool.phage_structure.title'), group: t('palette.group_analysis_tools'), keywords: 'phage structure tail morphotype virfam tmp 噬菌体 结构 尾型', route: '/genome/phage-structure' },
     { id: 'sub-pan-genomics', label: t('analysis.tool.pan_genomics.title'), group: t('palette.group_analysis_tools'), keywords: 'pangenome pan genomics core accessory 泛基因组 比较', route: '/comparative/pan-genomics' },
+    { id: 'sub-synteny', label: t('analysis.tool.synteny.title'), group: t('palette.group_analysis_tools'), keywords: 'synteny collinearity inversion dotplot blastn assembly 共线性 倒位 易位 点阵图 拼接比较', route: '/comparative/synteny' },
     { id: 'sub-viewer', label: t('analysis.tool.viewer.title'), group: t('palette.group_analysis_tools'), keywords: 'genome viewer genbank gff3 map 图谱 浏览器 可视化', route: '/genome/viewer' },
 
     // FigureStudio 7 个二级子工具

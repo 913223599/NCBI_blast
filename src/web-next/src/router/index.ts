@@ -137,6 +137,19 @@ export const routes: RouteRecordRaw[] = [
 
   // 3. 比较与进化阶段
   {
+    path: '/comparative/synteny',
+    name: 'comparative_synteny',
+    component: () => import('../views/AnalysisView.vue'),
+    meta: {
+      title: '基因组共线性比较分析',
+      titleKey: 'analysis.tool.synteny.title',
+      stage: '比较与进化',
+      stageKey: 'nav.stage.comparative',
+      hubTool: 'synteny',
+      icon: 'analysis',
+    },
+  },
+  {
     path: '/comparative/pan-genomics',
     name: 'comparative_pan_genomics',
     component: () => import('../views/AnalysisView.vue'),
