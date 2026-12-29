@@ -13,6 +13,7 @@ import type {
   GatewayProviderItem,
   LiteratureState,
   OverviewResponse,
+  PhotoCropRect,
   ReportProject,
   ReportProjectListItem,
   SheetOption,
@@ -151,6 +152,9 @@ export function updatePhotoMeta(payload: {
   kind?: string
   included?: boolean
   sample_ids?: string[]
+  crop?: PhotoCropRect
+  width_cm?: number
+  height_cm?: number
 }): Promise<DetectionReportSnapshot> {
   return requestJson('/photos/update', {
     method: 'POST',
@@ -165,8 +169,18 @@ export function deletePhoto(projectId: string, photoId: string): Promise<Detecti
   })
 }
 
-export function photoUrl(projectId: string, photoId: string): string {
-  return resolveApiUrl(`${BASE}/photos/${encodeURIComponent(projectId)}/${encodeURIComponent(photoId)}`)
+export function photoUrl(
+  projectId: string,
+  photoId: string,
+  options?: { raw?: boolean; rev?: string }
+): string {
+  const params = new URLSearchParams()
+  if (options?.raw) params.set('raw', 'true')
+  if (options?.rev) params.set('rev', options.rev)
+  const qs = params.toString()
+  return resolveApiUrl(
+    `${BASE}/photos/${encodeURIComponent(projectId)}/${encodeURIComponent(photoId)}${qs ? `?${qs}` : ''}`
+  )
 }
 
 export function fetchAnimalKb(): Promise<AnimalKbState> {

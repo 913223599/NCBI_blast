@@ -52,7 +52,9 @@ import type {
   GatewayCollabRun,
   GatewayProviderItem,
   GatewayWorkerState,
+  HostDefinition,
   LiteratureState,
+  PhotoCropRect,
   ReportProject,
   ReportProjectListItem,
   ReportStepKey,
@@ -81,6 +83,7 @@ export function useDetectionReport() {
   })
   const tags = ref<string[]>([])
   const categories = ref<string[]>([])
+  const hosts = ref<HostDefinition[]>([])
   const photoKinds = ref<Record<string, string>>({})
   const providers = ref<AiProviderItem[]>([])
   const storageRoot = ref('')
@@ -143,6 +146,7 @@ export function useDetectionReport() {
       aiChannel.value = data.config.ai_channel || 'llm_api'
       tags.value = data.tags
       categories.value = data.categories
+      hosts.value = data.hosts || []
       photoKinds.value = data.photo_kinds
       providers.value = data.providers
       storageRoot.value = data.storage_root
@@ -314,6 +318,9 @@ export function useDetectionReport() {
     kind?: string
     included?: boolean
     sample_ids?: string[]
+    crop?: PhotoCropRect
+    width_cm?: number
+    height_cm?: number
   }): Promise<void> {
     const pid = snapshot.value.project?.project_id
     if (!pid) return
@@ -792,7 +799,7 @@ export function useDetectionReport() {
 
   return {
     activeStep, busy, message, errorMessage, snapshot, projects, config,
-    tags, categories, photoKinds, providers, storageRoot, pendingFile, sheetChoices,
+    tags, categories, hosts, photoKinds, providers, storageRoot, pendingFile, sheetChoices,
     aiChannel, promptText, inboxItems, pairingCode, probeState, animalKb, literature, kbPrefill,
     previewUrl, gatewayProviders, workerStates, collabRun, collabBusy,
     refreshOverview, refreshAuxData, refreshLiterature, refreshGatewayStatus, handleLoadDemo, handleSelectProject,

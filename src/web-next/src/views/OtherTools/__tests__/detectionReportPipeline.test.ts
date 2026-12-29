@@ -6,6 +6,8 @@ import OtherToolsView from '../../OtherToolsView.vue'
 import StepPreviewAndExport from '../modules/detection_report/components/StepPreviewAndExport.vue'
 import StepAiKnowledgeReview from '../modules/detection_report/components/StepAiKnowledgeReview.vue'
 import StepGroupingAndReview from '../modules/detection_report/components/StepGroupingAndReview.vue'
+import StepImportAndMeta from '../modules/detection_report/components/StepImportAndMeta.vue'
+import StepPhotoManager from '../modules/detection_report/components/StepPhotoManager.vue'
 import PathogenLibraryPanel from '../modules/detection_report/components/PathogenLibraryPanel.vue'
 import { applyCopyAbove, planCopyAbove, planFillDown, undoCopyAbove } from '../../../utils/copyAbove'
 import type { DetectionReportSnapshot } from '../modules/detection_report/detectionReportTypes'
@@ -401,5 +403,90 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     await kbWrap.find('[data-testid="kb-tab-memory"]').trigger('click')
     expect(kbWrap.text()).toContain('整理已保存项目的人工标注')
     kbWrap.unmount()
+  })
+
+  it('auto-detects host category in real time, removes jargon button text, and shows 6x6cm two-column photo crop UI', async () => {
+    const snap = makeSnapshot()
+    if (snap.project) {
+      snap.project.meta.species = ''
+      snap.project.meta.animal_category = ''
+      snap.project.photos = [
+        {
+          id: 'b'.repeat(32),
+          filename: 'plate.jpg',
+          mime: 'image/jpeg',
+          size_bytes: 12345,
+          width: 400,
+          height: 200,
+          sha256: 'c'.repeat(64),
+          record_ids: ['S1-1'],
+          kind: 'plate',
+          caption: '菌落图',
+          included: true,
+          crop: { x: 0.25, y: 0, w: 0.5, h: 1 },
+          width_cm: 6.0,
+          height_cm: 6.0,
+        },
+      ]
+    }
+    if (snap.stats) {
+      snap.stats.pathogen.category = {
+        value: '',
+        label: '待选择',
+        source: '待选择',
+        host: '',
+        host_group: '',
+        conflict: false,
+        message: '请填写具体检测对象并选择养殖类别',
+      }
+    }
+
+    const importWrap = mount(StepImportAndMeta, {
+      props: {
+        snapshot: snap,
+        categories: ['淡水水产', '海水水产', '家禽', '家畜', '特种养殖'],
+        hosts: [
+          { name: '牛', group: '牛', categories: ['家畜'], aliases: ['牛', '奶牛'] },
+          { name: '牛蛙', group: '蛙', categories: ['特种养殖', '淡水水产'], aliases: ['牛蛙', 'bullfrog'] },
+        ],
+        busy: false,
+        pendingFile: null,
+        sheetChoices: [],
+      },
+    })
+    await importWrap.find('#dr-meta-species').setValue('牛蛙')
+    expect(importWrap.find('[data-testid="meta-category-select"]').text()).toContain('特种养殖')
+    expect(importWrap.find('[data-testid="live-category-banner"]').text()).toContain('牛蛙')
+    expect(importWrap.find('[data-testid="live-category-banner"]').text()).toContain('特种养殖')
+    importWrap.unmount()
+
+    const grpWrap = mount(StepGroupingAndReview, {
+      props: {
+        snapshot: snap,
+        tags: ['待判断', '重点关注', '致病相关', '条件致病', '环境/常驻菌', '暂不关注', '测序失败', '未匹配'],
+        busy: false,
+      },
+    })
+    const autoBtn = grpWrap.find('[data-testid="auto-fill-pathogen-btn"]')
+    expect(autoBtn.exists()).toBe(true)
+    expect(autoBtn.text()).toBe('按病原库自动填充')
+    expect(grpWrap.text()).not.toContain('未人工项')
+    grpWrap.unmount()
+
+    const photoWrap = mount(StepPhotoManager, {
+      props: {
+        snapshot: snap,
+        photoKinds: { receipt: '收样照片', plate: '分离平板照片', other: '其他附图' },
+        busy: false,
+      },
+    })
+    expect(photoWrap.find('[data-testid="photo-size-badge"]').text()).toContain('6.0 × 6.0 cm')
+    expect(photoWrap.find('[data-testid="photo-size-badge"]').text()).toContain('双栏')
+    expect(photoWrap.find('[data-testid="open-photo-crop-btn"]').exists()).toBe(true)
+    await photoWrap.find('[data-testid="open-photo-crop-btn"]').trigger('click')
+    expect(photoWrap.find('[data-testid="crop-preset-1-1"]').exists()).toBe(true)
+    expect(photoWrap.find('[data-testid="crop-layout-badge"]').text()).toContain('6.0 × 6.0 cm')
+    expect(photoWrap.find('[data-testid="crop-save-btn"]').exists()).toBe(true)
+    photoWrap.unmount()
   })
 })

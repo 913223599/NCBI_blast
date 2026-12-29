@@ -79,6 +79,20 @@ export interface ReportGroup {
   species?: number
 }
 
+export interface HostDefinition {
+  name: string
+  group: string
+  categories: string[]
+  aliases: string[]
+}
+
+export interface PhotoCropRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
 export interface ReportPhoto {
   id: string
   filename: string
@@ -91,6 +105,9 @@ export interface ReportPhoto {
   kind: 'receipt' | 'plate' | 'other'
   caption: string
   included: boolean
+  crop?: PhotoCropRect
+  width_cm?: number
+  height_cm?: number
 }
 
 export interface KnowledgeReference {
@@ -440,6 +457,7 @@ export interface OverviewResponse extends DetectionReportSnapshot {
   tags: string[]
   photo_kinds: Record<string, string>
   categories: string[]
+  hosts?: HostDefinition[]
   providers: AiProviderItem[]
   bridge: { last_seen: string; paired: boolean; pairing_ready: boolean; inbox_count: number }
   storage_root: string

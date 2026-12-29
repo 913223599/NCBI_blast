@@ -28,7 +28,7 @@ from src.analysis.detection_report import (
     project_store as PS,
     sangon_bridge as SB,
 )
-from src.analysis.detection_report.constants import PHOTO_KINDS, TAGS, now_iso
+from src.analysis.detection_report.constants import HOSTS, PHOTO_KINDS, TAGS, now_iso
 from src.analysis.detection_report.paths import (
     get_storage_root,
     load_report_config,
@@ -122,6 +122,7 @@ async def get_overview(project_id: Optional[str] = Query(default=None)) -> Dict[
         "tags": TAGS,
         "photo_kinds": PHOTO_KINDS,
         "categories": PK.CATEGORIES,
+        "hosts": HOSTS,
         "providers": _providers(),
         "bridge": bridge.state(),
         "storage_root": str(get_storage_root()),
@@ -298,14 +299,22 @@ async def upload_photo(
 
 
 @detection_report_router.get("/photos/{project_id}/{photo_id}")
-async def get_photo(project_id: str, photo_id: str) -> Response:
+async def get_photo(
+    project_id: str,
+    photo_id: str,
+    raw: bool = Query(default=False),
+) -> Response:
     try:
         project = _store().load(project_id)
         photo = next((p for p in project.get("photos", []) if p.get("id") == photo_id), None)
         if photo is None:
             raise HTTPException(status_code=404, detail="附图不存在")
-        data = PH.read_photo_bytes(project_id, photo, storage_root=get_storage_root())
-        return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+        data = (
+            PH.read_photo_bytes(project_id, photo, storage_root=get_storage_root())
+            if raw
+            else PH.render_cropped_photo_bytes(project_id, photo, storage_root=get_storage_root())
+        )
+        return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
     except HTTPException:
         raise
     except ValueError as exc:
@@ -332,6 +341,21 @@ async def update_photo_meta(req: DetectionReportPhotoMetaUpdateRequest) -> Dict[
             if any(sid not in current["groups"] for sid in req.sample_ids):
                 raise ValueError("关联样本不存在")
             photo["record_ids"] = [r["id"] for r in current["rows"] if r["group"] in req.sample_ids]
+        if req.crop is not None:
+            photo["crop"] = PH.normalize_crop(
+                req.crop,
+                int(photo.get("width") or 1),
+                int(photo.get("height") or 1),
+            )
+        if req.width_cm is not None or req.height_cm is not None:
+            next_size = dict(photo)
+            if req.width_cm is not None:
+                next_size["width_cm"] = req.width_cm
+            if req.height_cm is not None:
+                next_size["height_cm"] = req.height_cm
+            w_cm, h_cm = PH.normalize_photo_size_cm(next_size)
+            photo["width_cm"] = w_cm
+            photo["height_cm"] = h_cm
         saved = store.save(current)
         return store.build_snapshot(saved, bridge=_bridge())
     except ValueError as exc:

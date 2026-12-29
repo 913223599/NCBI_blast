@@ -1,7 +1,7 @@
 {
   "name": "web-next",
   "private": true,
-  "version": "2.7.155",
+  "version": "2.7.156",
   "type": "module",
   "scripts": {
     "dev": "vite",

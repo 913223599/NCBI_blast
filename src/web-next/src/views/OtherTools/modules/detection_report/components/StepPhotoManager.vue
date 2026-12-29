@@ -3,7 +3,8 @@ import { computed, ref } from 'vue'
 import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { photoUrl } from '../detectionReportApi'
-import type { DetectionReportSnapshot } from '../detectionReportTypes'
+import type { DetectionReportSnapshot, PhotoCropRect, ReportPhoto } from '../detectionReportTypes'
+import PhotoCropDialog from './PhotoCropDialog.vue'
 
 const props = defineProps<{
   snapshot: DetectionReportSnapshot
@@ -13,7 +14,18 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'upload', file: File, kind: string, caption: string, sampleIds: string[]): void
-  (e: 'update', payload: { photo_id: string; caption?: string; kind?: string; included?: boolean }): void
+  (
+    e: 'update',
+    payload: {
+      photo_id: string
+      caption?: string
+      kind?: string
+      included?: boolean
+      crop?: PhotoCropRect
+      width_cm?: number
+      height_cm?: number
+    }
+  ): void
   (e: 'remove', photoId: string): void
 }>()
 
@@ -22,12 +34,31 @@ const fileRef = ref<HTMLInputElement | null>(null)
 const kind = ref('plate')
 const caption = ref('')
 const selectedGroupIds = ref<string[]>([])
+const editingPhoto = ref<ReportPhoto | null>(null)
 
 const totalBytes = computed(() =>
   (props.snapshot.project?.photos || []).reduce((acc, p) => acc + (p.size_bytes || 0), 0)
 )
 const totalMb = computed(() => (totalBytes.value / (1024 * 1024)).toFixed(2))
 const groupList = computed(() => Object.values(props.snapshot.project?.groups || {}))
+
+function photoSizeCm(photo: ReportPhoto): { w: number; h: number } {
+  return {
+    w: typeof photo.width_cm === 'number' ? photo.width_cm : 6.0,
+    h: typeof photo.height_cm === 'number' ? photo.height_cm : 6.0,
+  }
+}
+
+function photoRev(photo: ReportPhoto): string {
+  const c = photo.crop
+  const size = photoSizeCm(photo)
+  return c ? `${c.x}-${c.y}-${c.w}-${c.h}-${size.w}-${size.h}` : `${size.w}-${size.h}`
+}
+
+function previewAspectStyle(photo: ReportPhoto): Record<string, string> {
+  const size = photoSizeCm(photo)
+  return { aspectRatio: `${size.w} / ${size.h}` }
+}
 
 function onFileChange(ev: Event): void {
   const input = ev.target as HTMLInputElement
@@ -43,6 +74,11 @@ function toggleGroup(gid: string): void {
   const idx = selectedGroupIds.value.indexOf(gid)
   if (idx >= 0) selectedGroupIds.value.splice(idx, 1)
   else selectedGroupIds.value.push(gid)
+}
+
+function onSaveCrop(payload: { photo_id: string; crop: PhotoCropRect; width_cm: number; height_cm: number }): void {
+  emit('update', payload)
+  editingPhoto.value = null
 }
 
 async function confirmRemove(photoId: string, filename: string): Promise<void> {
@@ -62,7 +98,9 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
     <div class="dr-section-head">
       <div>
         <h4 id="dr-photo-heading">样本附图管理</h4>
-        <p class="dr-section-sub">图片独立文件存储，不进入 AI 提示词；支持 JPG / PNG / WebP 并自动压缩至 2000px 内。</p>
+        <p class="dr-section-sub">
+          默认居中裁切为 6.0 × 6.0 cm 方形并双栏并排显示，点击「裁切与尺寸」可拖动边框调整。图片独立落盘且不进入 AI 提示词。
+        </p>
       </div>
       <span class="dr-chip info">
         {{ snapshot.project.photos.length }} / 60 张 · {{ totalMb }} / 16.00 MB
@@ -124,10 +162,20 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
     </div>
     <div v-else class="dr-photo-grid">
       <article v-for="(p, pIdx) in snapshot.project.photos" :key="p.id" class="dr-photo-card">
-        <img :src="photoUrl(snapshot.project.project_id, p.id)" :alt="p.caption || p.filename" />
+        <div class="dr-photo-thumb" :style="previewAspectStyle(p)">
+          <img
+            :src="photoUrl(snapshot.project.project_id, p.id, { rev: photoRev(p) })"
+            :alt="p.caption || p.filename"
+          />
+        </div>
         <div class="dr-photo-body">
           <strong style="font-size: 12.5px; word-break: break-all">{{ p.filename }}</strong>
-          <span style="font-size: 11.5px; color: #64748b">{{ photoKinds[p.kind] || p.kind }} · {{ p.width }} x {{ p.height }}</span>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap">
+            <span style="font-size: 11.5px; color: #64748b">{{ photoKinds[p.kind] || p.kind }} · {{ p.width }} × {{ p.height }}</span>
+            <span class="dr-chip info" data-testid="photo-size-badge">
+              {{ photoSizeCm(p).w.toFixed(1) }} × {{ photoSizeCm(p).h.toFixed(1) }} cm · {{ photoSizeCm(p).w <= 7.8 ? '双栏' : '单栏' }}
+            </span>
+          </div>
           <div class="dr-inline-copy">
             <input
               type="text"
@@ -152,12 +200,31 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
               />
               纳入报告
             </label>
-            <button type="button" class="dr-btn sm danger-outline" :disabled="busy" @click="confirmRemove(p.id, p.filename)">
-              删除
-            </button>
+            <div class="dr-bar-right" style="gap: 6px">
+              <button
+                type="button"
+                class="dr-btn sm"
+                :disabled="busy"
+                data-testid="open-photo-crop-btn"
+                @click="editingPhoto = p"
+              >
+                裁切与尺寸
+              </button>
+              <button type="button" class="dr-btn sm danger-outline" :disabled="busy" @click="confirmRemove(p.id, p.filename)">
+                删除
+              </button>
+            </div>
           </div>
         </div>
       </article>
     </div>
+
+    <PhotoCropDialog
+      :project-id="snapshot.project.project_id"
+      :photo="editingPhoto"
+      :busy="busy"
+      @save="onSaveCrop"
+      @close="editingPhoto = null"
+    />
   </section>
 </template>

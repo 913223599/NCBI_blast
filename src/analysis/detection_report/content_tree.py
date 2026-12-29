@@ -36,13 +36,12 @@ def _photo_order(project: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _pairable(project: Dict[str, Any], a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    if PH.sample_ids(project, a) != PH.sample_ids(project, b) or a.get("kind") != b.get("kind"):
-        return False
-    return all(
-        0.8 <= (float(x["width"]) / max(1.0, float(x["height"]))) <= 2.2
-        and len(str(x.get("caption") or "")) < 100
-        for x in (a, b)
-    )
+    del project
+    for item in (a, b):
+        w_cm, _ = PH.normalize_photo_size_cm(item)
+        if w_cm > PH.TWO_COLUMN_MAX_WIDTH_CM or len(str(item.get("caption") or "")) >= 120:
+            return False
+    return True
 
 
 def _missing(value: Any) -> str:

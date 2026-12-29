@@ -44,6 +44,9 @@ class DetectionReportPhotoMetaUpdateRequest(BaseModel):
     kind: Optional[str] = None
     included: Optional[bool] = None
     sample_ids: Optional[List[str]] = None
+    crop: Optional[Dict[str, float]] = None
+    width_cm: Optional[float] = None
+    height_cm: Optional[float] = None
 
 
 class DetectionReportEditsRequest(BaseModel):

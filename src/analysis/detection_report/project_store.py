@@ -22,8 +22,17 @@ from . import importer as IMP
 from . import knowledge_contract as KC
 from . import pathogen_kb as PK
 from . import photos as PH
-from .constants import SCHEMA_VERSION, has_chinese, is_no_hit, normalize_tag, now_iso
-from .paths import atomic_write_text, get_resource_dir, get_storage_root
+from .constants import (
+    SCHEMA_VERSION,
+    has_chinese,
+    infer_control_category,
+    is_control_name,
+    is_no_hit,
+    normalize_tag,
+    now_iso,
+    prefill_no_hit_row,
+)
+from .paths import atomic_write_text, get_resource_dir, get_storage_root, load_report_config
 from .taxonomy import catalog, genus_name
 
 logger = logging.getLogger(__name__)
@@ -340,6 +349,79 @@ def validate_project(project: Dict[str, Any], storage_root: Optional[Path] = Non
     return project
 
 
+def heal_project_defaults(project: Dict[str, Any]) -> bool:
+    """加载旧项目时自动自愈占位默认值、未识别质控组、旧标签与测序失败预填（不覆盖人工改动）。"""
+    changed = False
+    meta = project.get("meta")
+    if isinstance(meta, dict):
+        cfg = load_report_config()
+        method_val = str(meta.get("method") or "")
+        if not method_val.strip() or "上游实验流程待核实" in method_val:
+            new_method = str(cfg.get("default_method") or "").strip()
+            if new_method and new_method != method_val:
+                meta["method"] = new_method
+                changed = True
+        db_val = str(meta.get("database") or "")
+        if not db_val.strip() or "数据库版本待核实" in db_val:
+            new_db = str(cfg.get("default_database") or "").strip()
+            if new_db and new_db != db_val:
+                meta["database"] = new_db
+                changed = True
+
+    groups = project.get("groups")
+    if isinstance(groups, dict):
+        for gid, g in groups.items():
+            if not isinstance(g, dict):
+                continue
+            if (
+                is_control_name(gid)
+                and not g.get("confirmed")
+                and g.get("scope") == "include"
+                and str(g.get("category") or "") in ("", "待分类")
+            ):
+                g["scope"] = "control"
+                g["category"] = infer_control_category(gid)
+                g["phase"] = "不适用"
+                g["phase_source"] = "auto"
+                changed = True
+
+    rows = project.get("rows")
+    if isinstance(rows, list) and isinstance(groups, dict):
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            old_tag = r.get("tag")
+            norm_tag = normalize_tag(old_tag)
+            if old_tag != norm_tag:
+                r["tag"] = norm_tag
+                changed = True
+
+            if (
+                is_no_hit(r)
+                and not str(r.get("note") or "").strip()
+                and r.get("tag") in ("待判断", "未匹配", "测序失败")
+                and r.get("tag_source") not in ("人工标注", "标注表")
+            ):
+                grp = groups.get(r.get("group"), {})
+                is_ctrl = isinstance(grp, dict) and grp.get("scope") == "control"
+                before_tag = r.get("tag")
+                before_note = r.get("note")
+                before_src = r.get("tag_source")
+                prefill_no_hit_row(r, is_control=is_ctrl)
+                if (
+                    r.get("tag") != before_tag
+                    or r.get("note") != before_note
+                    or r.get("tag_source") != before_src
+                ):
+                    changed = True
+
+            new_flags = FS.compute_flags(r)
+            if r.get("flags") != new_flags:
+                r["flags"] = new_flags
+                changed = True
+    return changed
+
+
 class ProjectStore:
     """按 project_id 细粒度加锁的项目存储仓库（替代原全局大锁）。"""
 
@@ -412,7 +494,10 @@ class ProjectStore:
             path = self.project_path(pid)
             if not path.is_file():
                 raise ValueError("找不到指定的检测报告项目")
-            return json.loads(path.read_text(encoding="utf-8"))
+            project: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+            if heal_project_defaults(project):
+                atomic_write_text(path, json.dumps(project, ensure_ascii=False, indent=2) + "\n")
+            return project
 
     def load_optional(self, project_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         try:

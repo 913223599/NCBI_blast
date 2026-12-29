@@ -152,11 +152,13 @@ def _build_figure_nodes(
     photo = block["photo"]
     number = int(block["number"])
     rid = f"rIdBioStationPhoto{number}"
-    max_w = 2.6 if paired else 5.5
-    max_h = 2.35 if paired else 3.6
-    scale = min(max_w * 914400 / max(1, int(photo["width"])), max_h * 914400 / max(1, int(photo["height"])))
-    cx = int(int(photo["width"]) * scale)
-    cy = int(int(photo["height"]) * scale)
+    emu_per_cm = 360000
+    w_cm, h_cm = PH.normalize_photo_size_cm(photo)
+    max_w_cm = 7.0 if paired else 14.5
+    max_h_cm = 18.0
+    scale = min(1.0, max_w_cm / max(0.1, w_cm), max_h_cm / max(0.1, h_cm))
+    cx = int(round(w_cm * scale * emu_per_cm))
+    cy = int(round(h_cm * scale * emu_per_cm))
 
     node = _build_pnode(E, "", "figure")
     pr = node.find("w:pPr", _NS)
@@ -185,7 +187,7 @@ def _build_figure_nodes(
 
     cap = _build_pnode(E, block["caption"], "caption", 21)
     E.SubElement(cap.find("w:pPr", _NS), _q("keepLines"))
-    img_bytes = PH.read_photo_bytes(project["project_id"], photo, storage_root=storage_root)
+    img_bytes = PH.render_cropped_photo_bytes(project["project_id"], photo, storage_root=storage_root)
     images.append((rid, f"media/biostation-photo-{photo['id']}.jpg", img_bytes))
     return node, cap
 

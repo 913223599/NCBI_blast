@@ -24,9 +24,9 @@ _BASE_CSS = (
     "th,td{border:1px solid #d9d9d9;padding:7px 8px;vertical-align:middle;overflow-wrap:anywhere;white-space:pre-line}"
     "th{background:#d9e2f3;text-align:center}"
     "figure{margin:16px 0;text-align:center;break-inside:avoid}"
-    "figure img{display:block;max-width:100%;max-height:360px;width:auto;height:auto;margin:auto}"
+    "figure img{display:block;max-width:100%;height:auto;margin:auto;object-fit:cover}"
     "figcaption{font-size:13px;line-height:1.5;margin:8px 0 14px;overflow-wrap:anywhere}"
-    ".figure-pair{display:flex;gap:16px;break-inside:avoid}.figure-pair figure{width:calc(50% - 8px)}.figure-pair img{max-height:240px}"
+    ".figure-pair{display:flex;justify-content:center;align-items:flex-start;gap:18px;break-inside:avoid}.figure-pair figure{flex:0 1 calc(50% - 9px);min-width:0}"
     ".report-identity{text-align:center;font-size:13px;color:#475569;margin:0 0 22px;padding-bottom:8px;border-bottom:1px solid #e2e8f0}"
     ".report-footer{font-size:12px;line-height:1.5;margin-top:26px;padding-top:10px;border-top:1px solid #e2e8f0;text-align:center;color:#475569}"
     ".report-footer p{margin:0 0 4px}"
@@ -48,10 +48,12 @@ def _render_figure(
     storage_root: Optional[Path],
 ) -> str:
     photo = block["photo"]
-    raw = PH.read_photo_bytes(project["project_id"], photo, storage_root=storage_root)
+    w_cm, h_cm = PH.normalize_photo_size_cm(photo)
+    raw = PH.render_cropped_photo_bytes(project["project_id"], photo, storage_root=storage_root)
     b64 = base64.b64encode(raw).decode("ascii")
     cap = html.escape(str(block["caption"]))
-    return f'<figure><img src="data:image/jpeg;base64,{b64}" alt="{cap}"><figcaption>{cap}</figcaption></figure>'
+    style = f"width:{w_cm:.2f}cm;height:{h_cm:.2f}cm;max-width:100%;height:auto;aspect-ratio:{w_cm:.3f}/{h_cm:.3f};object-fit:cover"
+    return f'<figure><img src="data:image/jpeg;base64,{b64}" alt="{cap}" style="{style}"><figcaption>{cap}</figcaption></figure>'
 
 
 def render_report_html(

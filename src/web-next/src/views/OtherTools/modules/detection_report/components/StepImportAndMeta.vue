@@ -1,15 +1,22 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
-import type { DetectionReportSnapshot, ReportMeta, SheetOption } from '../detectionReportTypes'
+import type { DetectionReportSnapshot, HostDefinition, ReportMeta, SheetOption } from '../detectionReportTypes'
 
 const props = defineProps<{
   snapshot: DetectionReportSnapshot
   categories: string[]
+  hosts?: HostDefinition[]
   busy: boolean
   pendingFile: File | null
   sheetChoices: SheetOption[]
 }>()
+
+function normHostText(val: string): string {
+  return val.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+const AUTO_FIRST_GROUPS = new Set(['鸽', '鹌鹑', '蛙', '龟鳖'])
 
 const emit = defineEmits<{
   (e: 'import-file', file: File, sheet?: string): void
@@ -58,6 +65,68 @@ function saveMeta(): void {
     emit('save-meta', { ...metaDraft.value })
   }
 }
+
+const liveCategory = computed(() => {
+  const fallback = props.snapshot.stats?.pathogen.category ?? {
+    value: '',
+    label: '待选择',
+    source: '待选择',
+    host: '',
+    host_group: '',
+    conflict: false,
+    message: '请填写具体检测对象并选择养殖类别',
+  }
+  const draft = metaDraft.value
+  if (!draft) return fallback
+  const hostList = props.hosts || []
+  const speciesText = normHostText(draft.species || '')
+  const selected = (draft.animal_category || '').trim()
+
+  if (hostList.length === 0) {
+    return fallback
+  }
+
+  let bestLen = 0
+  const bestMatches = new Map<string, HostDefinition>()
+  if (speciesText) {
+    for (const h of hostList) {
+      for (const alias of h.aliases) {
+        const normAlias = normHostText(alias)
+        if (!normAlias || !speciesText.includes(normAlias)) continue
+        if (normAlias.length > bestLen) {
+          bestLen = normAlias.length
+          bestMatches.clear()
+          bestMatches.set(h.name, h)
+        } else if (normAlias.length === bestLen) {
+          bestMatches.set(h.name, h)
+        }
+      }
+    }
+  }
+  const matchedHost = bestMatches.size === 1 ? Array.from(bestMatches.values())[0] ?? null : null
+  let auto = ''
+  if (matchedHost) {
+    if (matchedHost.categories.length === 1 || AUTO_FIRST_GROUPS.has(matchedHost.group)) {
+      auto = matchedHost.categories[0] || ''
+    }
+  }
+  const chosen = selected || auto
+  const conflict = Boolean(selected && matchedHost && !matchedHost.categories.includes(selected))
+  const message = conflict
+    ? '养殖类别与检测对象不一致，请核实后更新建议'
+    : !chosen || !matchedHost
+      ? '请填写具体检测对象并选择养殖类别'
+      : ''
+  return {
+    value: chosen,
+    label: chosen || '待选择',
+    source: selected ? '手动设置' : auto ? '按检测对象识别' : '待选择',
+    host: matchedHost?.name || '',
+    host_group: matchedHost?.group || '',
+    conflict,
+    message,
+  }
+})
 </script>
 
 <template>
@@ -139,13 +208,17 @@ function saveMeta(): void {
       </div>
 
       <div
-        v-if="snapshot.stats.pathogen.category.conflict"
+        v-if="liveCategory.conflict"
         class="dr-banner error"
+        data-testid="live-category-banner"
       >
-        {{ snapshot.stats.pathogen.category.message }}
+        {{ liveCategory.message }}
       </div>
-      <div v-else-if="snapshot.stats.pathogen.category.message" class="dr-banner warn">
-        {{ snapshot.stats.pathogen.category.message }}
+      <div v-else-if="liveCategory.message" class="dr-banner warn" data-testid="live-category-banner">
+        {{ liveCategory.message }}
+      </div>
+      <div v-else-if="liveCategory.host && liveCategory.value" class="dr-banner ok" data-testid="live-category-banner">
+        已自动识别宿主「{{ liveCategory.host }}」（养殖类别：{{ liveCategory.label }}），点击「保存元信息」生效。
       </div>
 
       <div class="dr-grid-3">
@@ -163,8 +236,8 @@ function saveMeta(): void {
         </div>
         <div class="dr-field">
           <label for="dr-meta-category">养殖类别</label>
-          <select id="dr-meta-category" v-model="metaDraft.animal_category" class="dr-input">
-            <option value="">自动识别（当前：{{ snapshot.stats.pathogen.category.label }}）</option>
+          <select id="dr-meta-category" v-model="metaDraft.animal_category" class="dr-input" data-testid="meta-category-select">
+            <option value="">自动识别（当前：{{ liveCategory.label }}）</option>
             <option v-for="cat in categories" :key="cat" :value="cat">{{ cat }}</option>
           </select>
         </div>

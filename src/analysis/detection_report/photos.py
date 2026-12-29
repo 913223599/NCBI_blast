@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import logging
+import math
 import re
 import uuid
 from pathlib import Path
@@ -22,6 +23,76 @@ from .constants import (
 from .paths import atomic_write_bytes, get_storage_root
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_PHOTO_WIDTH_CM = 6.0
+DEFAULT_PHOTO_HEIGHT_CM = 6.0
+MIN_PHOTO_CM = 2.0
+MAX_PHOTO_CM = 15.0
+TWO_COLUMN_MAX_WIDTH_CM = 7.8
+MIN_CROP_FRACTION = 0.05
+
+
+def default_square_crop(width: int, height: int) -> Dict[str, float]:
+    """按原图宽高计算居中最大正方形归一化裁切框。"""
+    w_px = max(1, int(width))
+    h_px = max(1, int(height))
+    side = min(w_px, h_px)
+    cw = side / w_px
+    ch = side / h_px
+    cx = (1.0 - cw) / 2.0
+    cy = (1.0 - ch) / 2.0
+    return {
+        "x": round(cx, 4),
+        "y": round(cy, 4),
+        "w": round(cw, 4),
+        "h": round(ch, 4),
+    }
+
+
+def _to_finite_float(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label}须为数字")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{label}数值无效")
+    return val
+
+
+def normalize_crop(crop: Any, width: int, height: int) -> Dict[str, float]:
+    """校验归一化裁切矩形（缺省时返回居中最大正方形）。"""
+    if crop is None:
+        return default_square_crop(width, height)
+    if not isinstance(crop, dict):
+        raise ValueError("裁切区域格式无效")
+    x = _to_finite_float(crop.get("x"), "裁切起点 X")
+    y = _to_finite_float(crop.get("y"), "裁切起点 Y")
+    w = _to_finite_float(crop.get("w"), "裁切宽度")
+    h = _to_finite_float(crop.get("h"), "裁切高度")
+    if (
+        x < -0.001
+        or y < -0.001
+        or w < MIN_CROP_FRACTION
+        or h < MIN_CROP_FRACTION
+        or x + w > 1.001
+        or y + h > 1.001
+    ):
+        raise ValueError("裁切区域超出图片范围或过小（宽高至少 5%）")
+    x = max(0.0, min(1.0 - MIN_CROP_FRACTION, x))
+    y = max(0.0, min(1.0 - MIN_CROP_FRACTION, y))
+    w = max(MIN_CROP_FRACTION, min(1.0 - x, w))
+    h = max(MIN_CROP_FRACTION, min(1.0 - y, h))
+    return {"x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4)}
+
+
+def normalize_photo_size_cm(photo: Dict[str, Any]) -> tuple[float, float]:
+    """返回附图导出尺寸（厘米），缺省为默认 6.0 × 6.0 cm。"""
+    raw_w = photo.get("width_cm")
+    raw_h = photo.get("height_cm")
+    w_cm = DEFAULT_PHOTO_WIDTH_CM if raw_w is None else _to_finite_float(raw_w, "附图宽度(cm)")
+    h_cm = DEFAULT_PHOTO_HEIGHT_CM if raw_h is None else _to_finite_float(raw_h, "附图高度(cm)")
+    if not (MIN_PHOTO_CM <= w_cm <= MAX_PHOTO_CM) or not (MIN_PHOTO_CM <= h_cm <= MAX_PHOTO_CM):
+        raise ValueError(f"附图尺寸须在 {MIN_PHOTO_CM:.1f} 至 {MAX_PHOTO_CM:.1f} cm 之间")
+    return round(w_cm, 2), round(h_cm, 2)
 
 
 def _short_text(value: Any, limit: int, label: str) -> str:
@@ -109,6 +180,9 @@ def add_photo_bytes(
         "kind": kind,
         "caption": clean_caption,
         "included": True,
+        "crop": default_square_crop(width, height),
+        "width_cm": DEFAULT_PHOTO_WIDTH_CM,
+        "height_cm": DEFAULT_PHOTO_HEIGHT_CM,
     }
     photos.append(photo)
     return photo
@@ -148,6 +222,31 @@ def read_photo_bytes(
     if not path.is_file():
         raise ValueError(f"附图文件丢失：{photo.get('filename', photo['id'])}")
     return path.read_bytes()
+
+
+def render_cropped_photo_bytes(
+    project_id: str,
+    photo: Dict[str, Any],
+    storage_root: Optional[Path] = None,
+) -> bytes:
+    """按附图的归一化裁切框生成导出/预览用 JPEG 字节（缺省居中最大正方形）。"""
+    from PIL import Image
+
+    raw = read_photo_bytes(project_id, photo, storage_root=storage_root)
+    with Image.open(io.BytesIO(raw)) as im:
+        im.load()
+        rgb = im.convert("RGB")
+        crop = normalize_crop(photo.get("crop"), rgb.width, rgb.height)
+        left = max(0, min(rgb.width - 1, int(round(crop["x"] * rgb.width))))
+        top = max(0, min(rgb.height - 1, int(round(crop["y"] * rgb.height))))
+        right = max(left + 1, min(rgb.width, int(round((crop["x"] + crop["w"]) * rgb.width))))
+        bottom = max(top + 1, min(rgb.height, int(round((crop["y"] + crop["h"]) * rgb.height))))
+        if left == 0 and top == 0 and right == rgb.width and bottom == rgb.height:
+            return raw
+        cropped = rgb.crop((left, top, right, bottom))
+        out = io.BytesIO()
+        cropped.save(out, format="JPEG", quality=90, optimize=True)
+        return out.getvalue()
 
 
 def delete_photo(
@@ -198,6 +297,10 @@ def validate_photos(project: Dict[str, Any], storage_root: Optional[Path] = None
             raise ValueError("项目附图总量超过 16MB")
         if hashlib.sha256(raw).hexdigest() != photo.get("sha256"):
             raise ValueError("附图内容校验失败")
+        if photo.get("crop") is not None:
+            normalize_crop(photo.get("crop"), int(photo.get("width") or 1), int(photo.get("height") or 1))
+        if photo.get("width_cm") is not None or photo.get("height_cm") is not None:
+            normalize_photo_size_cm(photo)
 
 
 def sample_ids(project: Dict[str, Any], photo: Dict[str, Any]) -> List[str]:

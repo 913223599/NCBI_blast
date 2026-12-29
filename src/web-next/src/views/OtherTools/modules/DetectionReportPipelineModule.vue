@@ -101,6 +101,7 @@ onMounted(async () => {
       v-if="dr.activeStep.value === 'import'"
       :snapshot="dr.snapshot.value"
       :categories="dr.categories.value"
+      :hosts="dr.hosts.value"
       :busy="dr.busy.value"
       :pending-file="dr.pendingFile.value"
       :sheet-choices="dr.sheetChoices.value"

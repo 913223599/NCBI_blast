@@ -280,3 +280,83 @@ def test_legacy_topics_compatibility_and_actual_16s_db_config(tmp_path, monkeypa
     assert "16S_ribosomal_RNA" in cfg["default_database"]
     assert "2026-10-22" in cfg["default_database"]
     assert "27,646" in cfg["default_database"]
+
+
+def test_photo_crop_default_square_6x6cm_and_two_column_pairing(tmp_path) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    from src.analysis.detection_report import content_tree as CT
+    from src.analysis.detection_report import docx_renderer as DR
+    from src.analysis.detection_report import html_renderer as HR
+    from src.analysis.detection_report import photos as PH
+    from src.analysis.detection_report import project_store as PS
+
+    p = _complete_project()
+    # 上传两张不同类型、不同样本关联的非方形图片，均应默认居中裁切为正方形 6×6 cm 并自动双栏并排
+    p1 = PH.add_photo(
+        p,
+        {
+            "name": "wide.jpg",
+            "data": base64.b64encode(_make_jpeg_bytes(300, 150, (30, 150, 60))).decode("ascii"),
+            "sample_ids": ["2801"],
+            "kind": "plate",
+            "caption": "平板A",
+        },
+        storage_root=tmp_path,
+    )
+    p2 = PH.add_photo(
+        p,
+        {
+            "name": "tall.jpg",
+            "data": base64.b64encode(_make_jpeg_bytes(160, 320, (200, 100, 30))).decode("ascii"),
+            "sample_ids": [],
+            "kind": "receipt",
+            "caption": "收样B",
+        },
+        storage_root=tmp_path,
+    )
+    assert p1["width_cm"] == pytest.approx(6.0)
+    assert p1["height_cm"] == pytest.approx(6.0)
+    assert p1["crop"]["x"] == pytest.approx(0.25, abs=0.01)
+    assert p1["crop"]["y"] == pytest.approx(0.0, abs=0.01)
+    assert p1["crop"]["w"] == pytest.approx(0.5, abs=0.01)
+    assert p1["crop"]["h"] == pytest.approx(1.0, abs=0.01)
+
+    cropped_bytes = PH.render_cropped_photo_bytes(p["project_id"], p1, storage_root=tmp_path)
+    with Image.open(io.BytesIO(cropped_bytes)) as im:
+        assert im.width == im.height == 150
+
+    # 自定义裁切框与尺寸校验通过
+    p2["crop"] = {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.6}
+    p2["width_cm"] = 6.0
+    p2["height_cm"] = 6.0
+    PH.validate_photos(p, storage_root=tmp_path)
+
+    # 非法裁切或尺寸应被拦截
+    bad_p = PS.ProjectStore(tmp_path).copy_project(p)
+    bad_p["photos"][0]["width_cm"] = 30.0
+    with pytest.raises(ValueError, match="尺寸"):
+        PH.validate_photos(bad_p, storage_root=tmp_path)
+
+    bad_crop = PS.ProjectStore(tmp_path).copy_project(p)
+    bad_crop["photos"][0]["crop"] = {"x": 0.8, "y": 0.0, "w": 0.5, "h": 0.5}
+    with pytest.raises(ValueError, match="裁切"):
+        PH.validate_photos(bad_crop, storage_root=tmp_path)
+
+    # 内容树：两张默认 6×6 cm 附图应自动双栏并排（不再限制同组同类型）
+    stats = PS.compute_stats(p)
+    blocks = CT.build(p, False, stats)
+    fig_blocks = [b for b in blocks if b["kind"] == "figure"]
+    assert len(fig_blocks) == 2
+    assert fig_blocks[0].get("pair_next") is True
+
+    # DOCX 输出精确 cx=cy=6*360000=2160000 EMU
+    docx_bytes = DR.make_docx(p, final=False, stats_data=stats, storage_root=tmp_path)
+    with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+        assert 'cx="2160000" cy="2160000"' in doc_xml
+        assert '<w:gridCol w:w="4150"/>' in doc_xml
+
+    # HTML 输出包含 6.00cm 与 figure-pair
+    html_doc = HR.render_report_html(p, final=False, editing=False, stats_data=stats, storage_root=tmp_path)
+    assert "6.00cm" in html_doc
+    assert "figure-pair" in html_doc

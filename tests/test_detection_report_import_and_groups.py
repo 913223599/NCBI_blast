@@ -237,3 +237,162 @@ def test_control_auto_detection_and_sequencing_failed_prefill() -> None:
     assert renamed["groups"]["质控2"]["scope"] == "control"
     assert renamed["groups"]["质控2"]["phase"] == "不适用"
     assert renamed["groups"]["质控2"]["category"] != "待分类"
+
+
+def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path) -> None:
+    import json
+
+    from src.analysis.detection_report.project_store import ProjectStore
+
+    pid = "1" * 32
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True)
+    legacy_project = {
+        "schema": 1,
+        "project_id": pid,
+        "created": "2026-12-24T10:00:00+08:00",
+        "modified": "2026-12-24T10:00:00+08:00",
+        "source_name": "16S鉴定结果.csv",
+        "source_sha256": "0" * 64,
+        "meta": {
+            "title": "旧项目",
+            "report_number": "",
+            "report_date": "",
+            "collection_date": "",
+            "received_date": "",
+            "species": "",
+            "animal_category": "",
+            "pond": "",
+            "client": "",
+            "logistics": "",
+            "received": "",
+            "method": "16S rRNA 基因序列比对分析；上游实验流程待核实",
+            "database": "上游导出结果含 NR 访问号；数据库版本待核实",
+            "reviewer": "",
+        },
+        "groups": {
+            "质控": {
+                "id": "质控",
+                "name": "",
+                "category": "待分类",
+                "pond": "",
+                "phase": "待确认",
+                "phase_source": "",
+                "label": "",
+                "scope": "include",
+                "confirmed": False,
+                "reason": "",
+            },
+            "手工组": {
+                "id": "手工组",
+                "name": "自定义",
+                "category": "肝脏",
+                "pond": "P1",
+                "phase": "处理前",
+                "phase_source": "manual",
+                "label": "",
+                "scope": "include",
+                "confirmed": True,
+                "reason": "",
+            },
+        },
+        "rows": [
+            {
+                "id": "质控",
+                "group": "质控",
+                "species": "测序失败 浓度低",
+                "latin": "测序失败",
+                "distribution": "-",
+                "identity": None,
+                "evalue": "",
+                "accession": "",
+                "title": "",
+                "query": "q1",
+                "tag": "未匹配",
+                "tag_source": "auto",
+                "note": "",
+                "reviewed": False,
+                "included": True,
+                "exclude_reason": "",
+                "flags": [],
+            },
+            {
+                "id": "S1",
+                "group": "手工组",
+                "species": "维氏气单胞菌",
+                "latin": "Aeromonas veronii",
+                "distribution": "维氏气单胞菌(100%)",
+                "identity": 99.8,
+                "evalue": "0",
+                "accession": "NR_1",
+                "title": "",
+                "query": "q2",
+                "tag": "致病相关待核实",
+                "tag_source": "人工标注",
+                "note": "人工保留备注",
+                "reviewed": True,
+                "included": True,
+                "exclude_reason": "",
+                "flags": [],
+            },
+        ],
+        "taxon_names": {},
+        "genus_names": {},
+        "photos": [],
+        "report_edits": {},
+        "summary_manual": {},
+        "qc_review": "",
+        "qc_ack": False,
+        "knowledge": {
+            "interpretation": "",
+            "limitations": "",
+            "recommendations": "",
+            "references": [],
+            "reference_mode": "cited",
+            "approved": False,
+            "basis": "",
+        },
+        "audit": [],
+    }
+    json_path = projects_dir / f"{pid}.json"
+    json_path.write_text(json.dumps(legacy_project, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    store = ProjectStore(tmp_path)
+    loaded = store.load(pid)
+
+    assert "分离纯化" in loaded["meta"]["method"]
+    assert "16S_ribosomal_RNA" in loaded["meta"]["database"]
+    assert "待核实" not in loaded["meta"]["method"]
+    assert "待核实" not in loaded["meta"]["database"]
+    # 未确认的「质控」组自动升级为 control
+    assert loaded["groups"]["质控"]["scope"] == "control"
+    assert loaded["groups"]["质控"]["phase"] == "不适用"
+    assert loaded["groups"]["质控"]["category"] == "质控对照"
+    # 已确认的手工组保持不变
+    assert loaded["groups"]["手工组"]["category"] == "肝脏"
+    assert loaded["groups"]["手工组"]["scope"] == "include"
+    # 测序失败行自动预填标签和备注
+    qc_row = next(r for r in loaded["rows"] if r["id"] == "质控")
+    assert qc_row["tag"] == "测序失败"
+    assert "浓度低" in qc_row["note"]
+    assert "测序失败" in qc_row["flags"]
+    # 旧标签自动归一，人工备注不被覆盖
+    s1_row = next(r for r in loaded["rows"] if r["id"] == "S1")
+    assert s1_row["tag"] == "致病相关"
+    assert s1_row["note"] == "人工保留备注"
+    # 写回磁盘后再读保持自愈结果
+    persisted = json.loads(json_path.read_text(encoding="utf-8"))
+    assert persisted["groups"]["质控"]["scope"] == "control"
+
+    # 用户显式修改为自定义 method/database 后不应被覆盖
+    custom_pid = "2" * 32
+    custom_project = json.loads(json.dumps(legacy_project, ensure_ascii=False))
+    custom_project["project_id"] = custom_pid
+    custom_project["meta"]["method"] = "自定义方法描述"
+    custom_project["meta"]["database"] = "自定义数据库 v9"
+    (projects_dir / f"{custom_pid}.json").write_text(
+        json.dumps(custom_project, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    loaded_custom = store.load(custom_pid)
+    assert loaded_custom["meta"]["method"] == "自定义方法描述"
+    assert loaded_custom["meta"]["database"] == "自定义数据库 v9"

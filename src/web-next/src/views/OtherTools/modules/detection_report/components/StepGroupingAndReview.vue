@@ -284,8 +284,8 @@ function adoptAllAutoAdvice(): void {
     if (adoptRowAdvice(row)) count += 1
   }
   quickNotice.value = count > 0
-    ? `已按病原资料库建议更新 ${count} 条未人工修改记录（人工标注与已复核记录已保留），请核对后点击保存`
-    : '没有可批量采用的未人工修改记录'
+    ? `已按病原资料库建议填充 ${count} 条未手动标注的记录（已手动标注和已复核的记录已保留），请核对后点击保存`
+    : '没有需要自动填充的记录（已手动标注和已复核的记录不会被覆盖）'
 }
 
 function openLibraryForRow(row: ReportRow): void {
@@ -350,8 +350,15 @@ const pendingTaxonNames = computed(() =>
         <template v-if="snapshot.stats.pathogen.entry_count">（{{ snapshot.stats.pathogen.entry_count }} 菌种）</template>
       </span>
       <div class="dr-bar-right">
-        <button type="button" class="dr-btn sm" :disabled="busy" @click="adoptAllAutoAdvice">
-          采用病原库建议（未人工项）
+        <button
+          type="button"
+          class="dr-btn sm"
+          :disabled="busy"
+          title="仅为尚未手动修改且未复核的菌种填充病原库建议标签，不会覆盖已选标注"
+          data-testid="auto-fill-pathogen-btn"
+          @click="adoptAllAutoAdvice"
+        >
+          按病原库自动填充
         </button>
         <button type="button" class="dr-btn sm" @click="emit('open-library')">
           打开病原资料库
