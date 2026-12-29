@@ -29,6 +29,7 @@ from src.core.compat import win_no_window_flags
 from src.core.wsl_runtime import wsl_get_best_distro
 
 from .manager import SPADES_FRUGAL_MIN_VERSION, compare_versions, get_spades_manager
+from .runtime_libs import is_gcc_runtime_compat_error
 
 logger = logging.getLogger("Assembly.SpadesRunner")
 
@@ -57,16 +58,30 @@ SPADES_EXIT_CODE_MESSAGES: Dict[int, str] = {
 _KMER_LIST_RE = re.compile(r"^\d+(?:,\d+)*$")
 _SPADES_NODE_COV_RE = re.compile(r"(?:^|_)cov_(\d+(?:\.\d+)?)", re.IGNORECASE)
 _SPADES_K_STAGE_RE = re.compile(r"={2,}\s*K(\d+)\s+(started|finished)", re.IGNORECASE)
+_MISSING_SYMBOL_RE = re.compile(
+    r"version\s+[`'\"]?(GLIBCXX_[0-9.]+|GLIBC_[0-9.]+|CXXABI_[0-9.]+|GCC_[0-9.]+|GOMP_[0-9.]+)[`'\"]?\s+not found",
+    re.IGNORECASE,
+)
+_MISSING_SHARED_LIB_RE = re.compile(r"error while loading shared libraries:\s*([^\s:]+)", re.IGNORECASE)
 
+# 仅匹配真实阶段起止日志，严禁匹配参数回显（如 MismatchCorrector will be SKIPPED）或异常退出致谢行
 _SPADES_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("Starting SPAdes", "SPAdes pipeline started", "Command line:"), 12, "初始化 SPAdes 拼接引擎与输入校验..."),
-    (("Read error correction started", "spades-hammer"), 18, "SPAdes 读段纠错中 (BayesHammer)..."),
+    (("Read error correction started", "BayesHammer started"), 18, "SPAdes 读段纠错中 (BayesHammer)..."),
     (("Read error correction finished",), 28, "读段纠错完成，准备多阶 K-mer 建图..."),
     (("Assembling started",), 32, "SPAdes 多阶 De Bruijn 图构建中..."),
-    (("Mismatch correction started", "MismatchCorrector"), 84, "SPAdes 错配与短插入缺失校正中..."),
+    (("Mismatch correction started",), 84, "SPAdes 错配与短插入缺失校正中..."),
     (("Mismatch correction finished",), 87, "错配校正完成，整理最终序列..."),
     (("Writing GFA graph", "Breaking scaffolds started", "Copy files started"), 89, "SPAdes 重复解析与支架输出中..."),
-    (("SPAdes pipeline finished", "Thank you for using SPAdes"), 95, "SPAdes 拼接完成，正在规范化产物与指标..."),
+    (("SPAdes pipeline finished",), 95, "SPAdes 拼接完成，正在规范化产物与指标..."),
+)
+
+_SPADES_BOILERPLATE_ERR_SUBSTRS: Tuple[str, ...] = (
+    "if the reason for this error is unclear",
+    "spades finished with the following error code",
+    "please provide us with params.txt",
+    "spades log can be found here",
+    "thank you for using spades",
 )
 
 
@@ -75,16 +90,48 @@ def diagnose_spades_exit_code(returncode: int, log_tail: str = "") -> str:
     if returncode in SPADES_EXIT_CODE_MESSAGES:
         return SPADES_EXIT_CODE_MESSAGES[returncode]
 
-    low = (log_tail or "").lower()
+    raw_tail = log_tail or ""
+    low = raw_tail.lower()
+
+    sym_match = _MISSING_SYMBOL_RE.search(raw_tail)
+    if sym_match:
+        missing_sym = sym_match.group(1)
+        if missing_sym.upper().startswith("GLIBC_"):
+            return (
+                f"SPAdes 底层系统库版本不兼容（宿主机缺少 {missing_sym}），"
+                "请升级 WSL Linux 发行版后重试"
+            )
+        return (
+            f"SPAdes 底层 C++ 运行库不兼容（宿主机缺少 {missing_sym}），"
+            "请在「设置 → 软件更新」点击一键修复/重装 SPAdes 以补齐独立 C++ 运行时库"
+        )
+
+    so_match = _MISSING_SHARED_LIB_RE.search(raw_tail)
+    if so_match:
+        missing_so = so_match.group(1)
+        return (
+            f"SPAdes 缺少底层共享库 {missing_so}，"
+            "请在「设置 → 软件更新」点击一键修复/重装 SPAdes 运行时"
+        )
+
     if "memory limit exceeded" in low or "bad_alloc" in low or "out of memory" in low:
         return SPADES_EXIT_CODE_MESSAGES[68]
     if "paired-end" in low and "meta" in low:
         return "SPAdes 宏基因组模式 (--meta) 要求提供双端测序数据 (R1/R2)"
     if "unsupported" in low and "frugal" in low:
         return "当前 SPAdes 版本不支持 --frugal 参数，请在「设置 → 软件更新」升级至 SPAdes v4.3.0+"
-    if log_tail:
+    if raw_tail:
+        lines = [ln.strip() for ln in raw_tail.splitlines() if ln.strip()]
+        filtered = [
+            ln for ln in lines
+            if not any(bp in ln.lower() for bp in _SPADES_BOILERPLATE_ERR_SUBSTRS)
+        ]
+        # 优先提取 SPAdes 显式错误行（== Error ==）或底层工具真实报错行
+        explicit_err = next((ln for ln in reversed(filtered) if "== error ==" in ln.lower()), "")
+        if explicit_err:
+            return f"SPAdes 执行失败 (退出码 {returncode}): {explicit_err[:220]}"
         last_err = next(
-            (ln.strip() for ln in reversed(log_tail.splitlines()) if "error" in ln.lower()),
+            (ln for ln in reversed(filtered) if any(k in ln.lower() for k in ("error", "not found", "failed", "exception"))),
             "",
         )
         if last_err:
@@ -452,19 +499,49 @@ async def run_spades_assembly(
     """执行完整 SPAdes 拼接流程（可选 Fastp 质控 + SPAdes 运行 + 产物规范化）。"""
     t_start = time.time()
     mgr = get_spades_manager()
-    status = await asyncio.to_thread(mgr.get_status, probe_version=True)
-    spades_cmd, is_wsl, source, exe_path = mgr.resolve_runner()
-    if not spades_cmd or not status.get("ready"):
-        hint = status.get("hint") or "未检测到可用的 SPAdes 引擎，请在「设置 → 软件更新」一键安装 SPAdes v4.3.0+"
-        return False, hint, {}
-
-    spades_version = str(status.get("version") or "")
-    mode_key = _resolve_spades_mode(params, sample_type)
 
     def _log(msg: str) -> None:
         logger.info(msg)
         if on_log:
             on_log(msg)
+
+    status = await asyncio.to_thread(mgr.get_status, probe_version=True)
+    spades_cmd, is_wsl, source, exe_path = mgr.resolve_runner()
+
+    # 运行前自愈：若托管 SPAdes 仅因宿主缺少新版 GLIBCXX/libstdc++ 不可用，自动在线补齐约 7 MB 独立运行库
+    probe_reason = str(status.get("error") or status.get("hint") or "")
+    if (
+        spades_cmd
+        and not status.get("ready")
+        and source == "managed"
+        and is_gcc_runtime_compat_error(probe_reason)
+    ):
+        _log(f"[SPAdes] {probe_reason}")
+        _log("[SPAdes] 正在自动补齐独立 C++ 运行时库 (libstdc++/libgcc/libgomp, ~7 MB)...")
+        if on_progress:
+            on_progress(4.0, "正在自动补齐 SPAdes 独立 C++ 运行时库...")
+        repair_res = await asyncio.to_thread(
+            mgr.repair_managed_runtime_libs,
+            progress_cb=lambda _p, m: _log(f"[SPAdes 运行库] {m}"),
+        )
+        if repair_res.get("success"):
+            _log("[SPAdes] 独立 C++ 运行时库补齐完成，继续执行基因组拼接。")
+            status = await asyncio.to_thread(mgr.get_status, probe_version=True)
+            spades_cmd, is_wsl, source, exe_path = mgr.resolve_runner()
+        else:
+            repair_err = str(repair_res.get("error") or "未知错误")
+            return (
+                False,
+                f"{probe_reason}；自动补齐运行库失败 ({repair_err})，请在「设置 → 软件更新」重试修复 SPAdes",
+                {},
+            )
+
+    if not spades_cmd or not status.get("ready"):
+        hint = status.get("hint") or status.get("error") or "未检测到可用的 SPAdes 引擎，请在「设置 → 软件更新」一键安装 SPAdes v4.3.0+"
+        return False, hint, {}
+
+    spades_version = str(status.get("version") or "")
+    mode_key = _resolve_spades_mode(params, sample_type)
 
     _log(f"[SPAdes] 使用引擎: v{spades_version or 'unknown'} (来源: {source}, 路径: {exe_path})")
     run_r1, run_r2 = await _maybe_run_fastp_qc(

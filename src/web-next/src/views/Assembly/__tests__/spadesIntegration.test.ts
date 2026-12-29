@@ -191,4 +191,79 @@ describe('SPAdes 4.3 拼接引擎与软件跟踪升级前端测试', () => {
 
     wrapper.unmount()
   })
+
+  it('SPAdes 已安装但运行库不兼容时显示修复状态与修复按钮', async () => {
+    apiGetMock.mockImplementation((url: string) => {
+      if (url.includes('/api/assembly/engines')) {
+        return Promise.resolve({
+          data: {
+            default_engine: 'ngcs',
+            engines: [
+              {
+                id: 'ngcs',
+                name: 'NGCS',
+                label: 'NGCS 内置引擎',
+                ready: true,
+                installed: true,
+                version: 'C++20',
+                supported_techs: ['ILLUMINA', 'NANOPORE', 'PACBIO_HIFI', 'HYBRID'],
+                description: 'built-in',
+              },
+              {
+                id: 'spades',
+                name: 'SPAdes',
+                label: 'SPAdes 拼接引擎',
+                ready: false,
+                installed: true,
+                version: '4.3.0',
+                recommended_version: '4.3.0',
+                source: 'managed',
+                supports_frugal: true,
+                supported_techs: ['ILLUMINA', 'HYBRID'],
+                hint: '检测到宿主机缺少 GLIBCXX_3.4.31，请前往设置页修复运行库。',
+                description: 'spades',
+              },
+            ],
+          },
+        })
+      }
+      if (url.includes('/api/settings/update/spades/status')) {
+        return Promise.resolve({
+          installed: true,
+          ready: false,
+          version: '4.3.0',
+          source: 'managed',
+          exec_mode: 'wsl',
+          wsl_available: true,
+          recommended_version: '4.3.0',
+          supports_frugal: true,
+          managed_dir: 'tools/runtime/spades',
+          releases_url: 'https://github.com/ablab/spades/releases',
+          error: 'SPAdes 核心动态库不兼容：宿主机缺少 GLIBCXX_3.4.31',
+          hint: '检测到宿主机缺少 GLIBCXX_3.4.31，可点击一键修复补齐独立 C++ 运行库。',
+          upgrade_running: false,
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    const setupWrapper = mount(AssemblySetup, {
+      props: { isRunning: false, isBusy: false },
+    })
+    await flushPromises()
+    expect(setupWrapper.text()).toContain('需修复运行库')
+    await setupWrapper.find('[data-testid="engine-radio-spades"]').setValue(true)
+    await flushPromises()
+    expect(setupWrapper.text()).toContain('GLIBCXX_3.4.31')
+    expect(setupWrapper.text()).toContain('修复')
+    setupWrapper.unmount()
+
+    const cardWrapper = mount(SpadesUpdateCard)
+    await flushPromises()
+    const repairBtn = cardWrapper.find('[data-testid="spades-quick-install-btn"]')
+    expect(repairBtn.exists()).toBe(true)
+    expect(repairBtn.text()).toContain('修复')
+    expect(cardWrapper.text()).toContain('GLIBCXX_3.4.31')
+    cardWrapper.unmount()
+  })
 })

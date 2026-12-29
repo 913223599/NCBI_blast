@@ -36,6 +36,13 @@ from src.core.http_guard import (
 from src.core.wsl_runtime import wsl_get_best_distro, wsl_is_available
 from src.utils.archive_guard import safe_extract_tar, safe_extract_zip
 
+from .runtime_libs import (
+    has_bundled_gcc_libs,
+    is_gcc_runtime_compat_error,
+    probe_spades_core_compat,
+    provision_spades_gcc_runtime_libs,
+)
+
 logger = logging.getLogger("Assembly.SpadesManager")
 
 SPADES_GITHUB_REPO = "ablab/spades"
@@ -282,17 +289,30 @@ class SpadesRuntimeManager:
         except ValueError:
             return WSLManager.to_wsl_path(str(win_path))
 
-    def _build_runner_for_local_script(self, script_path: Path) -> Tuple[Optional[List[str]], str]:
+    def _build_runner_for_local_script(
+        self,
+        script_path: Path,
+        *,
+        use_ld_library_path: bool = False,
+    ) -> Tuple[Optional[List[str]], str]:
         """根据运行平台为本地 spades.py 构造可直接执行的命令前缀。"""
         sys_low = platform.system().lower()
+        lib_dir = script_path.parent.parent / "lib"
+        attach_ld = bool(use_ld_library_path and lib_dir.is_dir())
+
         if sys_low == "windows":
             if not self._wsl_available():
                 return None, "wsl_missing"
             distro = wsl_get_best_distro()
             wsl_script = self._to_wsl_exec_path(script_path)
+            if attach_ld:
+                wsl_lib = self._to_wsl_exec_path(lib_dir)
+                return ["wsl", "-d", distro, "env", f"LD_LIBRARY_PATH={wsl_lib}", "python3", wsl_script], "wsl"
             return ["wsl", "-d", distro, "python3", wsl_script], "wsl"
 
         py_bin = shutil.which("python3") or shutil.which("python") or "python3"
+        if attach_ld and sys_low == "linux":
+            return ["env", f"LD_LIBRARY_PATH={lib_dir}", py_bin, str(script_path)], "native"
         return [py_bin, str(script_path)], "native"
 
     def resolve_runner(self) -> Tuple[Optional[List[str]], bool, str, str]:
@@ -306,9 +326,10 @@ class SpadesRuntimeManager:
             if cmd:
                 return cmd, (exec_mode == "wsl"), override_src, str(override_path)
 
-        managed_path, _meta = self._resolve_managed_spades_py()
+        managed_path, meta = self._resolve_managed_spades_py()
         if managed_path is not None:
-            cmd, exec_mode = self._build_runner_for_local_script(managed_path)
+            use_ld = bool(meta.get("needs_ld_library_path", False))
+            cmd, exec_mode = self._build_runner_for_local_script(managed_path, use_ld_library_path=use_ld)
             if cmd:
                 return cmd, (exec_mode == "wsl"), "managed", str(managed_path)
 
@@ -336,8 +357,58 @@ class SpadesRuntimeManager:
 
         return None, False, "none", ""
 
-    def _probe_executable_version(self, cmd_prefix: Sequence[str]) -> Tuple[bool, str, str]:
-        """执行 `spades.py --version` 验证二进制可用并提取精确版本号。"""
+    def _is_linux_x86_64_target(self) -> bool:
+        sys_low = platform.system().lower()
+        mach_low = platform.machine().lower()
+        if sys_low == "darwin":
+            return False
+        return ("arm" not in mach_low) and ("aarch64" not in mach_low)
+
+    def _resolve_core_probe_target(
+        self,
+        cmd_prefix: Sequence[str],
+        script_path: Optional[Path] = None,
+    ) -> Tuple[str, bool, str, str, bool]:
+        """
+        从执行前缀或本地脚本路径推导 `spades-core` ELF 探针目标。
+        返回: (core_exec_path, is_wsl, distro, env_lib_dir, ignore_missing_binary)
+        """
+        is_wsl = bool(len(cmd_prefix) >= 3 and cmd_prefix[0].lower() == "wsl" and cmd_prefix[1] == "-d")
+        distro = str(cmd_prefix[2]) if is_wsl else ""
+        env_lib_dir = ""
+        for tok in cmd_prefix:
+            if tok.startswith("LD_LIBRARY_PATH="):
+                env_lib_dir = tok.split("=", 1)[1]
+                break
+
+        if script_path is not None:
+            core_local = script_path.parent / "spades-core"
+            if not core_local.is_file():
+                return "", is_wsl, distro, env_lib_dir, True
+            core_exec = self._to_wsl_exec_path(core_local) if is_wsl else str(core_local)
+            return core_exec, is_wsl, distro, env_lib_dir, False
+
+        if not cmd_prefix:
+            return "", is_wsl, distro, env_lib_dir, True
+        last_arg = str(cmd_prefix[-1]).strip()
+        if not last_arg.endswith("spades.py"):
+            return "", is_wsl, distro, env_lib_dir, True
+        if is_wsl:
+            parent = last_arg.rsplit("/", 1)[0] if "/" in last_arg else ""
+            core_exec = f"{parent}/spades-core" if parent else "spades-core"
+            return core_exec, True, distro, env_lib_dir, True
+        core_path = Path(last_arg).parent / "spades-core"
+        if core_path.is_file():
+            return str(core_path), False, "", env_lib_dir, False
+        return "", False, "", env_lib_dir, True
+
+    def _probe_executable_version(
+        self,
+        cmd_prefix: Sequence[str],
+        *,
+        script_path: Optional[Path] = None,
+    ) -> Tuple[bool, str, str]:
+        """执行 `spades.py --version` 并实测 `spades-core` ELF 动态链接符号兼容性。"""
         try:
             res = subprocess.run(
                 [*cmd_prefix, "--version"],
@@ -350,12 +421,29 @@ class SpadesRuntimeManager:
             )
             combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
             ver = parse_spades_version_text(combined)
-            if res.returncode == 0 and ver:
-                return True, ver, ""
-            detail = combined.splitlines()[-1] if combined else f"退出码 {res.returncode}"
-            return False, ver, detail[:240]
+            if res.returncode != 0 or not ver:
+                detail = combined.splitlines()[-1] if combined else f"退出码 {res.returncode}"
+                return False, ver, detail[:240]
         except Exception as exc:
             return False, "", str(exc)
+
+        if platform.system().lower() != "darwin":
+            core_exec, is_wsl, distro, env_lib_dir, ignore_missing = self._resolve_core_probe_target(
+                cmd_prefix,
+                script_path=script_path,
+            )
+            if core_exec:
+                core_ok, core_err, _is_gcc = probe_spades_core_compat(
+                    core_exec,
+                    is_wsl=is_wsl,
+                    distro=distro,
+                    env_lib_dir=env_lib_dir,
+                    ignore_missing_binary=ignore_missing,
+                )
+                if not core_ok:
+                    return False, ver, core_err[:260]
+
+        return True, ver, ""
 
     def get_status(self, *, probe_version: bool = True, use_cache: bool = False) -> Dict[str, Any]:
         """返回当前 SPAdes 运行时完整状态（供设置页与拼接页共享）。"""
@@ -378,22 +466,39 @@ class SpadesRuntimeManager:
 
         if cmd:
             if probe_version:
-                ready, version, probe_err = self._probe_executable_version(cmd)
+                local_script: Optional[Path] = None
+                if source in ("managed", "env", "config") and exe_path:
+                    cand_p = Path(exe_path)
+                    if cand_p.is_file():
+                        local_script = cand_p
+                ready, version, probe_err = self._probe_executable_version(cmd, script_path=local_script)
                 if not version and source == "managed":
                     version = str(meta.get("version") or "")
             else:
                 ready = True
                 version = str(meta.get("version") or "") if source == "managed" else ""
 
+        needs_runtime_repair = bool(
+            cmd and not ready and source == "managed" and is_gcc_runtime_compat_error(probe_err)
+        )
+        managed_bundled_libs = False
+        if source == "managed" and exe_path:
+            cand_script = Path(exe_path)
+            if cand_script.is_file():
+                managed_bundled_libs = has_bundled_gcc_libs(cand_script.parent.parent)
+
         hint = ""
         if is_win and not wsl_ok:
             hint = "Windows 环境下运行 SPAdes 需要启用 WSL2（如 Ubuntu），检测到当前系统未安装可用 WSL。"
         elif not cmd:
             hint = "尚未安装 SPAdes，可在「设置 → 软件更新」一键下载官方最新 SPAdes 运行时。"
+        elif probe_err:
+            if needs_runtime_repair:
+                hint = f"{probe_err}；请在「设置 → 软件更新」一键修复以补齐独立 C++ 运行时库（约 7 MB）。"
+            else:
+                hint = f"SPAdes 运行探针未通过: {probe_err}"
         elif version and compare_versions(version, SPADES_RECOMMENDED_VERSION) < 0:
             hint = f"当前为旧版 SPAdes v{version}（来源：{source}），建议在「设置 → 软件更新」升级至 v{SPADES_RECOMMENDED_VERSION}+ 以支持 --frugal 与新错误码。"
-        elif probe_err:
-            hint = f"SPAdes 运行探针未通过: {probe_err}"
 
         status: Dict[str, Any] = {
             "installed": bool(cmd),
@@ -411,6 +516,8 @@ class SpadesRuntimeManager:
             "managed_version": str(meta.get("version") or ""),
             "managed_installed_at": str(meta.get("installed_at") or ""),
             "managed_release_url": str(meta.get("release_url") or SPADES_RELEASES_URL),
+            "bundled_gcc_libs": managed_bundled_libs,
+            "needs_runtime_repair": needs_runtime_repair,
             "repo_url": f"https://github.com/{SPADES_GITHUB_REPO}",
             "releases_url": SPADES_RELEASES_URL,
             "error": probe_err or None,
@@ -709,13 +816,236 @@ class SpadesRuntimeManager:
         for stale in dirs[1:]:
             shutil.rmtree(stale, ignore_errors=True)
 
+    def _fetch_json(self, url: str, *, timeout: float = 15.0) -> Any:
+        req = build_safe_request(
+            url,
+            headers={"User-Agent": "conda/24.9.2 NCBI-Bio-Station"},
+        )
+        opener = self._build_http_opener()
+        with safe_urlopen(req, timeout=timeout, opener=opener) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _provision_and_probe_package(
+        self,
+        package_root: Path,
+        spades_py: Path,
+        *,
+        from_bioconda: bool,
+        emit_fn: Callable[[float, str], None],
+    ) -> Tuple[bool, str, str, bool, bool, str]:
+        """
+        为解压后的 SPAdes 目录按需预置独立 GCC C++ 运行时库并执行真实二进制探针。
+        返回: (ok, probed_ver, probe_err, bundled_gcc_libs, needs_ld_library_path, gcc_runtime_ver)
+        """
+        bundled_libs = has_bundled_gcc_libs(package_root)
+        gcc_runtime_ver = ""
+
+        def _provision_libs(pct_base: float) -> None:
+            nonlocal bundled_libs, gcc_runtime_ver
+            res_libs = provision_spades_gcc_runtime_libs(
+                package_root,
+                download_fn=self._download_archive,
+                decompress_zst_fn=self._decompress_zst_to_tar,
+                fetch_json_fn=self._fetch_json,
+                progress_cb=lambda p, m: emit_fn(round(pct_base + (p / 100.0) * 6.0, 1), m),
+            )
+            bundled_libs = has_bundled_gcc_libs(package_root)
+            gcc_runtime_ver = str(res_libs.get("gcc_runtime_version") or "")
+
+        # Bioconda 包强依赖 GCC >= 13 运行库且内置 DT_RPATH=$ORIGIN/../lib，安装时主动预置自包含三库
+        if self._is_linux_x86_64_target() and from_bioconda and not bundled_libs:
+            try:
+                emit_fn(80.0, "正在预置 SPAdes 独立 C++ 运行时库（兼容 Ubuntu 18.04/20.04/22.04/24.04）...")
+                _provision_libs(80.0)
+            except Exception as lib_exc:
+                logger.warning("预置独立 C++ 运行时库失败，将尝试使用宿主机系统库探针校验: %s", lib_exc)
+                emit_fn(85.0, f"独立运行库预置跳过（将检测宿主机系统库兼容性）: {lib_exc}")
+
+        emit_fn(86.0, "正在执行 SPAdes 版本与核心二进制动态库探针验证...")
+        probe_cmd, _mode = self._build_runner_for_local_script(spades_py, use_ld_library_path=False)
+        if not probe_cmd:
+            return False, "", "未能构建 SPAdes 执行命令前缀", bundled_libs, False, gcc_runtime_ver
+
+        ok, probed_ver, probe_err = self._probe_executable_version(probe_cmd, script_path=spades_py)
+        if ok:
+            return True, probed_ver, "", bundled_libs, False, gcc_runtime_ver
+
+        # 若因宿主机缺 GLIBCXX/libstdc++ 失败（含 GitHub 官方包场景），尝试补齐三库并复测
+        if self._is_linux_x86_64_target() and is_gcc_runtime_compat_error(probe_err):
+            if not bundled_libs:
+                try:
+                    emit_fn(88.0, "检测到宿主机 C++ 运行库版本偏低，正在自动补齐独立运行时库...")
+                    _provision_libs(88.0)
+                except Exception as retry_exc:
+                    return (
+                        False,
+                        probed_ver,
+                        f"{probe_err}；且自动补齐运行库失败: {retry_exc}",
+                        bundled_libs,
+                        False,
+                        gcc_runtime_ver,
+                    )
+
+            ok2, probed_ver2, probe_err2 = self._probe_executable_version(probe_cmd, script_path=spades_py)
+            if ok2:
+                return True, probed_ver2 or probed_ver, "", bundled_libs, False, gcc_runtime_ver
+
+            ld_cmd, _mode_ld = self._build_runner_for_local_script(spades_py, use_ld_library_path=True)
+            if ld_cmd:
+                ok3, probed_ver3, probe_err3 = self._probe_executable_version(ld_cmd, script_path=spades_py)
+                if ok3:
+                    return True, probed_ver3 or probed_ver, "", bundled_libs, True, gcc_runtime_ver
+                probe_err = probe_err3 or probe_err2 or probe_err
+
+        return False, probed_ver, probe_err, bundled_libs, False, gcc_runtime_ver
+
+    def repair_managed_runtime_libs(
+        self,
+        *,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> Dict[str, Any]:
+        """为已安装的托管 SPAdes 目录就地补齐独立 GCC C++ 运行时库并复测探针，避免重下主包。"""
+        logs: List[str] = []
+
+        def _emit(pct: float, msg: str) -> None:
+            logs.append(msg)
+            if progress_cb:
+                progress_cb(pct, msg)
+
+        managed_py, meta = self._resolve_managed_spades_py()
+        if managed_py is None:
+            err = "未检测到已安装的托管 SPAdes 目录，请先执行完整安装"
+            _emit(0.0, f"[错误] {err}")
+            return {"success": False, "error": err, "logs": logs}
+
+        if not self._is_linux_x86_64_target():
+            err = "当前平台无需补齐 Linux x86_64 C++ 运行时库"
+            return {"success": False, "error": err, "logs": logs}
+
+        package_root = managed_py.parent.parent
+        try:
+            _emit(8.0, f"正在为托管 SPAdes ({package_root.name}) 补齐独立 C++ 运行时库...")
+            lib_info = provision_spades_gcc_runtime_libs(
+                package_root,
+                download_fn=self._download_archive,
+                decompress_zst_fn=self._decompress_zst_to_tar,
+                fetch_json_fn=self._fetch_json,
+                progress_cb=lambda p, m: _emit(round(10.0 + (p / 100.0) * 70.0, 1), m),
+            )
+            _emit(84.0, "运行库提取完成，正在验证 spades-core 动态链接兼容性...")
+
+            needs_ld = False
+            probe_cmd, _mode = self._build_runner_for_local_script(managed_py, use_ld_library_path=False)
+            if not probe_cmd:
+                raise RuntimeError("未能构建 SPAdes 执行命令前缀")
+            ok, probed_ver, probe_err = self._probe_executable_version(probe_cmd, script_path=managed_py)
+            if not ok:
+                ld_cmd, _ = self._build_runner_for_local_script(managed_py, use_ld_library_path=True)
+                if ld_cmd:
+                    ok_ld, ver_ld, err_ld = self._probe_executable_version(ld_cmd, script_path=managed_py)
+                    if ok_ld:
+                        ok, probed_ver, probe_err = True, ver_ld or probed_ver, ""
+                        needs_ld = True
+                    else:
+                        probe_err = err_ld or probe_err
+
+            if not ok:
+                raise RuntimeError(f"补齐运行库后探针仍未通过: {probe_err}")
+
+            updated_meta = dict(meta)
+            updated_meta["version"] = probed_ver or str(meta.get("version") or package_root.name)
+            updated_meta["bundled_gcc_libs"] = True
+            updated_meta["needs_ld_library_path"] = needs_ld
+            if lib_info.get("gcc_runtime_version"):
+                updated_meta["gcc_runtime_version"] = str(lib_info["gcc_runtime_version"])
+            self._write_metadata(updated_meta)
+            self.reset_cache()
+
+            _emit(100.0, f"SPAdes v{updated_meta['version']} 独立 C++ 运行时库补齐并验证通过。")
+            return {
+                "success": True,
+                "version": updated_meta["version"],
+                "installed_libs": lib_info.get("installed_libs") or [],
+                "needs_ld_library_path": needs_ld,
+                "logs": logs,
+                "current_info": self.get_status(probe_version=True),
+            }
+        except Exception as exc:
+            err_msg = str(exc)
+            logger.error("补齐托管 SPAdes C++ 运行库失败: %s", err_msg)
+            _emit(0.0, f"[错误] {err_msg}")
+            return {"success": False, "error": err_msg, "logs": logs}
+
+    def _download_and_extract_release_package(
+        self,
+        *,
+        ver: str,
+        asset_name: str,
+        asset_url: str,
+        asset_size_mb: float,
+        downloads_dir: Path,
+        extract_dir: Path,
+        emit_fn: Callable[[float, str], None],
+    ) -> Tuple[bool, str, str, Path]:
+        """双通道下载并安全解压 SPAdes 发行包（优先国内 Bioconda 镜像，回退 GitHub 官方包）。"""
+        def _on_dl(dl_pct: float, dl_msg: str) -> None:
+            mapped = 10.0 + (dl_pct / 100.0) * 60.0
+            emit_fn(round(mapped, 1), dl_msg)
+
+        archive_path = downloads_dir / asset_name
+        bioconda_pkg = self._resolve_bioconda_package(ver)
+        if bioconda_pkg:
+            bc_basename = str(bioconda_pkg["basename"])
+            bc_filename = bc_basename.split("/")[-1]
+            bc_size_mb = int(bioconda_pkg.get("size") or 0) / (1024.0 * 1024.0)
+            bc_archive = downloads_dir / bc_filename
+            for mirror_base in SPADES_BIOCONDA_MIRRORS:
+                mirror_url = f"{mirror_base}/{bc_basename}"
+                try:
+                    emit_fn(9.0, f"尝试官方 Bioconda 高速镜像: {bc_filename} ({bc_size_mb:.1f} MB)...")
+                    self._download_archive(
+                        mirror_url,
+                        bc_archive,
+                        progress_cb=_on_dl,
+                        direct_no_proxy=True,
+                        user_agent="conda/24.9.2 requests/2.32.3",
+                        max_retries=2,
+                    )
+                    emit_fn(74.0, "下载完成，正在执行安全归档解压（防路径穿越校验）...")
+                    self._extract_downloaded_archive(bc_archive, extract_dir)
+                    return True, bc_filename, mirror_url, archive_path
+                except Exception as bc_exc:
+                    logger.info("Bioconda 镜像 %s 不可用或解压降级: %s", mirror_base, bc_exc)
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                    shutil.rmtree(extract_dir.parent / "conda_zip", ignore_errors=True)
+
+        emit_fn(10.0, f"正在从 GitHub 官方发行源下载: {asset_name} ({asset_size_mb:.1f} MB)...")
+        self._download_archive(asset_url, archive_path, progress_cb=_on_dl)
+        emit_fn(74.0, "下载完成，正在执行安全归档解压（防路径穿越校验）...")
+        self._extract_downloaded_archive(archive_path, extract_dir)
+        return False, asset_name, asset_url, archive_path
+
+    @staticmethod
+    def _cleanup_download_cache(downloads_dir: Path, archive_path: Path, used_asset_name: str) -> None:
+        for dl_file in (archive_path, downloads_dir / used_asset_name):
+            if dl_file.is_file():
+                try:
+                    dl_file.unlink()
+                except OSError as exc:
+                    logger.debug("清理 SPAdes 下载缓存文件失败 (%s): %s", dl_file, exc)
+        try:
+            if downloads_dir.is_dir() and not any(downloads_dir.iterdir()):
+                downloads_dir.rmdir()
+        except OSError as exc:
+            logger.debug("移除空下载缓存目录失败 (%s): %s", downloads_dir, exc)
+
     def install_or_upgrade(
         self,
         *,
         target_version: Optional[str] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> Dict[str, Any]:
-        """下载、安全解压、探针校验并原子切换到指定或最新 SPAdes Release。"""
+        """下载、安全解压、预置自包含运行库、探针校验并原子切换到指定或最新 SPAdes Release。"""
         logs: List[str] = []
 
         def _emit(pct: float, msg: str) -> None:
@@ -727,6 +1057,20 @@ class SpadesRuntimeManager:
             err = "未检测到可用 WSL 环境，无法在 Windows 上运行 SPAdes（请先安装并启用 WSL2 Ubuntu）"
             _emit(0.0, f"[错误] {err}")
             return {"success": False, "error": err, "logs": logs}
+
+        # 快速自愈通道：若目标版本已托管存在且仅因宿主机缺 GLIBCXX/libstdc++ 不可用，优先就地补齐运行库
+        cur_status = self.get_status(probe_version=True)
+        clean_target = parse_spades_version_text(str(target_version or ""))
+        if (
+            cur_status.get("source") == "managed"
+            and cur_status.get("needs_runtime_repair")
+            and (not clean_target or cur_status.get("version") == clean_target)
+        ):
+            _emit(5.0, "检测到托管 SPAdes 主程序完整，仅缺少独立 C++ 运行时库，优先执行快速补齐...")
+            quick_res = self.repair_managed_runtime_libs(progress_cb=_emit)
+            if quick_res.get("success"):
+                return quick_res
+            _emit(8.0, "快速补齐未成功，自动回退至完整重新下载与安装流程...")
 
         try:
             _emit(3.0, f"正在查询 GitHub ({SPADES_GITHUB_REPO}) 发布元数据...")
@@ -751,51 +1095,15 @@ class SpadesRuntimeManager:
             downloads_dir.mkdir(parents=True, exist_ok=True)
 
             try:
-                def _on_dl(dl_pct: float, dl_msg: str) -> None:
-                    mapped = 10.0 + (dl_pct / 100.0) * 60.0
-                    _emit(round(mapped, 1), dl_msg)
-
-                downloaded_ok = False
-                used_asset_name = asset_name
-                used_asset_url = asset_url
-                archive_path = downloads_dir / asset_name
-
-                # 通道 1：优先尝试国内高校 Bioconda 官方镜像精简包 (~19 MB，直连高速且同样零外部动态库依赖)
-                bioconda_pkg = self._resolve_bioconda_package(ver)
-                if bioconda_pkg:
-                    bc_basename = str(bioconda_pkg["basename"])
-                    bc_filename = bc_basename.split("/")[-1]
-                    bc_size_mb = int(bioconda_pkg.get("size") or 0) / (1024.0 * 1024.0)
-                    bc_archive = downloads_dir / bc_filename
-                    for mirror_base in SPADES_BIOCONDA_MIRRORS:
-                        mirror_url = f"{mirror_base}/{bc_basename}"
-                        try:
-                            _emit(9.0, f"尝试官方 Bioconda 高速镜像: {bc_filename} ({bc_size_mb:.1f} MB)...")
-                            self._download_archive(
-                                mirror_url,
-                                bc_archive,
-                                progress_cb=_on_dl,
-                                direct_no_proxy=True,
-                                user_agent="conda/24.9.2 requests/2.32.3",
-                                max_retries=2,
-                            )
-                            _emit(74.0, "下载完成，正在执行安全归档解压（防路径穿越校验）...")
-                            self._extract_downloaded_archive(bc_archive, extract_dir)
-                            downloaded_ok = True
-                            used_asset_name = bc_filename
-                            used_asset_url = mirror_url
-                            break
-                        except Exception as bc_exc:
-                            logger.info("Bioconda 镜像 %s 不可用或解压降级: %s", mirror_base, bc_exc)
-                            shutil.rmtree(extract_dir, ignore_errors=True)
-                            shutil.rmtree(extract_dir.parent / "conda_zip", ignore_errors=True)
-
-                # 通道 2：回退 GitHub Release 官方预编译 .tar.gz（支持断点续传）
-                if not downloaded_ok:
-                    _emit(10.0, f"正在从 GitHub 官方发行源下载: {asset_name} ({asset_size_mb:.1f} MB)...")
-                    self._download_archive(asset_url, archive_path, progress_cb=_on_dl)
-                    _emit(74.0, "下载完成，正在执行安全归档解压（防路径穿越校验）...")
-                    self._extract_downloaded_archive(archive_path, extract_dir)
+                from_bioconda, used_asset_name, used_asset_url, archive_path = self._download_and_extract_release_package(
+                    ver=ver,
+                    asset_name=asset_name,
+                    asset_url=asset_url,
+                    asset_size_mb=asset_size_mb,
+                    downloads_dir=downloads_dir,
+                    extract_dir=extract_dir,
+                    emit_fn=_emit,
+                )
 
                 spades_py = self._find_spades_py_under(extract_dir)
                 if spades_py is None:
@@ -804,11 +1112,12 @@ class SpadesRuntimeManager:
                 package_root = spades_py.parent.parent
                 self._ensure_executable_permissions(spades_py.parent)
 
-                _emit(86.0, "正在执行 SPAdes 版本探针验证可执行性...")
-                probe_cmd, _mode = self._build_runner_for_local_script(spades_py)
-                if not probe_cmd:
-                    raise RuntimeError("未能构建 SPAdes 执行命令前缀")
-                ok, probed_ver, probe_err = self._probe_executable_version(probe_cmd)
+                ok, probed_ver, probe_err, bundled_libs, needs_ld, gcc_rt_ver = self._provision_and_probe_package(
+                    package_root,
+                    spades_py,
+                    from_bioconda=from_bioconda,
+                    emit_fn=_emit,
+                )
                 if not ok:
                     raise RuntimeError(f"SPAdes 可执行探针验证失败: {probe_err}")
 
@@ -837,6 +1146,9 @@ class SpadesRuntimeManager:
                         "published_at": str(rel.get("published_at") or ""),
                         "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "relative_exe": rel_exe,
+                        "bundled_gcc_libs": bundled_libs,
+                        "needs_ld_library_path": needs_ld,
+                        "gcc_runtime_version": gcc_rt_ver,
                     })
                 except Exception:
                     if target_dir.exists():
@@ -848,19 +1160,7 @@ class SpadesRuntimeManager:
                     if backup_dir and backup_dir.exists():
                         shutil.rmtree(backup_dir, ignore_errors=True)
 
-                # 安装成功后清理下载缓存包与空缓存目录
-                for dl_file in (archive_path, downloads_dir / used_asset_name):
-                    if dl_file.is_file():
-                        try:
-                            dl_file.unlink()
-                        except OSError as exc:
-                            logger.debug("清理 SPAdes 下载缓存文件失败 (%s): %s", dl_file, exc)
-                try:
-                    if downloads_dir.is_dir() and not any(downloads_dir.iterdir()):
-                        downloads_dir.rmdir()
-                except OSError as exc:
-                    logger.debug("移除空下载缓存目录失败 (%s): %s", downloads_dir, exc)
-
+                self._cleanup_download_cache(downloads_dir, archive_path, used_asset_name)
                 self._cleanup_old_releases(final_ver)
                 self.reset_cache()
                 _emit(100.0, f"SPAdes v{final_ver} 安装/升级完成并已激活。")

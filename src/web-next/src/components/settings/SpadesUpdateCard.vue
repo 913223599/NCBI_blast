@@ -361,14 +361,19 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 未安装或版本落后时，提供直达安装按钮 -->
+    <!-- 未安装、运行库不兼容或版本非托管时，提供直达安装/修复按钮 -->
     <div
       v-if="!checkResult.checked && statusInfo && (!statusInfo.ready || statusInfo.source !== 'managed')"
       class="pull-action-deck mt-16"
     >
       <div class="deck-left">
         <span class="desc-sm">
-          推荐托管安装官方 SPAdes v{{ statusInfo.recommended_version || '4.3.0' }} 至项目运行目录，不影响系统原有环境。
+          <template v-if="statusInfo.installed && !statusInfo.ready">
+            检测到已安装的 SPAdes 运行探针未通过{{ statusInfo.error ? `（${statusInfo.error}）` : '' }}，点击下方按钮可自动补齐独立 C++ 运行时库并重新验证。
+          </template>
+          <template v-else>
+            推荐托管安装官方 SPAdes v{{ statusInfo.recommended_version || '4.3.0' }} 至项目运行目录，自动携带独立 C++ 运行时库且不影响系统原有环境。
+          </template>
         </span>
       </div>
       <div class="deck-right">
@@ -377,10 +382,20 @@ onUnmounted(() => {
           class="p-btn btn-pull-now"
           data-testid="spades-quick-install-btn"
           :disabled="isUpgrading || statusInfo.exec_mode === 'wsl_missing'"
-          @click="handleUpgrade(statusInfo.recommended_version || '4.3.0')"
+          @click="handleUpgrade(statusInfo.installed && !statusInfo.ready ? (statusInfo.version || statusInfo.recommended_version || '4.3.0') : (statusInfo.recommended_version || '4.3.0'))"
         >
           <span v-if="isUpgrading" class="spinner white"></span>
-          <span>{{ isUpgrading ? '正在下载与安装...' : `一键安装 SPAdes v${statusInfo.recommended_version || '4.3.0'}` }}</span>
+          <span>
+            <template v-if="isUpgrading">
+              {{ statusInfo.installed && !statusInfo.ready ? '正在修复并校验...' : '正在下载与安装...' }}
+            </template>
+            <template v-else-if="statusInfo.installed && !statusInfo.ready">
+              一键修复 SPAdes 运行库 (v{{ statusInfo.version || statusInfo.recommended_version || '4.3.0' }})
+            </template>
+            <template v-else>
+              一键安装 SPAdes v{{ statusInfo.recommended_version || '4.3.0' }}
+            </template>
+          </span>
         </button>
       </div>
     </div>

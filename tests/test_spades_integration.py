@@ -398,3 +398,279 @@ def test_settings_and_assembly_routes_expose_spades_endpoints() -> None:
     assert "/api/settings/update/spades/check" in settings_paths
     assert "/api/settings/update/spades/upgrade" in settings_paths
     assert "/api/settings/update/spades/progress" in settings_paths
+
+
+def _make_fake_conda_so_pkg(
+    conda_path: Path,
+    *,
+    real_member: str,
+    symlink_member: str = "",
+    payload: bytes = b"\x7fELF" + b"\x00" * 60,
+) -> Path:
+    import zipfile
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:") as tf:
+        info = tarfile.TarInfo(real_member)
+        info.size = len(payload)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(payload))
+        if symlink_member:
+            sym = tarfile.TarInfo(symlink_member)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = Path(real_member).name
+            tf.addfile(sym)
+
+    # 使用伪 .tar.zst 并在测试中注入 passthrough 解压函数，保持纯离线零三方依赖
+    with zipfile.ZipFile(conda_path, "w") as zf:
+        zf.writestr("pkg-lib-0.tar.zst", tar_buf.getvalue())
+    return conda_path
+
+
+def test_runtime_libs_extract_shared_lib_from_conda_without_symlinks(tmp_path: Path) -> None:
+    import re
+    import shutil
+    from src.assembly.spades.runtime_libs import extract_shared_lib_from_conda
+
+    pkg = _make_fake_conda_so_pkg(
+        tmp_path / "libstdcxx-14.4.0.conda",
+        real_member="lib/libstdc++.so.6.0.33",
+        symlink_member="lib/libstdc++.so.6",
+    )
+    dest_so = tmp_path / "out" / "lib" / "libstdc++.so.6"
+    extracted = extract_shared_lib_from_conda(
+        pkg,
+        dest_so,
+        member_pattern=re.compile(r"^lib/libstdc\+\+\.so\.6\.0\.\d+$"),
+        decompress_zst_fn=lambda src, dst: shutil.copyfile(src, dst),
+    )
+    assert extracted == dest_so
+    assert dest_so.is_file()
+    assert not dest_so.is_symlink()
+    assert dest_so.read_bytes().startswith(b"\x7fELF")
+
+    # 拒绝路径穿越成员
+    evil_pkg = _make_fake_conda_so_pkg(
+        tmp_path / "evil.conda",
+        real_member="../lib/libstdc++.so.6.0.33",
+    )
+    with pytest.raises(ValueError, match="路径穿越|非法"):
+        extract_shared_lib_from_conda(
+            evil_pkg,
+            tmp_path / "out2" / "libstdc++.so.6",
+            member_pattern=re.compile(r"libstdc\+\+\.so\.6\.0\.\d+$"),
+            decompress_zst_fn=lambda src, dst: shutil.copyfile(src, dst),
+        )
+
+    # 拒绝非 ELF 伪造文件
+    bad_elf_pkg = _make_fake_conda_so_pkg(
+        tmp_path / "bad_elf.conda",
+        real_member="lib/libstdc++.so.6.0.33",
+        payload=b"not-an-elf-binary",
+    )
+    with pytest.raises(ValueError, match="ELF"):
+        extract_shared_lib_from_conda(
+            bad_elf_pkg,
+            tmp_path / "out3" / "libstdc++.so.6",
+            member_pattern=re.compile(r"^lib/libstdc\+\+\.so\.6\.0\.\d+$"),
+            decompress_zst_fn=lambda src, dst: shutil.copyfile(src, dst),
+        )
+
+
+def test_probe_spades_core_compat_detects_missing_glibcxx() -> None:
+    from src.assembly.spades.runtime_libs import analyze_ldd_output
+
+    ok_out = (
+        "\tlinux-vdso.so.1 (0x00007fff)\n"
+        "\tlibstdc++.so.6 => /mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/../lib/libstdc++.so.6 (0x7f00)\n"
+        "\tlibgcc_s.so.1 => /mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/../lib/libgcc_s.so.1 (0x7f01)\n"
+        "\tlibgomp.so.1 => /mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/../lib/libgomp.so.1 (0x7f02)\n"
+        "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x7f03)\n"
+    )
+    ok, msg, is_gcc = analyze_ldd_output(ok_out, "", 0)
+    assert ok is True
+    assert msg == ""
+    assert is_gcc is False
+
+    bad_out = (
+        "/mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/spades-core: "
+        "/lib/x86_64-linux-gnu/libstdc++.so.6: version `GLIBCXX_3.4.31' not found "
+        "(required by /mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/spades-core)\n"
+    )
+    ok2, msg2, is_gcc2 = analyze_ldd_output(bad_out, "", 0)
+    assert ok2 is False
+    assert "GLIBCXX_3.4.31" in msg2
+    assert is_gcc2 is True
+
+
+def test_spades_progress_and_error_diagnosis_regressions() -> None:
+    from src.assembly.spades.runner import diagnose_spades_exit_code, match_spades_progress
+
+    # 参数回显行与退出致谢行绝不可提前误触发 84% / 95%
+    assert match_spades_progress("MismatchCorrector will be SKIPPED") is None
+    assert match_spades_progress("MismatchCorrector will be used") is None
+    assert match_spades_progress("Thank you for using SPAdes! If you use it in your research, please cite:") is None
+    assert match_spades_progress("SPAdes finished with the following error code: -1.") is None
+
+    # 真实阶段行正常匹配
+    p_mm = match_spades_progress("===== Mismatch correction started.")
+    assert p_mm is not None and p_mm[0] == 84
+    p_fin = match_spades_progress("======= SPAdes pipeline finished.")
+    assert p_fin is not None and p_fin[0] == 95
+
+    # 远程主机原始报错日志：应精准诊断 GLIBCXX_3.4.31 而非尾注废话
+    remote_log_tail = "\n".join([
+        "== Running: /mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/spades-core /tmp/x/config.info",
+        "/mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/spades-core: /lib/x86_64-linux-gnu/libstdc++.so.6: version `GLIBCXX_3.4.31' not found (required by /mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/spades-core)",
+        '== Error ==  system call for: "[\'/mnt/d/NCBI blast/tools/runtime/spades/releases/4.3.0/bin/spades-core\']" finished abnormally, OS return value: 1',
+        "SPAdes finished with the following error code: -1.",
+        "If the reason for this error is unclear, you can report an issue on our GitHub repository github.com/ablab/spades",
+        "Please provide us with params.txt and spades.log files from the output directory.",
+    ])
+    diag_glibcxx = diagnose_spades_exit_code(255, remote_log_tail)
+    assert "GLIBCXX_3.4.31" in diag_glibcxx
+    assert "If the reason for this error is unclear" not in diag_glibcxx
+
+    # 一般错误日志：过滤尾注废话并提取真实 == Error == 行
+    generic_tail = "\n".join([
+        "== Error ==  Cannot read input reads from /tmp/bad.fq.gz",
+        "SPAdes finished with the following error code: -1.",
+        "If the reason for this error is unclear, you can report an issue on our GitHub repository github.com/ablab/spades",
+    ])
+    diag_generic = diagnose_spades_exit_code(255, generic_tail)
+    assert "Cannot read input reads" in diag_generic
+    assert "If the reason for this error is unclear" not in diag_generic
+
+
+def test_runtime_manager_repair_managed_runtime_libs(tmp_path: Path) -> None:
+    from src.assembly.spades.manager import SpadesRuntimeManager
+
+    mgr = SpadesRuntimeManager(project_root=tmp_path)
+    rel_dir = tmp_path / "tools" / "runtime" / "spades" / "releases" / "4.3.0"
+    (rel_dir / "bin").mkdir(parents=True)
+    (rel_dir / "bin" / "spades.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    (rel_dir / "bin" / "spades-core").write_bytes(b"\x7fELFmock")
+    mgr._write_metadata({
+        "version": "4.3.0",
+        "tag": "v4.3.0",
+        "relative_exe": "releases/4.3.0/bin/spades.py",
+    })
+
+    repaired = {"done": False}
+
+    def _fake_probe(_cmd: Any, **_kwargs: Any) -> tuple[bool, str, str]:
+        if repaired["done"]:
+            return True, "4.3.0", ""
+        return False, "4.3.0", "SPAdes 核心动态库不兼容：宿主机缺少 GLIBCXX_3.4.31"
+
+    def _fake_provision(pkg_root: Path, **_kwargs: Any) -> Dict[str, Any]:
+        lib_dir = pkg_root / "lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        for soname in ("libstdc++.so.6", "libgcc_s.so.1", "libgomp.so.1"):
+            (lib_dir / soname).write_bytes(b"\x7fELF" + b"\x00" * 32)
+        repaired["done"] = True
+        return {"installed_libs": ["libstdc++.so.6", "libgcc_s.so.1", "libgomp.so.1"]}
+
+    with (
+        patch.object(mgr, "_wsl_available", return_value=True),
+        patch.object(mgr, "_to_wsl_exec_path", return_value="/ncbi_blast_link/tools/runtime/spades/releases/4.3.0/bin/spades.py"),
+        patch.object(mgr, "_probe_executable_version", side_effect=_fake_probe),
+        patch("src.assembly.spades.manager.provision_spades_gcc_runtime_libs", side_effect=_fake_provision),
+        patch("platform.system", return_value="Windows"),
+        patch("platform.machine", return_value="AMD64"),
+    ):
+        before = mgr.get_status(probe_version=True)
+        assert before["installed"] is True
+        assert before["ready"] is False
+        assert "GLIBCXX_3.4.31" in str(before["error"])
+
+        res = mgr.repair_managed_runtime_libs()
+        assert res["success"] is True, res
+        after = mgr.get_status(probe_version=True)
+        assert after["ready"] is True
+        meta = json.loads((tmp_path / "tools" / "runtime" / "spades" / "metadata.json").read_text(encoding="utf-8"))
+        assert meta.get("bundled_gcc_libs") is True
+
+
+def test_run_spades_assembly_auto_repairs_missing_gcc_runtime_libs(tmp_path: Path) -> None:
+    import asyncio
+    from src.assembly.engine.runner import CommandRunner
+    from src.assembly.spades.runner import run_spades_assembly
+
+    r1 = tmp_path / "reads_1.fq"
+    r2 = tmp_path / "reads_2.fq"
+    r1.write_text("@r1\n" + "A" * 150 + "\n+\n" + "I" * 150 + "\n", encoding="utf-8")
+    r2.write_text("@r2\n" + "T" * 150 + "\n+\n" + "I" * 150 + "\n", encoding="utf-8")
+    safe_work = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    safe_work.mkdir()
+
+    class _FakeMgr:
+        def __init__(self) -> None:
+            self.repaired = False
+
+        def get_status(self, probe_version: bool = True) -> Dict[str, Any]:
+            if not self.repaired:
+                return {
+                    "installed": True,
+                    "ready": False,
+                    "version": "4.3.0",
+                    "source": "managed",
+                    "error": "SPAdes 核心动态库不兼容：宿主机缺少 GLIBCXX_3.4.31",
+                    "hint": "缺少 GLIBCXX_3.4.31",
+                }
+            return {
+                "installed": True,
+                "ready": True,
+                "version": "4.3.0",
+                "source": "managed",
+                "error": None,
+                "hint": "",
+            }
+
+        def resolve_runner(self) -> tuple[list[str], bool, str, str]:
+            return ["python3", "/fake/spades.py"], False, "managed", "/fake/spades.py"
+
+        def repair_managed_runtime_libs(self, progress_cb: Any = None) -> Dict[str, Any]:
+            self.repaired = True
+            if progress_cb:
+                progress_cb(100.0, "运行库补齐完成")
+            return {"success": True, "version": "4.3.0"}
+
+    fake_mgr = _FakeMgr()
+    runner = CommandRunner("TestSpadesAutoRepair", is_wsl=False)
+
+    async def _fake_exec(cmd: list[str], **_kwargs: Any) -> int:
+        out_idx = cmd.index("-o") + 1
+        raw_out = Path(cmd[out_idx])
+        raw_out.mkdir(parents=True, exist_ok=True)
+        (raw_out / "scaffolds.fasta").write_text(
+            ">NODE_1_length_1000_cov_40.0\n" + "ATGC" * 250 + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    logs: list[str] = []
+    with (
+        patch("src.assembly.spades.runner.get_spades_manager", return_value=fake_mgr),
+        patch.object(runner, "run_command", new=AsyncMock(side_effect=_fake_exec)),
+    ):
+        ok, err, stats = asyncio.run(
+            run_spades_assembly(
+                runner=runner,
+                active_r1=str(r1),
+                active_r2=str(r2),
+                active_lr=None,
+                tech="ILLUMINA",
+                sample_type="BACTERIA",
+                threads=4,
+                params={"enable_qc": False, "spades_mode": "isolate"},
+                safe_work_dir=safe_work,
+                out_dir=out_dir,
+                on_log=logs.append,
+            )
+        )
+    assert ok is True, err
+    assert fake_mgr.repaired is True
+    assert stats["contigs"] == 1
+    assert any("运行库" in ln for ln in logs)

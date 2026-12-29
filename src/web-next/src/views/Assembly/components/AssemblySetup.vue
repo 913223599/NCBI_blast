@@ -588,7 +588,7 @@ async function onStartAssembly() {
               <span class="engine-card-name">{{ opt.name }}</span>
               <span class="engine-ver-badge" :class="opt.ready ? 'is-ready' : 'is-warn'">
                 <template v-if="opt.id === 'spades'">
-                  {{ opt.ready ? (opt.version ? `v${opt.version} 就绪` : '已就绪') : '未安装' }}
+                  {{ opt.ready ? (opt.version ? `v${opt.version} 就绪` : '已就绪') : (opt.installed ? '需修复运行库' : '未安装') }}
                 </template>
                 <template v-else>
                   {{ opt.version ? `${opt.version} 内置` : '内置' }}
@@ -602,9 +602,11 @@ async function onStartAssembly() {
 
       <!-- SPAdes 未就绪或旧版提示 -->
       <div v-if="isSpades && spadesEngineInfo && !spadesEngineInfo.ready" class="engine-notice-bar is-warn" role="alert">
-        <span>{{ spadesEngineInfo.hint || 'SPAdes 尚未安装，无法提交任务。' }}</span>
+        <span>
+          {{ spadesEngineInfo.hint || (spadesEngineInfo.installed ? 'SPAdes 已安装但运行库探针未通过，请先修复后使用。' : 'SPAdes 尚未安装，无法提交任务。') }}
+        </span>
         <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
-          前往「软件更新」安装 SPAdes
+          {{ spadesEngineInfo.installed ? '前往「软件更新」修复 SPAdes' : '前往「软件更新」安装 SPAdes' }}
         </button>
       </div>
       <div
