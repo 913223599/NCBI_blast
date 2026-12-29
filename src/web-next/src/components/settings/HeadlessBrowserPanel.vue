@@ -8,6 +8,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { apiGet, apiPost } from '../../bridge/electron-bridge'
+import { BioAlertBanner, BioStatusBadge } from '../ui'
 import { useAppStore } from '../../stores/app'
 import type { BrowserEnvStatus } from '../../views/OtherTools/sangonTypes'
 
@@ -114,7 +115,11 @@ onMounted(() => {
           供生工 16S 自动网页下载使用；启动程序时自动检查配置、清理残缺内核并通过国内镜像补齐依赖。
         </p>
       </div>
-      <span :class="['hb-badge', stateBadge.cls]">{{ stateBadge.text }}</span>
+      <BioStatusBadge
+        :status="stateBadge.cls === 'ok' ? 'completed' : stateBadge.cls === 'warn' ? 'warning' : 'neutral'"
+        :label="stateBadge.text"
+        size="sm"
+      />
     </div>
 
     <div v-if="statusData" class="hb-grid">
@@ -149,27 +154,24 @@ onMounted(() => {
       </label>
     </div>
 
-    <div v-if="statusData?.issues?.length" class="hb-list warn-box">
-      <div class="hb-list-title">检查发现项</div>
-      <ul>
+    <BioAlertBanner v-if="statusData?.issues?.length" tone="warning" title="检查发现项" compact>
+      <ul style="margin: 4px 0 0; padding-left: 18px">
         <li v-for="(item, idx) in statusData.issues" :key="idx">{{ item.message }}</li>
       </ul>
-    </div>
+    </BioAlertBanner>
 
-    <div v-if="statusData?.actions?.length" class="hb-list ok-box">
-      <div class="hb-list-title">自修复执行记录</div>
-      <ul>
+    <BioAlertBanner v-if="statusData?.actions?.length" tone="success" title="自修复执行记录" compact>
+      <ul style="margin: 4px 0 0; padding-left: 18px">
         <li v-for="(act, idx) in statusData.actions" :key="idx">{{ act }}</li>
       </ul>
-    </div>
+    </BioAlertBanner>
 
-    <div v-if="statusData?.warnings?.length || lastError" class="hb-list err-box">
-      <div class="hb-list-title">告警信息</div>
-      <ul>
+    <BioAlertBanner v-if="statusData?.warnings?.length || lastError" tone="error" title="告警信息" compact>
+      <ul style="margin: 4px 0 0; padding-left: 18px">
         <li v-if="lastError">{{ lastError }}</li>
         <li v-for="(w, idx) in (statusData?.warnings || [])" :key="idx">{{ w }}</li>
       </ul>
-    </div>
+    </BioAlertBanner>
 
     <div class="hb-actions">
       <button

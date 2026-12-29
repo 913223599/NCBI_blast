@@ -7,6 +7,7 @@
  * 3. 物种相似度与分辨力梯队图 (Identity Spectrum)
  */
 import { ref, computed } from 'vue'
+import { BioTabs, type BioTabItem } from '../ui'
 
 export interface Mismatch {
   q_pos: number
@@ -49,6 +50,18 @@ const props = defineProps<{
 
 // 当前激活的视图模式: 'fingerprint' | 'coverage' | 'spectrum'
 const activeView = ref<'fingerprint' | 'coverage' | 'spectrum'>('fingerprint')
+
+const alignmentViewTabs: BioTabItem[] = [
+  { value: 'fingerprint', label: '突变指纹图谱' },
+  { value: 'coverage', label: '全长覆盖度' },
+  { value: 'spectrum', label: '相似度梯队' },
+]
+
+function onSelectAlignmentView(val: string): void {
+  if (val === 'fingerprint' || val === 'coverage' || val === 'spectrum') {
+    activeView.value = val
+  }
+}
 
 // 当前选中的 Hit 索引（用于展开比对详情）
 const expandedHitIndex = ref<number | null>(0)
@@ -224,27 +237,14 @@ function getAlignmentBlocks(hsp: HSP | null | undefined, blockSize = 60) {
 
       <!-- 视图模式切换器 -->
       <div class="view-switch-tabs">
-        <button type="button" 
-          class="tab-btn" 
-          :class="{ active: activeView === 'fingerprint' }"
-          @click="activeView = 'fingerprint'"
-        >
-          突变指纹图谱
-        </button>
-        <button type="button" 
-          class="tab-btn" 
-          :class="{ active: activeView === 'coverage' }"
-          @click="activeView = 'coverage'"
-        >
-          全长覆盖度
-        </button>
-        <button type="button" 
-          class="tab-btn" 
-          :class="{ active: activeView === 'spectrum' }"
-          @click="activeView = 'spectrum'"
-        >
-          相似度梯队
-        </button>
+        <BioTabs
+          :model-value="activeView"
+          :items="alignmentViewTabs"
+          variant="pill"
+          size="sm"
+          aria-label="比对视图模式切换"
+          @update:model-value="onSelectAlignmentView"
+        />
       </div>
     </div>
 

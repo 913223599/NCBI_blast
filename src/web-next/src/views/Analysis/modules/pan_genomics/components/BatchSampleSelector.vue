@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { BioDialog } from '../../../../../components/ui'
+import { BioDialog, BioTabs, type BioTabItem } from '../../../../../components/ui'
 
 export interface BatchSampleItem {
   sample_id: string
@@ -79,6 +79,23 @@ const categoryStats = computed(() => {
     host: hostCount,
     ext: extCount
   }
+})
+
+const categoryTabs = computed<BioTabItem[]>(() => {
+  const items: BioTabItem[] = [
+    { value: 'all', label: '全部', count: categoryStats.value.all },
+  ]
+  if (categoryStats.value.phage > 0) {
+    items.push({ value: 'phage', label: '噬菌体', count: categoryStats.value.phage })
+  }
+  if (categoryStats.value.host > 0) {
+    items.push({ value: 'host', label: '宿主/细菌', count: categoryStats.value.host })
+  }
+  if (categoryStats.value.ext > 0) {
+    items.push({ value: 'ext', label: '外部导入', count: categoryStats.value.ext })
+  }
+  items.push({ value: 'selected', label: '已选清单', count: props.modelValue.length })
+  return items
 })
 
 // 过滤与排序后的样本列表
@@ -272,51 +289,13 @@ function modalClearAll() {
 
           <!-- 分类与已选状态复合筛选器 -->
           <div class="category-filter-tabs">
-            <button 
-              type="button" 
-              class="cat-tab" 
-              :class="{ active: selectedCategory === 'all' }" 
-              @click="selectedCategory = 'all'"
-            >
-              全部 ({{ categoryStats.all }})
-            </button>
-            <button 
-              v-if="categoryStats.phage > 0"
-              type="button" 
-              class="cat-tab" 
-              :class="{ active: selectedCategory === 'phage' }" 
-              @click="selectedCategory = 'phage'"
-            >
-              噬菌体 ({{ categoryStats.phage }})
-            </button>
-            <button 
-              v-if="categoryStats.host > 0"
-              type="button" 
-              class="cat-tab" 
-              :class="{ active: selectedCategory === 'host' }" 
-              @click="selectedCategory = 'host'"
-            >
-              宿主/细菌 ({{ categoryStats.host }})
-            </button>
-            <button 
-              v-if="categoryStats.ext > 0"
-              type="button" 
-              class="cat-tab" 
-              :class="{ active: selectedCategory === 'ext' }" 
-              @click="selectedCategory = 'ext'"
-            >
-              外部导入 ({{ categoryStats.ext }})
-            </button>
-            <button 
-              type="button" 
-              class="cat-tab tab-selected-focus" 
-              :class="{ active: selectedCategory === 'selected' }" 
-              @click="selectedCategory = 'selected'"
-              :title="`仅聚焦查看已选中的 ${modelValue.length} 个样本`"
-            >
-              <span class="tab-focus-dot"></span>
-              已选清单 ({{ modelValue.length }})
-            </button>
+            <BioTabs
+              v-model="selectedCategory"
+              :items="categoryTabs"
+              variant="pill"
+              size="sm"
+              aria-label="样本分类筛选"
+            />
           </div>
         </div>
 

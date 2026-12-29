@@ -3,6 +3,13 @@ import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBadge.vue'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import {
+  BioAlertBanner,
+  BioMetricStrip,
+  BioTabs,
+  type BioMetricItem,
+  type BioTabItem,
+} from '../../../../../components/ui'
 import { useAppStore } from '../../../../../stores/app'
 import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput } from '../../../../../stores/workflowBus'
@@ -53,12 +60,18 @@ const searchText = ref<string>('')
 const is3DViewerOpen = ref<boolean>(false)
 const viewer3DContext = ref<Protein3DInitialContext | null>(null)
 
-const STRUCTURE_TABS: Array<{ id: StructureTabId; label: string }> = [
-  { id: 'overview', label: '总览与形态图' },
-  { id: 'operon', label: '结构操纵子与模块' },
-  { id: 'tmp', label: 'TMP 尾长标尺' },
-  { id: 'proteins', label: '蛋白明细与 3D 联动' },
+const STRUCTURE_TABS: BioTabItem[] = [
+  { value: 'overview', label: '总览与形态图', testId: 'structure-tab-overview' },
+  { value: 'operon', label: '结构操纵子与模块', testId: 'structure-tab-operon' },
+  { value: 'tmp', label: 'TMP 尾长标尺', testId: 'structure-tab-tmp' },
+  { value: 'proteins', label: '蛋白明细与 3D 联动', testId: 'structure-tab-proteins' },
 ]
+
+function onSelectStructureTab(val: string): void {
+  if (val === 'overview' || val === 'operon' || val === 'tmp' || val === 'proteins') {
+    activeTab.value = val
+  }
+}
 
 function handleSelectLocus(locusTag: string): void {
   selectedLocusTag.value = locusTag
@@ -361,6 +374,57 @@ const sendToArtifact = computed<ArtifactInput>(() => {
     },
   }
 })
+
+const structureMetricItems = computed<BioMetricItem[]>(() => {
+  const c = activeContig.value
+  if (!c) return []
+  const pred = c.prediction
+  const tailValue =
+    pred.estimated_tail_length_nm != null
+      ? `${pred.estimated_tail_length_nm} nm`
+      : pred.morphotype_code === 'Podoviridae-like'
+        ? '10–25 nm'
+        : pred.morphotype_code === 'Non-tailed'
+          ? '无尾'
+          : '未定标'
+  const tailSub =
+    pred.morphotype_code === 'Non-tailed'
+      ? ''
+      : pred.morphotype_code === 'Podoviridae-like'
+        ? '短尾，无 TMP'
+        : formatTailLength(pred.estimated_tail_length_nm, pred.estimated_tail_range_nm)
+  const compSuffix = c.completeness ? ` · ${formatCompletenessStatus(c.completeness.status)}` : ''
+  return [
+    {
+      key: 'morph',
+      label: '形态',
+      value: pred.morphotype_code,
+      sub: pred.tail_feature_tag,
+      tone: 'blue',
+    },
+    {
+      key: 'conf',
+      label: '置信度',
+      value: `${(pred.confidence * 100).toFixed(1)}%`,
+      sub: `生活史: ${formatLifestyleHint(pred.lifestyle_hint)}`,
+      tone: 'green',
+    },
+    {
+      key: 'tail',
+      label: '尾长',
+      value: tailValue,
+      sub: tailSub,
+      tone: 'teal',
+    },
+    {
+      key: 'genome',
+      label: '基因组',
+      value: formatGenomeBp(c.length_bp),
+      sub: `GC ${c.gc_percent}% · 结构 ${c.hmm_matched_orfs}/${c.total_orfs} ORF · Table ${c.genetic_code_used ?? 11}${compSuffix}`,
+      tone: 'purple',
+    },
+  ]
+})
 </script>
 
 <template>
@@ -458,48 +522,41 @@ const sendToArtifact = computed<ArtifactInput>(() => {
 
       <!-- 1.5 四标签页导航与联动聚焦指示条 -->
       <div class="structure-tabs-bar">
-        <div class="structure-tabs-list" role="tablist">
-          <button
-            v-for="tab in STRUCTURE_TABS"
-            :key="tab.id"
-            type="button"
-            role="tab"
-            :aria-selected="activeTab === tab.id"
-            class="structure-tab-btn"
-            :class="{ active: activeTab === tab.id }"
-            :data-testid="`structure-tab-${tab.id}`"
-            @click="activeTab = tab.id"
-          >
-            {{ tab.label }}
-          </button>
-        </div>
-
-        <div v-if="selectedProteinItem" class="selected-locus-pill" data-testid="structure-selected-locus-pill">
-          <span class="slp-tag">{{ selectedProteinItem.locus_tag }}</span>
-          <span class="slp-role">{{ selectedProteinItem.role_label_cn || selectedProteinItem.structural_role }}</span>
-          <button
-            type="button"
-            class="slp-btn"
-            @click="activeTab = 'proteins'"
-          >
-            定位蛋白
-          </button>
-          <button
-            type="button"
-            class="slp-btn primary"
-            @click="open3DViewerForProtein(selectedProteinItem)"
-          >
-            3D 视图
-          </button>
-          <button
-            type="button"
-            class="slp-clear"
-            aria-label="清除聚焦"
-            @click="selectedLocusTag = ''"
-          >
-            ×
-          </button>
-        </div>
+        <BioTabs
+          :model-value="activeTab"
+          :items="STRUCTURE_TABS"
+          aria-label="结构预测分析视图"
+          @update:model-value="onSelectStructureTab"
+        >
+          <template #extra>
+            <div v-if="selectedProteinItem" class="selected-locus-pill" data-testid="structure-selected-locus-pill">
+              <span class="slp-tag">{{ selectedProteinItem.locus_tag }}</span>
+              <span class="slp-role">{{ selectedProteinItem.role_label_cn || selectedProteinItem.structural_role }}</span>
+              <button
+                type="button"
+                class="slp-btn"
+                @click="activeTab = 'proteins'"
+              >
+                定位蛋白
+              </button>
+              <button
+                type="button"
+                class="slp-btn primary"
+                @click="open3DViewerForProtein(selectedProteinItem)"
+              >
+                3D 视图
+              </button>
+              <button
+                type="button"
+                class="slp-clear"
+                aria-label="清除聚焦"
+                @click="selectedLocusTag = ''"
+              >
+                ×
+              </button>
+            </div>
+          </template>
+        </BioTabs>
       </div>
 
       <!-- Tab 1: 总览与形态图 -->
@@ -511,61 +568,14 @@ const sendToArtifact = computed<ArtifactInput>(() => {
         </div>
 
         <!-- 2. 核心 4 大 KPI 看板 -->
-        <div class="kpi-grid">
-          <div class="kpi-card highlight" :style="{ borderColor: theme.badgeBorder }">
-            <div class="k-lbl">形态</div>
-            <div class="k-val" :style="{ color: theme.accentColor }">
-              {{ activeContig.prediction.morphotype_code }}
-            </div>
-            <div class="k-sub">{{ activeContig.prediction.tail_feature_tag }}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="k-lbl">置信度</div>
-            <div class="k-val">{{ (activeContig.prediction.confidence * 100).toFixed(1) }}%</div>
-            <div class="k-sub">生活史: {{ formatLifestyleHint(activeContig.prediction.lifestyle_hint) }}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="k-lbl">尾长</div>
-            <div class="k-val">
-              {{
-                activeContig.prediction.estimated_tail_length_nm != null
-                  ? `${activeContig.prediction.estimated_tail_length_nm} nm`
-                  : activeContig.prediction.morphotype_code === 'Podoviridae-like'
-                    ? '10–25 nm'
-                    : activeContig.prediction.morphotype_code === 'Non-tailed'
-                      ? '无尾'
-                      : '未定标'
-              }}
-            </div>
-            <div v-if="activeContig.prediction.morphotype_code !== 'Non-tailed'" class="k-sub">
-              <template v-if="activeContig.prediction.morphotype_code === 'Podoviridae-like'">
-                短尾，无 TMP
-              </template>
-              <template v-else>
-                {{
-                  formatTailLength(
-                    activeContig.prediction.estimated_tail_length_nm,
-                    activeContig.prediction.estimated_tail_range_nm
-                  )
-                }}
-              </template>
-            </div>
-          </div>
-          <div class="kpi-card">
-            <div class="k-lbl">基因组</div>
-            <div class="k-val">{{ formatGenomeBp(activeContig.length_bp) }}</div>
-            <div class="k-sub">
-              GC {{ activeContig.gc_percent }}% · 结构 {{ activeContig.hmm_matched_orfs }}/{{ activeContig.total_orfs }} ORF · Table {{ activeContig.genetic_code_used ?? 11 }}<template v-if="activeContig.completeness"> · {{ formatCompletenessStatus(activeContig.completeness.status) }}</template>
-            </div>
-          </div>
-        </div>
+        <BioMetricStrip :items="structureMetricItems" :columns="4" />
 
         <!-- 3. 警告提示区 -->
-        <div v-if="activeContig.prediction.warnings.length > 0" class="warn-box">
+        <BioAlertBanner v-if="activeContig.prediction.warnings.length > 0" tone="warning" compact>
           <div v-for="(w, idx) in activeContig.prediction.warnings" :key="idx" class="warn-line">
             {{ w }}
           </div>
-        </div>
+        </BioAlertBanner>
 
         <!-- 4. 形态结构示意图（支持点击部位交叉联动） -->
         <TailMorphotypeDiagram

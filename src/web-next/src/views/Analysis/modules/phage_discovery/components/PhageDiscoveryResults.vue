@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBadge.vue'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import { BioAlertBanner, BioEmptyState, BioMetricStrip, type BioMetricItem } from '../../../../../components/ui'
 import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type {
@@ -181,6 +182,39 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
     },
   }
 })
+
+const discoveryMetricItems = computed<BioMetricItem[]>(() => [
+  {
+    key: 'regions',
+    label: '识别前噬菌体区段',
+    value: summary.value.region_count ?? regions.value.length,
+    sub: `占总碱基 ${summary.value.prophage_fraction_pct ?? 0}%`,
+    tone: 'blue',
+  },
+  {
+    key: 'len',
+    label: '前噬菌体总长度',
+    value: formatBp(summary.value.total_prophage_bp),
+    sub: `原始候选 ${summary.value.raw_region_count ?? regions.value.length} / 拦截 ${summary.value.rejected_count ?? 0}`,
+    tone: 'teal',
+  },
+  {
+    key: 'input',
+    label: '输入基因组总规模',
+    value: formatBp(summary.value.total_bp),
+    sub: `${summary.value.contig_count ?? contigs.value.length} 条 Contig (${summary.value.total_windows ?? 0} 窗口)`,
+    tone: 'slate',
+  },
+  {
+    key: 'time',
+    label: '模型总推理耗时',
+    value: `${(summary.value.timings_sec?.total_sec ?? 0).toFixed(2)} s`,
+    sub: summary.value.routing_stats?.unified_judge_mode
+      ? `200bp 精确分割 · 蛋白跳过率 ${(((summary.value.routing_stats?.protein_skip_ratio ?? 0) * 100).toFixed(1))}%`
+      : '200bp SubBin 精细分割已启用',
+    tone: 'purple',
+  },
+])
 </script>
 
 <template>
@@ -277,44 +311,17 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
       </div>
 
       <!-- CheckV 异常/跳过提示横幅（避免勾选后静默无结果） -->
-      <div
+      <BioAlertBanner
         v-if="checkvSummary && !checkvSummary.available"
-        class="checkv-status-banner"
+        :tone="checkvSummary.status === 'failed' ? 'error' : 'warning'"
+        :title="checkvSummary.status === 'failed' ? 'CheckV 质量评估失败' : 'CheckV 质量评估已跳过'"
+        :message="checkvSummary.reason || '未生成有效质量评估结果'"
+        compact
         data-testid="phage-checkv-status-banner"
-      >
-        <strong>{{ checkvSummary.status === 'failed' ? 'CheckV 质量评估失败：' : 'CheckV 质量评估已跳过：' }}</strong>
-        <span>{{ checkvSummary.reason || '未生成有效质量评估结果' }}</span>
-      </div>
+      />
 
       <!-- 2. KPI 指标网格 -->
-      <div class="kpi-grid">
-        <div class="kpi-card highlight">
-          <div class="kpi-label">识别前噬菌体区段</div>
-          <div class="kpi-value">{{ summary.region_count ?? regions.length }}</div>
-          <div class="kpi-sub">占总碱基 {{ summary.prophage_fraction_pct ?? 0 }}%</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">前噬菌体总长度</div>
-          <div class="kpi-value">{{ formatBp(summary.total_prophage_bp) }}</div>
-          <div class="kpi-sub">原始候选 {{ summary.raw_region_count ?? regions.length }} / 拦截 {{ summary.rejected_count ?? 0 }}</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">输入基因组总规模</div>
-          <div class="kpi-value">{{ formatBp(summary.total_bp) }}</div>
-          <div class="kpi-sub">{{ summary.contig_count ?? contigs.length }} 条 Contig ({{ summary.total_windows ?? 0 }} 窗口)</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">模型总推理耗时</div>
-          <div class="kpi-value">{{ (summary.timings_sec?.total_sec ?? 0).toFixed(2) }} s</div>
-          <div class="kpi-sub">
-            {{
-              summary.routing_stats?.unified_judge_mode
-                ? `200bp 精确分割 · 蛋白跳过率 ${(((summary.routing_stats?.protein_skip_ratio ?? 0) * 100).toFixed(1))}%`
-                : '200bp SubBin 精细分割已启用'
-            }}
-          </div>
-        </div>
-      </div>
+      <BioMetricStrip :items="discoveryMetricItems" :columns="4" />
 
       <!-- 3. 目标基因基底图与预测前噬菌体交互式叠图显示工作台 -->
       <PhageOverlayMap
@@ -346,9 +353,12 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
           />
         </div>
 
-        <div v-if="filteredRegions.length === 0" class="empty-table">
-          当前全基因组扫描未检出符合阈值的前噬菌体整合区域。
-        </div>
+        <BioEmptyState
+          v-if="filteredRegions.length === 0"
+          title="未检出符合阈值的前噬菌体整合区域"
+          compact
+          icon="search"
+        />
         <div v-else class="table-wrap">
           <table class="regions-table">
             <thead>

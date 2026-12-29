@@ -3,17 +3,13 @@
     <h3 class="panel-title">数据导入</h3>
 
     <!-- 导入模式切换 -->
-    <div class="mode-tabs">
-      <button type="button" class="mode-tab" :class="{ active: strain.inputMode === 'file' }" @click="strain.switchInputMode('file')">
-        文件上传
-      </button>
-      <button type="button" class="mode-tab" :class="{ active: strain.inputMode === 'text' }" @click="strain.switchInputMode('text')">
-        文本输入
-      </button>
-      <button type="button" class="mode-tab" :class="{ active: strain.inputMode === 'ncbi' }" @click="strain.switchInputMode('ncbi')">
-        NCBI下载
-      </button>
-    </div>
+    <BioTabs
+      :model-value="strain.inputMode"
+      :items="importModeTabs"
+      variant="pill"
+      aria-label="导入模式切换"
+      @update:model-value="onSelectImportMode"
+    />
 
     <!-- 文件上传模式 -->
     <div v-if="strain.inputMode === 'file'" class="input-section">
@@ -133,6 +129,19 @@ import { useAppStore } from '../../stores/app'
 import { getBridge } from '../../bridge'
 import { createLogger } from '../../utils/logger'
 import UniversalUpload from '../common/UniversalUpload.vue'
+import { BioTabs, type BioTabItem } from '../ui'
+
+const importModeTabs: BioTabItem[] = [
+  { value: 'file', label: '文件上传' },
+  { value: 'text', label: '文本输入' },
+  { value: 'ncbi', label: 'NCBI下载' },
+]
+
+function onSelectImportMode(val: string): void {
+  if (val === 'file' || val === 'text' || val === 'ncbi') {
+    strain.switchInputMode(val)
+  }
+}
 
 const props = defineProps<{
   defaultSampleType?: SampleCategory

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
+import { BioEmptyState } from '../../../../../components/ui'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { photoUrl } from '../detectionReportApi'
 import type { DetectionReportSnapshot, PhotoCropRect, ReportPhoto } from '../detectionReportTypes'
@@ -278,9 +279,13 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
       />
     </div>
 
-    <div v-if="snapshot.project.photos.length === 0" class="dr-empty-hint">
-      暂无附图，可直接点击下方「下一步」继续 AI 解读与审校。
-    </div>
+    <BioEmptyState
+      v-if="snapshot.project.photos.length === 0"
+      title="暂无附图"
+      description="可直接点击下方「下一步」继续 AI 解读与审校。"
+      :compact="true"
+      icon="inbox"
+    />
     <div v-else class="dr-photo-grid">
       <article v-for="(p, pIdx) in snapshot.project.photos" :key="p.id" class="dr-photo-card">
         <div class="dr-photo-thumb" :style="previewAspectStyle(p)">

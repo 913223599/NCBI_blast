@@ -5,6 +5,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
+import { BioAlertBanner, BioEmptyState } from '../../../../../components/ui'
 import type {
   LinkableGenomicTask,
   PredictNewPhageResponse,
@@ -161,7 +162,7 @@ function sendTopHostsToDesign(): void {
       </button>
     </div>
 
-    <div v-if="errorText" class="error-banner">{{ errorText }}</div>
+    <BioAlertBanner v-if="errorText" tone="error" :message="errorText" />
 
     <template v-if="report">
       <div class="np-summary">
@@ -175,9 +176,7 @@ function sendTopHostsToDesign(): void {
         </span>
       </div>
 
-      <div v-if="report.warnings.length" class="warn-banner">
-        {{ report.warnings.join('；') }}
-      </div>
+      <BioAlertBanner v-if="report.warnings.length" tone="warning" :message="report.warnings.join('；')" />
 
       <div v-if="report.matched_reference_phages.length" class="ref-line">
         <span class="ref-label">最相似库内参考噬菌体：</span>
@@ -212,9 +211,13 @@ function sendTopHostsToDesign(): void {
       </div>
     </template>
 
-    <div v-else class="empty-msg">
-      选择一条已完成注释或结构分析的噬菌体任务，即可在未做湿实验点板前基于尾丝蛋白同源与宿主防御对抗预判可裂解宿主。
-    </div>
+    <BioEmptyState
+      v-else
+      title="请选择已完成注释或结构的噬菌体任务"
+      description="选择后即可在未做湿实验点板前基于尾丝蛋白同源与宿主防御对抗预判可裂解宿主。"
+      :compact="true"
+      icon="search"
+    />
   </div>
 </template>
 

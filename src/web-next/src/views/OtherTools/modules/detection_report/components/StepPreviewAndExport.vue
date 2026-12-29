@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { BioAlertBanner, BioEmptyState } from '../../../../../components/ui'
 import { downloadFileFromUrl } from '../../../../../utils/fileDownloader'
 import { exportDownloadUrl } from '../detectionReportApi'
 import type { DetectionReportSnapshot } from '../detectionReportTypes'
@@ -193,15 +194,22 @@ function submitSummary(): void {
         </div>
       </details>
 
-      <div v-if="previewError" class="dr-banner error" data-testid="preview-error-banner">
-        <div class="dr-bar-between">
-          <span>报告预览加载失败：{{ previewError }}</span>
+      <BioAlertBanner
+        v-if="previewError"
+        tone="error"
+        :message="`报告预览加载失败：${previewError}`"
+        data-testid="preview-error-banner"
+      >
+        <template #actions>
           <button type="button" class="dr-btn sm" @click="loadPreview">重试</button>
-        </div>
-      </div>
-      <div v-else-if="previewLoading && !previewHtml" class="dr-empty-hint">
-        正在生成报告预览...
-      </div>
+        </template>
+      </BioAlertBanner>
+      <BioEmptyState
+        v-else-if="previewLoading && !previewHtml"
+        title="正在生成报告预览..."
+        :compact="true"
+        icon="loader"
+      />
       <iframe
         v-if="previewHtml"
         :srcdoc="previewHtml"

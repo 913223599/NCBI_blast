@@ -1,51 +1,20 @@
 <template>
   <div class="statistics-panel">
     <!-- 统计卡片 -->
-    <div class="stats-grid">
-      <div class="stat-card primary">
-        <div class="stat-icon">
-          <AppIcon name="freezer" :size="26" />
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">冰箱总数</div>
-          <div class="stat-value">{{ strain.freezers.length }}</div>
-        </div>
-      </div>
-      <div class="stat-card success">
-        <div class="stat-icon">
-          <AppIcon name="sample" :size="26" />
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">样本总数</div>
-          <div class="stat-value">{{ strain.records.length }}</div>
-        </div>
-      </div>
-      <div class="stat-card warning">
-        <div class="stat-icon">
-          <AppIcon name="storage-grid" :size="26" />
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">存储位总数</div>
-          <div class="stat-value">{{ totalStorageCapacity }}</div>
-        </div>
-      </div>
-      <div class="stat-card info">
-        <div class="stat-icon">
-          <AppIcon name="chart-gauge" :size="26" />
-        </div>
-        <div class="stat-content">
-          <div class="stat-label">使用率</div>
-          <div class="stat-value">{{ usageRate }}%</div>
-        </div>
-      </div>
+    <div style="margin-bottom: 20px">
+      <BioMetricStrip :items="overviewStatItems" :columns="2">
+        <template #icon="{ item }">
+          <span class="stat-icon">
+            <AppIcon :name="resolveStatIcon(item.key)" :size="18" />
+          </span>
+        </template>
+      </BioMetricStrip>
     </div>
 
     <!-- 冰箱使用率 -->
     <div class="stats-section">
       <h3 class="section-title">冰箱使用率</h3>
-      <div v-if="strain.freezers.length === 0" class="empty-hint">
-        <p>暂无冰箱数据</p>
-      </div>
+      <BioEmptyState v-if="strain.freezers.length === 0" title="暂无冰箱数据" compact icon="inbox" />
       <div v-else class="freezer-usage-list">
         <div
           v-for="freezer in strain.freezers"
@@ -75,9 +44,7 @@
     <!-- 样本类型分布 -->
     <div class="stats-section">
       <h3 class="section-title">样本类型分布</h3>
-      <div v-if="sampleTypeDistribution.length === 0" class="empty-hint">
-        <p>暂无样本数据</p>
-      </div>
+      <BioEmptyState v-if="sampleTypeDistribution.length === 0" title="暂无样本数据" compact icon="inbox" />
       <div v-else class="type-distribution">
         <div v-for="item in sampleTypeDistribution" :key="item.type" class="type-item">
           <div class="type-header">
@@ -129,7 +96,8 @@ import { useAppStore } from '../../stores/app'
 import type { Freezer } from '../../stores/strain'
 import { getFreezerOccupancySummary } from '../../stores/strain/freezerStats'
 import { getSampleTypeLabel, normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
-import AppIcon from '../common/AppIcon.vue'
+import AppIcon, { type AppIconName } from '../common/AppIcon.vue'
+import { BioEmptyState, BioMetricStrip, type BioMetricItem } from '../ui'
 
 const strain = useStrainStore()
 const appStore = useAppStore()
@@ -156,6 +124,20 @@ const usageRate = computed(() => {
   if (totalStorageCapacity.value === 0) return 0
   return Math.round((totalUsedSlots.value / totalStorageCapacity.value) * 100)
 })
+
+const overviewStatItems = computed<BioMetricItem[]>(() => [
+  { key: 'freezers', label: '冰箱总数', value: strain.freezers.length, tone: 'blue' },
+  { key: 'samples', label: '样本总数', value: strain.records.length, tone: 'green' },
+  { key: 'capacity', label: '存储位总数', value: totalStorageCapacity.value, tone: 'amber' },
+  { key: 'usage', label: '使用率', value: `${usageRate.value}%`, tone: 'purple' },
+])
+
+function resolveStatIcon(key?: string): AppIconName {
+  if (key === 'freezers') return 'freezer'
+  if (key === 'samples') return 'sample'
+  if (key === 'capacity') return 'storage-grid'
+  return 'chart-gauge'
+}
 
 function getSampleTypeColorClass(sampleType: string): string {
   const lower = normalizeSampleType(sampleType).toLowerCase()

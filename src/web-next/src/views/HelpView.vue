@@ -4,6 +4,7 @@
  * 双栏布局：左侧支持即时检索的主题导航 + 右侧带章节大纲锚点（TOC）的安全 Markdown 渲染区
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { BioEmptyState } from '../components/ui'
 import { getBridge } from '../bridge'
 import {
   extractMarkdownHeadings,
@@ -240,10 +241,13 @@ onMounted(async () => {
       </div>
 
       <div class="topic-list">
-        <div v-if="isLoading" class="loading-hint">{{ t('help.loading_toc') }}</div>
-        <div v-else-if="filteredTopics.length === 0" class="loading-hint">
-          {{ t('help.no_match', { query: searchQuery }) }}
-        </div>
+        <BioEmptyState v-if="isLoading" :title="t('help.loading_toc')" :compact="true" icon="loader" />
+        <BioEmptyState
+          v-else-if="filteredTopics.length === 0"
+          :title="t('help.no_match', { query: searchQuery })"
+          :compact="true"
+          icon="search"
+        />
         <template v-else>
           <template v-for="cat in visibleCategories" :key="cat">
             <div class="topic-category">{{ cat }}</div>

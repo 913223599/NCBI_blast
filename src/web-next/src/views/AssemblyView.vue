@@ -6,6 +6,7 @@
 import { computed, onActivated, onMounted, ref, watch } from 'vue';
 import { getActivePinia } from 'pinia';
 import AnalysisWorkbenchShell from '../components/workbench/AnalysisWorkbenchShell.vue';
+import { BioAlertBanner, BioStatusBadge } from '../components/ui';
 import { useI18n } from '../locales';
 import { useWorkflowBusStore } from '../stores/workflowBus';
 import { recordSampleAnalysisLink } from '../utils/analysisLinkRecorder';
@@ -293,9 +294,11 @@ function handleBatchCompareSynteny(items: AssemblyTaskItem[]) {
             <div>
               <div class="failed-title-line">
                 <h3 class="failed-task-name">{{ currentTask.name }}</h3>
-                <span class="failed-status-badge" :class="currentTask.status">
-                  {{ getFailedStatusLabel(currentTask.status) }}
-                </span>
+                <BioStatusBadge
+                  :status="currentTask.status"
+                  :label="getFailedStatusLabel(currentTask.status)"
+                  size="xs"
+                />
               </div>
               <p class="failed-meta">
                 任务 ID: {{ currentTask.id }} | 平台: {{ currentTask.tech || 'NGS' }} | 类型: {{ currentTask.sample_type || 'BACTERIA' }}
@@ -307,10 +310,11 @@ function handleBatchCompareSynteny(items: AssemblyTaskItem[]) {
           </button>
         </div>
 
-        <div class="failed-error-box">
-          <div class="failed-section-label">诊断错误信息</div>
-          <p class="failed-error-text">{{ getTaskErrorMessage(currentTask) }}</p>
-        </div>
+        <BioAlertBanner
+          tone="error"
+          title="诊断错误信息"
+          :message="getTaskErrorMessage(currentTask)"
+        />
 
         <div class="failed-log-box">
           <div class="failed-section-label">尾部执行日志</div>

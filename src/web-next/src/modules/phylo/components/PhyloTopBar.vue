@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import SendToMenu from '../../../components/common/SendToMenu.vue'
+import { BioTabs, type BioTabItem } from '../../../components/ui'
 import type { ArtifactInput } from '../../../stores/workflowBus'
 import type { WorkbenchMode } from '../types/phylo'
 
@@ -28,6 +29,17 @@ const STEP_ITEMS: Array<{ id: PhyloStepId; label: string }> = [
   { id: 'execute', label: '3. 构树执行' },
   { id: 'review', label: '4. 审阅与出图' },
 ]
+
+const modeTabs: BioTabItem[] = [
+  { value: 'phage_taxonomy', label: '噬菌体分类' },
+  { value: 'general', label: '通用构树' },
+]
+
+function onSelectMode(val: string): void {
+  if (val === 'phage_taxonomy' || val === 'general') {
+    emit('change-mode', val)
+  }
+}
 </script>
 
 <template>
@@ -44,24 +56,14 @@ const STEP_ITEMS: Array<{ id: PhyloStepId; label: string }> = [
         {{ props.sidebarOpen ? '收起栏' : '展开栏' }}
       </button>
 
-      <div class="mode-switch" role="tablist" aria-label="构树工作流模式">
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: props.workbenchMode === 'phage_taxonomy' }"
-          @click="emit('change-mode', 'phage_taxonomy')"
-        >
-          噬菌体分类
-        </button>
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: props.workbenchMode === 'general' }"
-          @click="emit('change-mode', 'general')"
-        >
-          通用构树
-        </button>
-      </div>
+      <BioTabs
+        :model-value="props.workbenchMode"
+        :items="modeTabs"
+        variant="pill"
+        size="sm"
+        aria-label="构树工作流模式"
+        @update:model-value="onSelectMode"
+      />
 
       <nav class="stepper" aria-label="构树流程步骤">
         <button

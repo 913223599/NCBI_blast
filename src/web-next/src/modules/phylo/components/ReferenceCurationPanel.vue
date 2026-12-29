@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { BioAlertBanner, BioEmptyState } from '../../../components/ui'
+import { BioAlertBanner, BioCard, BioEmptyState } from '../../../components/ui'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { ReferenceCandidate } from '../types/phylo'
 
@@ -10,7 +10,6 @@ const emit = defineEmits<{
 
 const store = usePhyloStore()
 const filterText = ref('')
-const showTuning = ref(true)
 const displayLimit = ref(120)
 
 watch(filterText, () => {
@@ -83,12 +82,8 @@ function onRoleChange(acc: string, ev: Event) {
     </div>
 
     <!-- 参考群与外群规模可调参数 -->
-    <div class="tuning-box">
-      <div class="tuning-head" @click="showTuning = !showTuning">
-        <span>参考群与外群参数配置</span>
-        <span class="tuning-toggle">{{ showTuning ? '收起' : '展开调整' }}</span>
-      </div>
-      <template v-if="showTuning">
+    <BioCard title="参考群与外群参数配置" collapsible>
+      <div class="tuning-inner">
         <div class="t-field">
           <label>抽样策略</label>
           <select v-model="store.phageScope.sampling_mode" class="neo-input-sm">
@@ -154,8 +149,8 @@ function onRoleChange(acc: string, ev: Event) {
         >
           {{ store.isCuratingRefs ? '正在按参数组装...' : '按当前参数重新生成参考集' }}
         </button>
-      </template>
-    </div>
+      </div>
+    </BioCard>
 
     <BioAlertBanner
       v-if="outgroupCount === 0 && store.referenceCandidates.length > 0"
@@ -253,9 +248,7 @@ function onRoleChange(acc: string, ev: Event) {
 .hint-text { font-size: 11px; color: #64748b; margin: 0; line-height: 1.4; }
 .stats-bar { display: flex; justify-content: space-between; align-items: center; background: #f1f5f9; padding: 6px 10px; border-radius: 6px; font-size: 11px; color: #334155; }
 .btn-mini-inline { border: 1px solid #cbd5e1; background: #fff; color: #2563eb; border-radius: 4px; font-size: 10px; font-weight: 600; padding: 1px 6px; cursor: pointer; }
-.tuning-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; }
-.tuning-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; color: #1e293b; cursor: pointer; }
-.tuning-toggle { font-size: 10px; font-weight: 600; color: #2563eb; }
+.tuning-inner { display: flex; flex-direction: column; gap: 6px; }
 .tuning-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .t-field { display: flex; flex-direction: column; gap: 2px; }
 .t-field label { font-size: 10px; font-weight: 600; color: #475569; }

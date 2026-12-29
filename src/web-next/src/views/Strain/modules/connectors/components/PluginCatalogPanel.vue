@@ -5,6 +5,7 @@
  */
 import { ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
+import { BioEmptyState } from '../../../../../components/ui'
 import type {
   BiobankPluginItem,
   RemoteCatalogPluginEntry,
@@ -214,9 +215,13 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
         <span class="wb-chip">{{ plugins.length }} 个插件</span>
       </div>
 
-      <div v-if="plugins.length === 0" class="empty-box">
-        暂无已安装的插件模块，请刷新状态或从下方导入扩展插件。
-      </div>
+      <BioEmptyState
+        v-if="plugins.length === 0"
+        title="暂无已安装的插件模块"
+        description="请刷新状态或从下方导入扩展插件。"
+        :compact="true"
+        icon="inbox"
+      />
 
       <div v-else class="plugin-grid">
         <article

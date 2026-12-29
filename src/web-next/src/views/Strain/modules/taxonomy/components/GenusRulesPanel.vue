@@ -5,6 +5,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type { GenusRuleItem } from '../../../../../bridge/domains/biobankPreservation'
+import { BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { useAppStore } from '../../../../../stores/app'
 
 type GenusCategoryTab = 'bacteria' | 'phage'
@@ -58,6 +59,17 @@ const visibleRules = computed(() => {
 })
 
 const isPhageTab = computed(() => activeCategory.value === 'phage')
+
+const genusCategoryTabs = computed<BioTabItem[]>(() => [
+  { value: 'bacteria', label: '细菌属码 (B)', count: bacteriaRules.value.length, testId: 'genus-tab-bacteria' },
+  { value: 'phage', label: '噬菌体属码 (P)', count: phageRules.value.length, testId: 'genus-tab-phage' },
+])
+
+function onSelectGenusCategory(val: string): void {
+  if (val === 'bacteria' || val === 'phage') {
+    activeCategory.value = val
+  }
+}
 
 async function loadRules(): Promise<void> {
   const bridge = getBridge()
@@ -206,32 +218,13 @@ onMounted(() => {
     </div>
 
     <div class="category-bar">
-      <div class="category-tabs" role="tablist" aria-label="属码类别切换">
-        <button
-          type="button"
-          role="tab"
-          class="category-tab"
-          :class="{ active: activeCategory === 'bacteria' }"
-          :aria-selected="activeCategory === 'bacteria'"
-          data-testid="genus-tab-bacteria"
-          @click="activeCategory = 'bacteria'"
-        >
-          <span>细菌属码 (B)</span>
-          <span class="tab-badge">{{ bacteriaRules.length }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="category-tab"
-          :class="{ active: activeCategory === 'phage' }"
-          :aria-selected="activeCategory === 'phage'"
-          data-testid="genus-tab-phage"
-          @click="activeCategory = 'phage'"
-        >
-          <span>噬菌体属码 (P)</span>
-          <span class="tab-badge">{{ phageRules.length }}</span>
-        </button>
-      </div>
+      <BioTabs
+        :model-value="activeCategory"
+        :items="genusCategoryTabs"
+        variant="pill"
+        aria-label="属码类别切换"
+        @update:model-value="onSelectGenusCategory"
+      />
 
       <div class="category-bar-right">
         <div class="flags-legend">

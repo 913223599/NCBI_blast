@@ -6,6 +6,7 @@
  * 3. Layer 3 (Hotspot Zoom): 尾部受体 / 裂解操纵子 / 抗防御区局部 ORF 对比
  */
 import { ref, computed } from 'vue'
+import { BioEmptyState } from '../../../../../components/ui'
 import { resolveFeatureCategory } from '../../../../../utils/genomeTrackKernel'
 import type { OrthologCluster, PanGenomicsProteinEntry } from '../types'
 import { getCatColor } from '../utils/pangenomeVariants'
@@ -406,8 +407,12 @@ const hotspotZoomData = computed(() => {
       </div>
 
       <div v-else class="arch-empty-state" data-testid="arch-no-coords-empty">
-        <strong>未检测到真实基因物理坐标 (start / end)</strong>
-        <p>当前泛基因组结果缺少有效起止坐标，未绘制共线性图谱。请提供带物理坐标的 GenBank/GFF 特征数据。</p>
+        <BioEmptyState
+          title="未检测到真实基因物理坐标 (start / end)"
+          description="当前泛基因组结果缺少有效起止坐标，未绘制共线性图谱。请提供带物理坐标的 GenBank/GFF 特征数据。"
+          :compact="true"
+          icon="inbox"
+        />
       </div>
     </div>
 
@@ -431,8 +436,12 @@ const hotspotZoomData = computed(() => {
       </div>
 
       <div v-else class="arch-empty-state" data-testid="arch-no-density-empty">
-        <strong>暂无可用于计算变异密度的真实坐标或对比样本</strong>
-        <p>需至少 2 个含真实物理坐标的样本，方可统计区间保守性与变异密度。</p>
+        <BioEmptyState
+          title="暂无可用于计算变异密度的真实坐标或对比样本"
+          description="需至少 2 个含真实物理坐标的样本，方可统计区间保守性与变异密度。"
+          :compact="true"
+          icon="search"
+        />
       </div>
     </div>
 
@@ -483,8 +492,12 @@ const hotspotZoomData = computed(() => {
       </div>
 
       <div v-else class="arch-empty-state" data-testid="arch-no-hotspot-empty">
-        <strong>当前样本对在该热点功能区未检出真实基因特征</strong>
-        <p>未检索到匹配的基因注释记录，暂无局部对比视图。</p>
+        <BioEmptyState
+          title="当前样本对在该热点功能区未检出真实基因特征"
+          description="未检索到匹配的基因注释记录，暂无局部对比视图。"
+          :compact="true"
+          icon="search"
+        />
       </div>
     </div>
 

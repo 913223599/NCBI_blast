@@ -2,9 +2,11 @@
   <div class="freezer-detail">
     <!-- 空状态 -->
     <div v-if="!strain.activeFreezer" class="empty-state">
-      <div class="empty-icon"><AppIcon name="freezer" :size="48" /></div>
-      <h2>{{ t('strain.freezer.empty_title') }}</h2>
-      <p>{{ t('strain.freezer.empty_desc') }}</p>
+      <BioEmptyState
+        :title="t('strain.freezer.empty_title')"
+        :description="t('strain.freezer.empty_desc')"
+        icon="inbox"
+      />
     </div>
 
     <!-- 冰箱详情 -->
@@ -439,6 +441,7 @@
 import type { BoxLocationRef } from '../../bridge/domains/biobankPreservation'
 import type { FreezerBox } from '../../stores/strain/types'
 import AppIcon from '../common/AppIcon.vue'
+import { BioEmptyState } from '../ui'
 import EditFreezerDialog from './EditFreezerDialog.vue'
 import { useFreezerDetail } from './freezer/useFreezerDetail'
 

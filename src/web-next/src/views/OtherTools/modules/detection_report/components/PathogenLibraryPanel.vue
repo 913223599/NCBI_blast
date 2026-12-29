@@ -7,6 +7,7 @@
  *   3. 宿主标注记忆（默认标注维护/启停/整理历史项目标注）
  */
 import { computed, ref, watch } from 'vue'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { animalKbExportUrl } from '../detectionReportApi'
 import type {
@@ -215,6 +216,32 @@ function obsCount(mem: AnimalKbMemory): number {
 function isNonReusableTag(tag: string): boolean {
   return tag === '待判断' || tag === '未匹配' || tag === '测序失败' || tag === '非致病性已核实（本菌株）'
 }
+
+const kbTabs = computed<BioTabItem[]>(() => [
+  {
+    value: 'literature',
+    label: `内置文献库 (${props.literature?.entry_count ?? 0} 菌种 / ${props.literature?.sources.length ?? 0} 文献)`,
+    testId: 'kb-tab-literature',
+  },
+  {
+    value: 'local',
+    label: '本地病原与宿主',
+    count: props.animalKb.records.filter((r) => r.active).length,
+    testId: 'kb-tab-local',
+  },
+  {
+    value: 'memory',
+    label: '宿主标注记忆',
+    count: props.animalKb.memories.length,
+    testId: 'kb-tab-memory',
+  },
+])
+
+function onSelectKbTab(val: string): void {
+  if (val === 'literature' || val === 'local' || val === 'memory') {
+    activeTab.value = val
+  }
+}
 </script>
 
 <template>
@@ -236,41 +263,13 @@ function isNonReusableTag(tag: string): boolean {
         </div>
       </div>
 
-      <div class="dr-segmented" role="tablist" aria-label="病原资料库分区">
-        <button
-          type="button"
-          role="tab"
-          class="dr-channel-tab"
-          :class="{ active: activeTab === 'literature' }"
-          :aria-selected="activeTab === 'literature'"
-          data-testid="kb-tab-literature"
-          @click="activeTab = 'literature'"
-        >
-          内置文献库 ({{ literature?.entry_count ?? 0 }} 菌种 / {{ literature?.sources.length ?? 0 }} 文献)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="dr-channel-tab"
-          :class="{ active: activeTab === 'local' }"
-          :aria-selected="activeTab === 'local'"
-          data-testid="kb-tab-local"
-          @click="activeTab = 'local'"
-        >
-          本地病原与宿主 ({{ animalKb.records.filter(r => r.active).length }})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="dr-channel-tab"
-          :class="{ active: activeTab === 'memory' }"
-          :aria-selected="activeTab === 'memory'"
-          data-testid="kb-tab-memory"
-          @click="activeTab = 'memory'"
-        >
-          宿主标注记忆 ({{ animalKb.memories.length }})
-        </button>
-      </div>
+      <BioTabs
+        :model-value="activeTab"
+        :items="kbTabs"
+        variant="pill"
+        aria-label="病原资料库分区"
+        @update:model-value="onSelectKbTab"
+      />
 
       <!-- 1. 内置病原文献库 -->
       <template v-if="activeTab === 'literature'">
@@ -298,9 +297,13 @@ function isNonReusableTag(tag: string): boolean {
           </span>
           <span>当前筛选结果：<strong>{{ filteredSources.length }}</strong> 项来源</span>
         </div>
-        <div v-if="filteredSources.length === 0" class="dr-empty-hint">
-          没有匹配的文献资料，请调整搜索词或筛选条件。
-        </div>
+        <BioEmptyState
+          v-if="filteredSources.length === 0"
+          title="没有匹配的文献资料"
+          description="请调整搜索词或筛选条件。"
+          compact
+          icon="search"
+        />
         <div v-else class="dr-lit-list">
           <article v-for="s in filteredSources" :key="s.id" class="dr-lit-card">
             <div class="dr-bar-between">

@@ -6,6 +6,7 @@
 import { computed, ref } from 'vue'
 import { useLocalFileTransfer } from '../../composables/useLocalFileTransfer'
 import { shouldSubmitOnEnter } from '../../utils/ime'
+import { BioAlertBanner, BioEmptyState } from '../ui'
 
 export interface BatchDirectoryFileItem {
   path: string
@@ -204,11 +205,9 @@ function formatBadgeLabel(fmt?: string): string {
       <span class="dir-hint">{{ props.hintText }}</span>
     </div>
 
-    <div v-if="props.scanError" class="dir-error-banner">{{ props.scanError }}</div>
+    <BioAlertBanner v-if="props.scanError" tone="error" :message="props.scanError" compact />
 
-    <div v-else-if="props.isScanning" class="dir-empty-box">
-      {{ props.scanningTip }}
-    </div>
+    <BioEmptyState v-else-if="props.isScanning" :title="props.scanningTip" compact icon="search" />
 
     <div v-else-if="props.files.length > 0" class="dir-files-box">
       <div class="dir-list-toolbar">
@@ -230,9 +229,12 @@ function formatBadgeLabel(fmt?: string): string {
         </div>
       </div>
 
-      <div v-if="props.truncated" class="dir-warn-banner">
-        目录下匹配文件数量超过单次扫描上限，已仅列出前 {{ props.files.length }} 个文件；建议按子目录分批导入。
-      </div>
+      <BioAlertBanner
+        v-if="props.truncated"
+        tone="warning"
+        compact
+        :message="`目录下匹配文件数量超过单次扫描上限，已仅列出前 ${props.files.length} 个文件；建议按子目录分批导入。`"
+      />
 
       <div class="dir-file-list">
         <label
@@ -253,17 +255,13 @@ function formatBadgeLabel(fmt?: string): string {
           </span>
           <span class="file-size-text">{{ formatFileSize(item.size_bytes) }}</span>
         </label>
-        <div v-if="filteredFiles.length === 0" class="dir-no-match">无匹配筛选条件的文件</div>
+        <BioEmptyState v-if="filteredFiles.length === 0" title="无匹配筛选条件的文件" compact icon="search" />
       </div>
     </div>
 
-    <div v-else-if="props.directoryPath.trim()" class="dir-empty-box">
-      {{ props.noFilesTip }}
-    </div>
+    <BioEmptyState v-else-if="props.directoryPath.trim()" :title="props.noFilesTip" compact icon="inbox" />
 
-    <div v-else class="dir-empty-box">
-      {{ props.emptyTip }}
-    </div>
+    <BioEmptyState v-else :title="props.emptyTip" compact icon="inbox" />
   </div>
 </template>
 

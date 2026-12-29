@@ -7,11 +7,12 @@
  * 3. 基于 SearchableSampleSelect 的历史组装/注释产物搜索导入
  * 4. 内置 ContigSelector 多 Contig 筛选与单条序列摘要条
  */
-import { onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useLocalFileTransfer } from '../../composables/useLocalFileTransfer'
 import { useAppStore } from '../../stores/app'
 import { createLogger } from '../../utils/logger'
 import SearchableSampleSelect, { type SampleOption } from '../common/SearchableSampleSelect.vue'
+import { BioTabs, type BioTabItem } from '../ui'
 import ContigSelector, { type BioContigMetaItem } from './ContigSelector.vue'
 
 export type BioInputMode = 'upload' | 'paste' | 'assembly' | 'directory'
@@ -253,6 +254,24 @@ function clearUploadedFile(): void {
   internalFileName.value = ''
 }
 
+const inputModeTabs = computed<BioTabItem[]>(() => {
+  const list: BioTabItem[] = [
+    { value: 'upload', label: props.uploadLabel },
+    { value: 'paste', label: props.pasteLabel },
+    { value: 'assembly', label: props.assemblyLabel },
+  ]
+  if (props.showDirectoryMode) {
+    list.push({ value: 'directory', label: props.directoryLabel, testId: 'bio-input-tab-directory' })
+  }
+  return list
+})
+
+function onSelectInputTab(val: string): void {
+  if (val === 'upload' || val === 'paste' || val === 'assembly' || val === 'directory') {
+    switchMode(val)
+  }
+}
+
 defineExpose({
   clearUploadedFile,
 })
@@ -262,63 +281,18 @@ defineExpose({
   <div class="unified-bio-input">
     <!-- 1. 来源切换标签栏 -->
     <div class="input-tabs-header">
-      <div class="wb-tabs-bar source-tabs">
-        <button
-          type="button"
-          class="wb-tab-btn soft"
-          :class="{ active: props.mode === 'upload' }"
-          @click="switchMode('upload')"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="17 8 12 3 7 8" />
-            <line x1="12" y1="3" x2="12" y2="15" />
-          </svg>
-          <span>{{ props.uploadLabel }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="wb-tab-btn soft"
-          :class="{ active: props.mode === 'paste' }"
-          @click="switchMode('paste')"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="4 7 4 4 20 4 20 7" />
-            <line x1="9" y1="20" x2="15" y2="20" />
-            <line x1="12" y1="4" x2="12" y2="20" />
-          </svg>
-          <span>{{ props.pasteLabel }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="wb-tab-btn soft"
-          :class="{ active: props.mode === 'assembly' }"
-          @click="switchMode('assembly')"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-          </svg>
-          <span>{{ props.assemblyLabel }}</span>
-        </button>
-
-        <button
-          v-if="props.showDirectoryMode"
-          type="button"
-          class="wb-tab-btn soft"
-          :class="{ active: props.mode === 'directory' }"
-          data-testid="bio-input-tab-directory"
-          @click="switchMode('directory')"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-          </svg>
-          <span>{{ props.directoryLabel }}</span>
-        </button>
-      </div>
-
-      <slot name="tabs-extra" />
+      <BioTabs
+        :model-value="props.mode"
+        :items="inputModeTabs"
+        variant="pill"
+        tab-class="wb-tab-btn"
+        aria-label="生物序列输入来源"
+        @update:model-value="onSelectInputTab"
+      >
+        <template #extra>
+          <slot name="tabs-extra" />
+        </template>
+      </BioTabs>
     </div>
 
     <!-- 2. 主体输入面板 -->

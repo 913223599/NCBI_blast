@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import ContigSelector from '../../../../../components/bio/ContigSelector.vue'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import type {
   StructureBatchRunPayload,
   StructureCapabilities,
@@ -78,6 +80,18 @@ const {
 } = useStructureSetup(props, emit)
 
 void fileInputRef
+const setupSourceTabs = computed<BioTabItem[]>(() => [
+  { value: 'upload', label: '文件上传' },
+  { value: 'paste', label: '粘贴序列' },
+  { value: 'annotation', label: '注释导入', count: props.linkedSources.annotations.length },
+  { value: 'phage_discovery', label: '前噬菌体导入', count: props.linkedSources.phage_discoveries.length },
+])
+
+function onSelectSetupTab(val: string): void {
+  if (val === 'upload' || val === 'paste' || val === 'annotation' || val === 'phage_discovery') {
+    switchTab(val)
+  }
+}
 </script>
 
 <template>
@@ -108,20 +122,12 @@ void fileInputRef
         <input v-model="form.task_name" type="text" class="wb-input flex-1" placeholder="Phage_T4" />
       </div>
 
-      <div class="wb-tabs-bar">
-        <button type="button" class="wb-tab-btn" :class="{ active: uiTab === 'upload' }" @click="switchTab('upload')">
-          文件上传
-        </button>
-        <button type="button" class="wb-tab-btn" :class="{ active: uiTab === 'paste' }" @click="switchTab('paste')">
-          粘贴序列
-        </button>
-        <button type="button" class="wb-tab-btn" :class="{ active: uiTab === 'annotation' }" @click="switchTab('annotation')">
-          注释导入 ({{ linkedSources.annotations.length }})
-        </button>
-        <button type="button" class="wb-tab-btn" :class="{ active: uiTab === 'phage_discovery' }" @click="switchTab('phage_discovery')">
-          前噬菌体导入 ({{ linkedSources.phage_discoveries.length }})
-        </button>
-      </div>
+      <BioTabs
+        :model-value="uiTab"
+        :items="setupSourceTabs"
+        aria-label="尾型预测序列来源"
+        @update:model-value="onSelectSetupTab"
+      />
 
       <div v-if="uiTab === 'upload'" class="upload-wrap">
         <input
@@ -190,7 +196,7 @@ void fileInputRef
 
       <div v-else-if="uiTab === 'annotation'" class="wb-surface-muted linked-box">
         <div v-if="isSourcesLoading" class="empty-src">读取中...</div>
-        <div v-else-if="linkedSources.annotations.length === 0" class="empty-src">无可用注释任务</div>
+        <BioEmptyState v-else-if="linkedSources.annotations.length === 0" title="无可用注释任务" compact icon="inbox" />
         <template v-else>
           <div class="linked-toolbar">
             <span>已选 {{ selectedAnnotationIds.length }} / {{ linkedSources.annotations.length }}</span>
@@ -220,7 +226,7 @@ void fileInputRef
 
       <div v-else class="wb-surface-muted linked-box">
         <div v-if="isSourcesLoading" class="empty-src">读取中...</div>
-        <div v-else-if="linkedSources.phage_discoveries.length === 0" class="empty-src">无前噬菌体扫描任务</div>
+        <BioEmptyState v-else-if="linkedSources.phage_discoveries.length === 0" title="无前噬菌体扫描任务" compact icon="inbox" />
         <template v-else>
           <div class="linked-toolbar">
             <span>已选 {{ selectedDiscoveryIds.length }} / {{ linkedSources.phage_discoveries.length }}</span>

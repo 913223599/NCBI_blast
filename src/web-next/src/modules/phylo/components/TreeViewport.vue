@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../components/ui'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import { useAppStore } from '../../../stores/app'
 import { PhyloTreeCanvas } from '../core/TreeCanvas'
@@ -181,39 +182,40 @@ async function handleCopyId(): Promise<void> {
 function handleExportCurrentSvg(): void {
   TreeExporter.exportSVG(canvas.buildExportSvg(), `${store.currentJob?.title || 'phylo_tree'}.svg`)
 }
+
+const viewportModeTabs = computed<BioTabItem[]>(() => [
+  { value: 'interactive', label: '交互编辑' },
+  {
+    value: 'publication',
+    label: '发表级图件',
+    count: store.hasGeneratedFigures
+      ? store.availablePublicationFigures.length + store.availableItolExports.length
+      : undefined,
+    disabled: !store.hasGeneratedFigures,
+  },
+])
+
+function onSelectViewportMode(val: string): void {
+  if (val === 'interactive') {
+    store.closeFigurePreview()
+  } else if (val === 'publication' && store.hasGeneratedFigures) {
+    store.openFigurePreview()
+  }
+}
 </script>
 
 <template>
   <div class="viewport-wrap" @click="closeContextMenu">
     <div class="viewport-toolbar">
       <div class="toolbar-left">
-        <div class="mode-switch">
-          <button
-            type="button"
-            class="mode-tab"
-            :class="{ active: store.viewportMode === 'interactive' }"
-            @click="store.closeFigurePreview()"
-          >
-            交互编辑
-          </button>
-          <button
-            type="button"
-            class="mode-tab"
-            :class="{ active: store.viewportMode === 'publication' }"
-            :disabled="!store.hasGeneratedFigures"
-            :title="
-              store.hasGeneratedFigures
-                ? '查看已生成的发表级图件'
-                : '请先在左侧「高清出图」分页生成图件'
-            "
-            @click="store.openFigurePreview()"
-          >
-            <span>发表级图件</span>
-            <span v-if="store.hasGeneratedFigures" class="mode-badge">
-              {{ store.availablePublicationFigures.length + store.availableItolExports.length }}
-            </span>
-          </button>
-        </div>
+        <BioTabs
+          :model-value="store.viewportMode"
+          :items="viewportModeTabs"
+          variant="pill"
+          size="sm"
+          aria-label="进化树画布视图模式"
+          @update:model-value="onSelectViewportMode"
+        />
 
         <template v-if="store.viewportMode === 'interactive'">
           <input
@@ -287,10 +289,11 @@ function handleExportCurrentSvg(): void {
 
     <div v-if="!store.hasTree && store.viewportMode === 'interactive'" class="empty-canvas">
       <div class="empty-card">
-        <div class="empty-title">系统发育树画布</div>
-        <div class="empty-desc">
-          请在左侧导入 FASTA、ZIP 或 Newick 文件；建树完成后可在此交互编辑拓扑，或一键渲染发表级高清图件。
-        </div>
+        <BioEmptyState
+          title="系统发育树画布"
+          description="请在左侧导入 FASTA、ZIP 或 Newick 文件；建树完成后可在此交互编辑拓扑，或一键渲染发表级高清图件。"
+          icon="search"
+        />
       </div>
     </div>
 

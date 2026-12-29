@@ -1,16 +1,28 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useBlastStore } from '../../stores/blast'
 import { useAppStore } from '../../stores/app'
 import { getBridge, apiPost } from '../../bridge/electron-bridge'
 import { useI18n } from '../../locales'
 import UniversalUpload from '../common/UniversalUpload.vue'
+import { BioStatusBadge, BioTabs, type BioTabItem } from '../ui'
 import { createLogger } from '../../utils/logger'
 const logger = createLogger('BlastInputPanel')
 
 const blast = useBlastStore()
 const appStore = useAppStore()
 const { t } = useI18n()
+
+const blastInputModeTabs = computed<BioTabItem[]>(() => [
+  { value: 'file', label: t('blast.input.file') },
+  { value: 'text', label: t('blast.input.text') },
+])
+
+function onSelectBlastInputMode(val: string): void {
+  if (val === 'file' || val === 'text') {
+    blast.switchInputMode(val)
+  }
+}
 
 const emit = defineEmits<{
   (e: 'openDiversityModal', path?: string, openHistory?: boolean): void
@@ -124,9 +136,15 @@ function getDisplayName(fullPath: string) {
     <!-- 模式 A: 单株菌株鉴定输入 -->
     <div v-if="blast.analysisTarget === 'isolate'">
       <h3 class="section-title">{{ t('blast.input.title') }}</h3>
-      <div class="mode-tabs-neo">
-        <button type="button" class="mode-tab" :class="{ active: blast.inputMode === 'file' }" @click="blast.switchInputMode('file')">{{ t('blast.input.file') }}</button>
-        <button type="button" class="mode-tab" :class="{ active: blast.inputMode === 'text' }" @click="blast.switchInputMode('text')">{{ t('blast.input.text') }}</button>
+      <div class="mode-tabs-wrap">
+        <BioTabs
+          :model-value="blast.inputMode"
+          :items="blastInputModeTabs"
+          variant="pill"
+          size="sm"
+          aria-label="单株序列输入方式"
+          @update:model-value="onSelectBlastInputMode"
+        />
       </div>
       
       <div v-if="blast.inputMode === 'file'" class="file-area">
@@ -168,12 +186,7 @@ function getDisplayName(fullPath: string) {
       <!-- 已识别的测序包状态卡片 -->
       <div v-if="detectedZip" class="package-status-card">
         <div class="pkg-card-top">
-          <div class="pkg-status-badge">
-            <svg class="check-icon" viewBox="0 0 20 20" fill="currentColor">
-              <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"/>
-            </svg>
-            <span>测序交付包已载入</span>
-          </div>
+          <BioStatusBadge status="completed" label="测序交付包已载入" :pulse="true" />
         </div>
         <div class="pkg-filename" :title="detectedZip">
           {{ detectedPackageInfo?.file_name || getDisplayName(detectedZip) }}

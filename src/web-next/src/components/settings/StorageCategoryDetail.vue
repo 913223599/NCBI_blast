@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { StorageItemEntry } from '../../bridge/domains/storage'
+import { BioEmptyState } from '../ui'
 import { useI18n } from '../../locales'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import type { StorageFilterPreset } from './useStoragePanel'
@@ -180,9 +181,12 @@ function onSelectAllChange(event: Event): void {
         <span class="storage-section-sub">{{ items.length }}</span>
       </div>
 
-      <div v-if="!loading && items.length === 0" class="storage-empty-state">
-        {{ t('storage.detail_empty') }}
-      </div>
+      <BioEmptyState
+        v-if="!loading && items.length === 0"
+        :title="t('storage.detail_empty')"
+        :compact="true"
+        icon="inbox"
+      />
 
       <div v-else class="storage-item-list">
         <div

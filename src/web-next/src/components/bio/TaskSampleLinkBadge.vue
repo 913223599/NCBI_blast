@@ -11,6 +11,7 @@ import { getBridge } from '../../bridge'
 import { useAppStore } from '../../stores/app'
 import { useStrainStore, type SampleAnalysisLink, type StrainRecord } from '../../stores/strain'
 import { useWorkflowBusStore } from '../../stores/workflowBus'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../ui'
 import {
   formatAnalysisModuleLabel,
   resolveRecordOriginalCode,
@@ -54,6 +55,18 @@ const savingLink = ref<boolean>(false)
 const linkedRows = ref<SampleAnalysisLink[]>([])
 const searchQuery = ref<string>('')
 const typeFilter = ref<'all' | 'Phage' | 'Bacteria'>('all')
+
+const sampleTypeTabs: BioTabItem[] = [
+  { value: 'all', label: '全部' },
+  { value: 'Phage', label: '噬菌体' },
+  { value: 'Bacteria', label: '细菌/宿主' },
+]
+
+function onSelectSampleType(val: string): void {
+  if (val === 'all' || val === 'Phage' || val === 'Bacteria') {
+    typeFilter.value = val
+  }
+}
 
 const primaryLink = computed<SampleAnalysisLink | null>(() => linkedRows.value[0] || null)
 
@@ -345,36 +358,24 @@ onUnmounted(() => {
           />
         </div>
         <div class="type-tabs">
-          <button
-            type="button"
-            class="type-tab"
-            :class="{ active: typeFilter === 'all' }"
-            @click="typeFilter = 'all'"
-          >
-            全部
-          </button>
-          <button
-            type="button"
-            class="type-tab"
-            :class="{ active: typeFilter === 'Phage' }"
-            @click="typeFilter = 'Phage'"
-          >
-            噬菌体
-          </button>
-          <button
-            type="button"
-            class="type-tab"
-            :class="{ active: typeFilter === 'Bacteria' }"
-            @click="typeFilter = 'Bacteria'"
-          >
-            细菌/宿主
-          </button>
+          <BioTabs
+            :model-value="typeFilter"
+            :items="sampleTypeTabs"
+            variant="pill"
+            size="sm"
+            aria-label="样本类别筛选"
+            @update:model-value="onSelectSampleType"
+          />
         </div>
 
         <div class="candidate-list">
-          <div v-if="candidateSamples.length === 0" class="empty-tip">
-            未找到匹配样本，可先在菌毒种库入库建档
-          </div>
+          <BioEmptyState
+            v-if="candidateSamples.length === 0"
+            title="未找到匹配样本"
+            description="可先在菌毒种库入库建档"
+            :compact="true"
+            icon="search"
+          />
           <button
             v-for="item in candidateSamples"
             :key="item.record.id"

@@ -3,11 +3,11 @@
  * MailAutoPipelineModule - 邮件收件 -> 注释 -> Word 报告 -> SMTP 回传（薄视图外壳）
  * 核心状态与接口调度已抽离至 ./mail_pipeline/useMailPipeline.ts
  */
+import { computed } from 'vue'
 import { useI18n } from '../../../locales'
-import { BioDialog } from '../../../components/ui'
+import { BioAlertBanner, BioDialog, BioPagination, BioTabs, type BioTabItem } from '../../../components/ui'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
-import PaginationBar from '../components/PaginationBar.vue'
 import MailComposeModal from '../components/MailComposeModal.vue'
 import { useMailPipeline } from './mail_pipeline/useMailPipeline'
 
@@ -29,6 +29,30 @@ const {
   openTestSendModal, handleToggleTestAttachReport, confirmTestSend, openPkgSendModal,
   resetPkgSendDraft, confirmPkgSend,
 } = useMailPipeline()
+
+const mailSubTabs = computed<BioTabItem[]>(() => {
+  const batchSuffix = [
+    pendingBatchesCount.value > 0 ? `待处理 ${pendingBatchesCount.value}` : '',
+    ignoredBatchesCount.value > 0 ? `已跳过 ${ignoredBatchesCount.value}` : '',
+  ].filter(Boolean).join(' · ')
+  return [
+    { value: 'batches', label: `收件批次 (${batches.value.length}${batchSuffix ? ` · ${batchSuffix}` : ''})` },
+    { value: 'inbox', label: `收件箱邮件${inboxLoaded.value ? ` (${inboxStats.value.total})` : ''}` },
+    { value: 'outbound', label: '报告与回传包', count: outboundPackages.value.length },
+    { value: 'processed', label: '去重记录', count: processedCount.value },
+    { value: 'logs', label: '日志' },
+  ]
+})
+
+function onSelectMailSubTab(val: string): void {
+  if (val === 'inbox') {
+    openInboxTab()
+    return
+  }
+  if (val === 'batches' || val === 'outbound' || val === 'processed' || val === 'logs') {
+    activeSubTab.value = val
+  }
+}
 </script>
 
 <template>
@@ -150,26 +174,15 @@ const {
       </div>
     </div>
 
-    <div v-if="actionMessage" class="alert-banner info">{{ actionMessage }}</div>
-    <div v-if="errorMessage" class="alert-banner error">{{ errorMessage }}</div>
+    <BioAlertBanner v-if="actionMessage" tone="info" :message="actionMessage" compact />
+    <BioAlertBanner v-if="errorMessage" tone="error" :message="errorMessage" compact />
 
-    <div class="sub-tabs-bar">
-      <button type="button" :class="['sub-tab-btn', { active: activeSubTab === 'batches' }]" @click="activeSubTab = 'batches'">
-        收件批次 ({{ batches.length }}<template v-if="pendingBatchesCount > 0"> · 待处理 {{ pendingBatchesCount }}</template><template v-if="ignoredBatchesCount > 0"> · 已跳过 {{ ignoredBatchesCount }}</template>)
-      </button>
-      <button type="button" :class="['sub-tab-btn', { active: activeSubTab === 'inbox' }]" @click="openInboxTab">
-        收件箱邮件{{ inboxLoaded ? ` (${inboxStats.total})` : '' }}
-      </button>
-      <button type="button" :class="['sub-tab-btn', { active: activeSubTab === 'outbound' }]" @click="activeSubTab = 'outbound'">
-        报告与回传包 ({{ outboundPackages.length }})
-      </button>
-      <button type="button" :class="['sub-tab-btn', { active: activeSubTab === 'processed' }]" @click="activeSubTab = 'processed'">
-        去重记录 ({{ processedCount }})
-      </button>
-      <button type="button" :class="['sub-tab-btn', { active: activeSubTab === 'logs' }]" @click="activeSubTab = 'logs'">
-        日志
-      </button>
-    </div>
+    <BioTabs
+      :model-value="activeSubTab"
+      :items="mailSubTabs"
+      aria-label="邮件流水线视图切换"
+      @update:model-value="onSelectMailSubTab"
+    />
 
     <!-- 收件批次 -->
     <div v-if="activeSubTab === 'batches'" class="table-panel">
@@ -234,7 +247,7 @@ const {
           </tr>
         </tbody>
       </table>
-      <PaginationBar
+      <BioPagination
         v-if="batches.length > 0"
         v-model:page="batchPage"
         v-model:page-size="batchPageSize"
@@ -316,7 +329,7 @@ const {
           </tr>
         </tbody>
       </table>
-      <PaginationBar
+      <BioPagination
         v-if="inboxStats.total > 0"
         :total="inboxStats.total"
         :page="inboxStats.page"
@@ -360,7 +373,7 @@ const {
             </tr>
           </tbody>
         </table>
-        <PaginationBar
+        <BioPagination
           v-if="outboundPackages.length > 0"
           v-model:page="outboundPage"
           v-model:page-size="outboundPageSize"
@@ -395,7 +408,7 @@ const {
             </tr>
           </tbody>
         </table>
-        <PaginationBar
+        <BioPagination
           v-if="docxReports.length > 0"
           v-model:page="docxPage"
           v-model:page-size="docxPageSize"
@@ -439,7 +452,7 @@ const {
           </tr>
         </tbody>
       </table>
-      <PaginationBar
+      <BioPagination
         v-if="processedItems.length > 0"
         v-model:page="processedPage"
         v-model:page-size="processedPageSize"

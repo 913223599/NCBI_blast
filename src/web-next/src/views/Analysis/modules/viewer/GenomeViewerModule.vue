@@ -36,18 +36,14 @@
 
       <div class="toolbar-center" v-if="sequenceLength > 0">
         <div class="view-mode-tabs">
-          <button type="button" :class="{ active: viewMode === 'circular' }" @click="viewMode = 'circular'">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="10" /><path d="M12 2a10 10 0 0 1 10 10" />
-            </svg>
-            环形图谱 (Circular)
-          </button>
-          <button type="button" :class="{ active: viewMode === 'linear' }" @click="viewMode = 'linear'">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="18" x2="21" y2="18" />
-            </svg>
-            线性图谱 (Linear)
-          </button>
+          <BioTabs
+            :model-value="viewMode"
+            :items="viewerModeTabs"
+            variant="pill"
+            size="sm"
+            aria-label="图谱视图模式"
+            @update:model-value="onSelectViewMode"
+          />
         </div>
       </div>
 
@@ -160,9 +156,12 @@
             </div>
           </div>
 
-          <div v-if="filteredFeatures.length === 0" class="no-features-tip">
-            未找到符合筛选条件的基因特征
-          </div>
+          <BioEmptyState
+            v-if="filteredFeatures.length === 0"
+            title="未找到符合筛选条件的基因特征"
+            :compact="true"
+            icon="search"
+          />
         </div>
       </aside>
 
@@ -179,22 +178,21 @@
         >
           &raquo; 特征列表
         </button>
-        <div v-if="!sequenceLength" class="empty-state">
-          <div class="empty-icon-pulse">
-            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="1.8">
-              <circle cx="12" cy="12" r="10" />
-              <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
-              <path d="M2 12h20" />
-            </svg>
-          </div>
-          <h3>基因组图谱浏览器</h3>
-          <p>点击左上角“打开序列文件”加载数据，或从注释任务跳转</p>
-          <div class="supported-formats">
-            <span>支持格式:</span>
-            <span class="fmt-tag">GenBank (.gbk/.gb)</span>
-            <span class="fmt-tag">GFF3 (.gff)</span>
-            <span class="fmt-tag">FASTA (.fasta/.fa)</span>
-          </div>
+        <div v-if="!sequenceLength" class="viewer-empty-wrap">
+          <BioEmptyState
+            title="基因组图谱浏览器"
+            description="点击左上角「打开序列文件」加载数据，或从注释任务跳转"
+            icon="search"
+          >
+            <template #actions>
+              <div class="supported-formats">
+                <span>支持格式:</span>
+                <span class="fmt-tag">GenBank (.gbk/.gb)</span>
+                <span class="fmt-tag">GFF3 (.gff)</span>
+                <span class="fmt-tag">FASTA (.fasta/.fa)</span>
+              </div>
+            </template>
+          </BioEmptyState>
         </div>
 
         <div v-else class="svg-container" 
@@ -557,6 +555,7 @@
 </template>
 
 <script setup lang="ts">
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../components/ui'
 import {
   FUNCTIONAL_CATEGORIES,
   buildCircularArcPath,
@@ -588,6 +587,17 @@ const {
 
 void svgRef
 void canvasArea
+
+const viewerModeTabs: BioTabItem[] = [
+  { value: 'circular', label: '环形图谱 (Circular)' },
+  { value: 'linear', label: '线性图谱 (Linear)' },
+]
+
+function onSelectViewMode(val: string): void {
+  if (val === 'circular' || val === 'linear') {
+    viewMode.value = val
+  }
+}
 </script>
 
 <style scoped src="./genomeViewer.css"></style>

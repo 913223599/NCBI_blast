@@ -3,7 +3,7 @@
  * Sangon16SPipelineModule - 生工 16S 测序结果自动化 BLAST 与导出（薄视图外壳）
  * 核心状态机与异步流水线调度已拆离至 ./sangon_16s/useSangonPipeline.ts
  */
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from '../../../locales'
 import type { StrainRecord } from '../../../stores/strain'
 import {
@@ -11,9 +11,9 @@ import {
   ORIGINAL_CODE_HEADER,
 } from '../../../utils/originalCodePaste'
 import { handleTableCellArrowNavigation } from '../../../utils/tableKeyboardNav'
+import { BioAlertBanner, BioPagination, BioTabs, type BioTabItem } from '../../../components/ui'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
-import PaginationBar from '../components/PaginationBar.vue'
 import PopoverMenu from '../components/PopoverMenu.vue'
 import SangonMailRecords from '../components/SangonMailRecords.vue'
 import SangonIgnoreModal from '../components/SangonIgnoreModal.vue'
@@ -106,6 +106,20 @@ function handleOriginalCodeEnter(rIdx: number, ev: KeyboardEvent): void {
 
 function handleResultTableKeydown(ev: KeyboardEvent): void {
   handleTableCellArrowNavigation(ev, resultTableBodyRef.value)
+}
+
+const orderFilterBioTabs = computed<BioTabItem[]>(() =>
+  orderFilterTabs.value.map((tab) => ({
+    value: tab.key,
+    label: tab.label,
+    count: tab.count,
+  }))
+)
+
+function onSelectOrderFilter(val: string): void {
+  if (val === 'all' || val === 'pending' || val === 'processing' || val === 'completed' || val === 'ignored') {
+    orderFilter.value = val
+  }
 }
 </script>
 
@@ -407,25 +421,29 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
       </div>
     </div>
 
-    <div v-if="showBrowserWarningBar" class="alert-banner warn browser-warn-bar">
-      <div class="browser-warn-text">
-        <strong>无头浏览器状态异常：</strong>{{ browserFirstIssueText }}
-      </div>
-      <div class="browser-warn-actions">
-        <button
-          type="button"
-          class="btn-mini primary"
-          :disabled="repairingBrowser || runtime.running"
-          @click="handleRepairBrowser()"
-        >
-          {{ repairingBrowser ? '修复中...' : '自动修复浏览器' }}
-        </button>
-        <button type="button" class="btn-mini" @click="openSangonAuthEditor()">环境设置</button>
-      </div>
-    </div>
+    <BioAlertBanner
+      v-if="showBrowserWarningBar"
+      tone="warning"
+      title="无头浏览器状态异常"
+      :message="browserFirstIssueText"
+    >
+      <template #actions>
+        <div class="browser-warn-actions">
+          <button
+            type="button"
+            class="btn-mini primary"
+            :disabled="repairingBrowser || runtime.running"
+            @click="handleRepairBrowser()"
+          >
+            {{ repairingBrowser ? '修复中...' : '自动修复浏览器' }}
+          </button>
+          <button type="button" class="btn-mini" @click="openSangonAuthEditor()">环境设置</button>
+        </div>
+      </template>
+    </BioAlertBanner>
 
-    <div v-if="actionMessage" class="alert-banner info">{{ actionMessage }}</div>
-    <div v-if="errorMessage" class="alert-banner error">{{ errorMessage }}</div>
+    <BioAlertBanner v-if="actionMessage" tone="info" :message="actionMessage" />
+    <BioAlertBanner v-if="errorMessage" tone="error" :message="errorMessage" />
 
     <div v-if="showLogs && runtimeLogsList.length > 0" class="panel-box sangon-log-panel">
       <div class="panel-box-header">
@@ -445,18 +463,14 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
       <div class="panel-box-header order-header">
         <div class="order-header-left">
           <h4>订单列表</h4>
-          <div class="seg-group">
-            <button
-              type="button"
-              v-for="tab in orderFilterTabs"
-              :key="tab.key"
-              :class="['seg-btn', { active: orderFilter === tab.key }]"
-              @click="orderFilter = tab.key"
-            >
-              <span>{{ tab.label }}</span>
-              <span class="seg-count">{{ tab.count }}</span>
-            </button>
-          </div>
+          <BioTabs
+            :model-value="orderFilter"
+            :items="orderFilterBioTabs"
+            variant="pill"
+            size="sm"
+            aria-label="订单阶段筛选"
+            @update:model-value="onSelectOrderFilter"
+          />
         </div>
         <div class="order-header-right">
           <span class="order-tip">点击行可切换下方结果预览</span>
@@ -748,7 +762,7 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
           </tr>
         </tbody>
       </table>
-      <PaginationBar
+      <BioPagination
         v-if="filteredOrders.length > 0"
         v-model:page="orderPage"
         v-model:page-size="orderPageSize"
@@ -1030,7 +1044,7 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
         </table>
       </div>
       <div v-else class="empty-cell">尚未生成 16S鉴定结果.csv</div>
-      <PaginationBar
+      <BioPagination
         v-if="filteredResultRows.length > 0"
         v-model:page="resultPage"
         v-model:page-size="resultPageSize"

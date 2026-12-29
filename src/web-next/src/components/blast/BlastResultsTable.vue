@@ -12,6 +12,7 @@ import {
   parseOriginalCodesFromClipboard,
 } from '../../utils/originalCodePaste'
 import { handleTableCellArrowNavigation } from '../../utils/tableKeyboardNav'
+import { BioEmptyState } from '../ui'
 import TranslateSplicer from './TranslateSplicer.vue'
 
 defineProps<{
@@ -441,9 +442,7 @@ function openNcbi(accession: string): void {
           </tr>
         </tbody>
       </table>
-      <div v-else class="empty-hint">
-        <p>{{ t('blast.hist.empty') }}</p>
-      </div>
+      <BioEmptyState v-else :title="t('blast.hist.empty')" icon="inbox" />
     </div>
   </div>
 </template>

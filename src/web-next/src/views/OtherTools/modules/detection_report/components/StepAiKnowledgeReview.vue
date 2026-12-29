@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { extensionZipUrl, gatewayExtensionZipUrl } from '../detectionReportApi'
 import type {
   AiChannelKey,
@@ -64,12 +65,29 @@ const emit = defineEmits<{
   (e: 'apply-collab'): void
 }>()
 
-const channels: Array<{ key: AiChannelKey; label: string }> = [
-  { key: 'electron_window', label: 'Electron 内置 AI 窗口' },
-  { key: 'browser_extension', label: '浏览器扩展回传' },
-  { key: 'llm_api', label: 'Bio-Station LLM API 直连' },
-  { key: 'manual', label: '提示词与手动粘贴解析' },
+const channelTabs: BioTabItem[] = [
+  { value: 'electron_window', label: 'Electron 内置 AI 窗口', testId: 'ai-channel-electron_window' },
+  { value: 'browser_extension', label: '浏览器扩展回传', testId: 'ai-channel-browser_extension' },
+  { value: 'llm_api', label: 'Bio-Station LLM API 直连', testId: 'ai-channel-llm_api' },
+  { value: 'manual', label: '提示词与手动粘贴解析', testId: 'ai-channel-manual' },
 ]
+
+const refModeTabs: BioTabItem[] = [
+  { value: 'cited', label: '引用参考资料（1-4 条）' },
+  { value: 'none', label: '不引用参考资料' },
+]
+
+function onSelectAiChannel(val: string): void {
+  if (val === 'electron_window' || val === 'browser_extension' || val === 'llm_api' || val === 'manual') {
+    emit('update:aiChannel', val)
+  }
+}
+
+function onSelectRefMode(val: string): void {
+  if (val === 'cited' || val === 'none') {
+    toggleRefMode(val)
+  }
+}
 
 const selectedProviderId = ref(props.providers[0]?.id || 'deepseek')
 const rawPaste = ref('')
@@ -241,21 +259,13 @@ function submitApprove(approve: boolean): void {
         </button>
       </div>
 
-      <div class="dr-segmented" role="tablist" aria-label="AI 解读生成方式">
-        <button
-          v-for="ch in channels"
-          :key="ch.key"
-          type="button"
-          role="tab"
-          :aria-selected="aiChannel === ch.key"
-          class="dr-channel-tab"
-          :class="{ active: aiChannel === ch.key }"
-          :data-testid="`ai-channel-${ch.key}`"
-          @click="emit('update:aiChannel', ch.key)"
-        >
-          {{ ch.label }}
-        </button>
-      </div>
+      <BioTabs
+        :model-value="aiChannel"
+        :items="channelTabs"
+        variant="pill"
+        aria-label="AI 解读生成方式"
+        @update:model-value="onSelectAiChannel"
+      />
 
       <div v-if="aiChannel === 'llm_api'" class="dr-banner" :class="llmStatus && !llmStatus.configured ? 'warn' : 'info'">
         <div class="dr-bar-between">
@@ -493,24 +503,14 @@ function submitApprove(approve: boolean): void {
 
       <div class="dr-bar-left">
         <span style="font-size: 12.5px; font-weight: 600; color: #475569">引用模式：</span>
-        <div class="dr-segmented">
-          <button
-            type="button"
-            class="dr-channel-tab"
-            :class="{ active: knowledgeDraft.reference_mode !== 'none' }"
-            @click="toggleRefMode('cited')"
-          >
-            引用参考资料（1-4 条）
-          </button>
-          <button
-            type="button"
-            class="dr-channel-tab"
-            :class="{ active: knowledgeDraft.reference_mode === 'none' }"
-            @click="toggleRefMode('none')"
-          >
-            不引用参考资料
-          </button>
-        </div>
+        <BioTabs
+          :model-value="knowledgeDraft.reference_mode === 'none' ? 'none' : 'cited'"
+          :items="refModeTabs"
+          variant="pill"
+          size="sm"
+          aria-label="引用参考资料模式"
+          @update:model-value="onSelectRefMode"
+        />
       </div>
 
       <div class="dr-field">
@@ -532,9 +532,13 @@ function submitApprove(approve: boolean): void {
         data-testid="ai-references-panel"
       >
         <h4>参考资料与双核对（1-4 条）</h4>
-        <div v-if="knowledgeDraft.references.length === 0" class="dr-empty-hint">
-          尚未添加参考资料，可在下方新增或切换为「不引用参考资料」。
-        </div>
+        <BioEmptyState
+          v-if="knowledgeDraft.references.length === 0"
+          title="尚未添加参考资料"
+          description="可在下方新增或切换为「不引用参考资料」。"
+          :compact="true"
+          icon="document"
+        />
         <div
           v-for="(refItem, rIdx) in knowledgeDraft.references"
           :key="`${refItem.url}-${rIdx}`"

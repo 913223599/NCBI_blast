@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { BioTabs, type BioTabItem } from '../../../components/ui'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import DeliveryQcPanel from './DeliveryQcPanel.vue'
 import PublicationExportPanel from './PublicationExportPanel.vue'
@@ -29,43 +30,44 @@ const qcStatusBadge = computed(() => {
   if (st === 'fail') return { text: '未过', cls: 'b-fail' }
   return null
 })
+
+const reviewTabItems = computed<BioTabItem[]>(() => {
+  const items: BioTabItem[] = [
+    { value: 'style', label: '样式与布局', testId: 'review-tab-style' },
+    {
+      value: 'export',
+      label: store.isPublicationStale ? '高清出图 *' : '高清出图',
+      testId: 'review-tab-export',
+    },
+  ]
+  if (showQcTab.value) {
+    items.push({
+      value: 'qc',
+      label: qcStatusBadge.value ? `质检结论 (${qcStatusBadge.value.text})` : '质检结论',
+      testId: 'review-tab-qc',
+    })
+  }
+  return items
+})
+
+function onSelectReviewTab(val: string): void {
+  if (val === 'style' || val === 'export' || val === 'qc') {
+    emit('update:activeTab', val)
+  }
+}
 </script>
 
 <template>
   <aside class="review-sidebar">
-    <div class="review-tabs" role="tablist">
-      <button
-        type="button"
-        class="tab-btn"
-        :class="{ active: props.activeTab === 'style' }"
-        data-testid="review-tab-style"
-        @click="emit('update:activeTab', 'style')"
-      >
-        样式与布局
-      </button>
-      <button
-        type="button"
-        class="tab-btn"
-        :class="{ active: props.activeTab === 'export' }"
-        data-testid="review-tab-export"
-        @click="emit('update:activeTab', 'export')"
-      >
-        <span>高清出图</span>
-        <span v-if="store.isPublicationStale" class="dot-stale" title="样式已变动"></span>
-      </button>
-      <button
-        v-if="showQcTab"
-        type="button"
-        class="tab-btn"
-        :class="{ active: props.activeTab === 'qc' }"
-        data-testid="review-tab-qc"
-        @click="emit('update:activeTab', 'qc')"
-      >
-        <span>质检结论</span>
-        <span v-if="qcStatusBadge" class="mini-badge" :class="qcStatusBadge.cls">
-          {{ qcStatusBadge.text }}
-        </span>
-      </button>
+    <div class="review-tabs">
+      <BioTabs
+        :model-value="props.activeTab"
+        :items="reviewTabItems"
+        variant="pill"
+        size="sm"
+        aria-label="右侧审查与出图页签"
+        @update:model-value="onSelectReviewTab"
+      />
     </div>
 
     <div class="review-body">

@@ -3,6 +3,7 @@
  * ContigSelector - 多序列 FASTA 交互式 Contig 选择与筛选通用生物组件
  */
 import { computed, ref, watch } from 'vue'
+import { BioAlertBanner, BioEmptyState } from '../ui'
 
 export interface BioContigMetaItem {
   id: string
@@ -255,20 +256,19 @@ function formatNumber(num: number): string {
             </td>
           </tr>
           <tr v-if="filteredContigs.length === 0">
-            <td colspan="6" class="empty-hint">未找到匹配的 Contig 条目</td>
+            <td colspan="6">
+              <BioEmptyState title="未找到匹配的 Contig 条目" :compact="true" icon="search" />
+            </td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <div v-if="selectedStats.count === 0" class="warning-alert">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2">
-        <circle cx="12" cy="12" r="10" />
-        <line x1="12" y1="8" x2="12" y2="12" />
-        <line x1="12" y1="16" x2="12.01" y2="16" />
-      </svg>
-      <span>请至少选择 1 条 Contig 序列以启动分析。</span>
-    </div>
+    <BioAlertBanner
+      v-if="selectedStats.count === 0"
+      tone="warning"
+      message="请至少选择 1 条 Contig 序列以启动分析。"
+    />
   </div>
 </template>
 

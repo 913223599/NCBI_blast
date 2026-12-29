@@ -6,6 +6,8 @@
  * - 左侧历史任务侧边栏 + 排队徽章 + 新建按钮 + #sidebar-extra 实时条插槽
  * - 右侧标准错误横幅 + 5 态（setup / queued / running / results / failed）互斥调度渲染
  */
+import { BioAlertBanner } from '../ui'
+
 const props = withDefaults(
   defineProps<{
     layoutMode?: 'sticky' | 'full'
@@ -101,16 +103,11 @@ const emit = defineEmits<{
       <!-- 2. 右侧主工作区 (5 态严格互斥调度) -->
       <section class="wb-shell-main" :aria-label="props.workspaceAriaLabel">
         <transition name="wb-slide-fade">
-          <div v-if="props.error" class="error-banner" role="alert">
-            <div class="err-icon">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="12" cy="12" r="10" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
-            </div>
-            <div class="err-msg">{{ props.error }}</div>
-          </div>
+          <BioAlertBanner
+            v-if="props.error"
+            tone="error"
+            :message="props.error"
+          />
         </transition>
 
         <section v-if="props.viewState === 'setup'" key="setup-panel" class="wb-section-pane">

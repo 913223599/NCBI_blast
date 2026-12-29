@@ -6,6 +6,7 @@ import { ref, computed } from 'vue';
 import { getActivePinia } from 'pinia';
 import SendToMenu from '../../../components/common/SendToMenu.vue';
 import TaskSampleLinkBadge from '../../../components/bio/TaskSampleLinkBadge.vue';
+import { BioMetricStrip, BioStatusBadge, type BioMetricItem } from '../../../components/ui';
 import type { SampleAnalysisLink } from '../../../stores/strain/types';
 import { useI18n } from '../../../locales';
 import type { ArtifactInput, WorkflowTargetModule } from '../../../stores/workflowBus';
@@ -394,6 +395,44 @@ const assemblyFastaArtifact = computed<ArtifactInput>(() => {
 const canSendAssemblyFasta = computed(() =>
   Boolean(props.result?.fasta_path || props.result?.fasta_exists || assemblyFastaArtifact.value.sequenceText)
 );
+
+const assemblyMetricItems = computed<BioMetricItem[]>(() => [
+  {
+    key: 'contigs',
+    label: t('assembly.results.metric.contigs'),
+    value: `${stats.value.contigs || 1} 片段`,
+    sub: contigsHint.value,
+    tone: 'blue',
+  },
+  {
+    key: 'total_len',
+    label: t('assembly.results.metric.total_len'),
+    value: `${formatNumber(stats.value.total_length)} bp`,
+    sub: `约 ${formatKb(stats.value.total_length)}`,
+    tone: 'green',
+  },
+  {
+    key: 'max_contig',
+    label: t('assembly.results.metric.max_contig'),
+    value: `${formatNumber(stats.value.max_contig_length)} bp`,
+    sub: `单片段峰值 ${formatKb(stats.value.max_contig_length)}`,
+    tone: 'teal',
+  },
+  {
+    key: 'n50',
+    label: t('assembly.results.metric.n50'),
+    value: `${formatNumber(stats.value.n50)} bp`,
+    sub: `评价 ${formatKb(stats.value.n50)}`,
+    tone: 'purple',
+  },
+  {
+    key: 'gc',
+    label: t('assembly.results.metric.gc'),
+    value: `${stats.value.gc_percent || 0}%`,
+    sub: 'G+C 碱基占比',
+    tone: 'amber',
+  },
+]);
 </script>
 
 <template>
@@ -409,7 +448,7 @@ const canSendAssemblyFasta = computed(() =>
         <div class="header-info">
           <div class="title-line">
             <h2 class="task-title">{{ task.name }}</h2>
-            <span class="pill-success">{{ t('assembly.results.completed') }}</span>
+            <BioStatusBadge status="completed" :label="t('assembly.results.completed')" size="xs" />
             <span
               v-if="topologyPill"
               data-testid="assembly-topology-pill"
@@ -481,57 +520,7 @@ const canSendAssemblyFasta = computed(() =>
     </div>
 
     <!-- 紧凑型 5 宫格核心指标网格 -->
-    <div class="compact-metrics-grid">
-      <!-- 1. Contigs 数量 -->
-      <div class="c-metric-card border-blue">
-        <span class="c-label">{{ t('assembly.results.metric.contigs') }}</span>
-        <div class="c-val-box">
-          <span class="c-val">{{ stats.contigs || 1 }}</span>
-          <span class="c-unit">片段</span>
-        </div>
-        <span class="c-hint">{{ contigsHint }}</span>
-      </div>
-
-      <!-- 2. 基因组总长度 -->
-      <div class="c-metric-card border-emerald">
-        <span class="c-label">{{ t('assembly.results.metric.total_len') }}</span>
-        <div class="c-val-box">
-          <span class="c-val">{{ formatNumber(stats.total_length) }}</span>
-          <span class="c-unit">bp</span>
-        </div>
-        <span class="c-hint">约 {{ formatKb(stats.total_length) }}</span>
-      </div>
-
-      <!-- 3. 最长 Contig 长度 -->
-      <div class="c-metric-card border-cyan">
-        <span class="c-label">{{ t('assembly.results.metric.max_contig') }}</span>
-        <div class="c-val-box">
-          <span class="c-val">{{ formatNumber(stats.max_contig_length) }}</span>
-          <span class="c-unit">bp</span>
-        </div>
-        <span class="c-hint">单片段峰值 {{ formatKb(stats.max_contig_length) }}</span>
-      </div>
-
-      <!-- 4. N50 连续性 -->
-      <div class="c-metric-card border-purple">
-        <span class="c-label">{{ t('assembly.results.metric.n50') }}</span>
-        <div class="c-val-box">
-          <span class="c-val">{{ formatNumber(stats.n50) }}</span>
-          <span class="c-unit">bp</span>
-        </div>
-        <span class="c-hint">评价 {{ formatKb(stats.n50) }}</span>
-      </div>
-
-      <!-- 5. GC 含量 -->
-      <div class="c-metric-card border-amber">
-        <span class="c-label">{{ t('assembly.results.metric.gc') }}</span>
-        <div class="c-val-box">
-          <span class="c-val">{{ stats.gc_percent || 0 }}</span>
-          <span class="c-unit">%</span>
-        </div>
-        <span class="c-hint">G+C 碱基占比</span>
-      </div>
-    </div>
+    <BioMetricStrip :items="assemblyMetricItems" :columns="5" />
 
     <div v-if="checkvInfo" class="checkv-summary-banner" data-testid="assembly-checkv-banner">
       <span class="checkv-banner-title">CheckV 噬菌体基因组质控:</span>

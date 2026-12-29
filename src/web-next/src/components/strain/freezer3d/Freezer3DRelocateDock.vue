@@ -4,6 +4,7 @@
  * 在 3D 舞台内独立托管已取出的冻存盒，支持跨抽屉/架/冰箱导航后点击空槽落位或批量提交。
  */
 import { ref } from 'vue'
+import { BioEmptyState } from '../../ui'
 import type {
   PlannedRelocateMove,
   StagedRelocateBox,
@@ -164,7 +165,7 @@ const collapsed = ref(false)
             </button>
           </div>
         </div>
-        <div v-else class="dock-empty-hint">暂存区为空</div>
+        <BioEmptyState v-else title="暂存区为空" :compact="true" icon="inbox" />
       </div>
 
       <!-- 已放置待提交移位列表 -->

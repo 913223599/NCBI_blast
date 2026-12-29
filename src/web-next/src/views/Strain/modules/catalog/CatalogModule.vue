@@ -5,6 +5,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { BioTabs, type BioTabItem } from '../../../../components/ui'
 import BatchImportDialog from '../../../../components/strain/BatchImportDialog.vue'
 import BatchLinkTasksModal from '../../../../components/strain/BatchLinkTasksModal.vue'
 import StrainImportPanel from '../../../../components/strain/StrainImportPanel.vue'
@@ -108,45 +109,32 @@ function openQuickImportMode(mode: 'text' | 'ncbi'): void {
   strain.switchInputMode(mode)
   showImportDrawer.value = true
 }
+
+const ledgerTabs = computed<BioTabItem[]>(() => [
+  { value: 'bacteria', label: t('strain.catalog.tab_bacteria'), count: ledgerCounts.value.bacteria, testId: 'ledger-tab-bacteria' },
+  { value: 'phage', label: t('strain.catalog.tab_phage'), count: ledgerCounts.value.phage, testId: 'ledger-tab-phage' },
+  { value: 'all', label: t('strain.catalog.tab_all'), count: ledgerCounts.value.all, testId: 'ledger-tab-all' },
+])
+
+function onSelectLedgerTab(val: string): void {
+  if (val === 'bacteria' || val === 'phage' || val === 'all') {
+    switchLedgerMode(val)
+  }
+}
 </script>
 
 <template>
   <div class="catalog-module">
     <div class="catalog-toolbar">
       <div class="toolbar-actions-left">
-        <div
-          class="ledger-mode-tabs"
-          data-testid="catalog-ledger-tabs"
-          role="tablist"
-          aria-label="台账分类切换"
-        >
-          <button
-            type="button"
-            class="ledger-tab-btn"
-            :class="{ active: ledgerMode === 'bacteria' }"
-            data-testid="ledger-tab-bacteria"
-            @click="switchLedgerMode('bacteria')"
-          >
-            {{ t('strain.catalog.tab_bacteria') }} ({{ ledgerCounts.bacteria }})
-          </button>
-          <button
-            type="button"
-            class="ledger-tab-btn phage-tab"
-            :class="{ active: ledgerMode === 'phage' }"
-            data-testid="ledger-tab-phage"
-            @click="switchLedgerMode('phage')"
-          >
-            {{ t('strain.catalog.tab_phage') }} ({{ ledgerCounts.phage }})
-          </button>
-          <button
-            type="button"
-            class="ledger-tab-btn"
-            :class="{ active: ledgerMode === 'all' }"
-            data-testid="ledger-tab-all"
-            @click="switchLedgerMode('all')"
-          >
-            {{ t('strain.catalog.tab_all') }} ({{ ledgerCounts.all }})
-          </button>
+        <div class="ledger-mode-tabs" data-testid="catalog-ledger-tabs">
+          <BioTabs
+            :model-value="ledgerMode"
+            :items="ledgerTabs"
+            variant="pill"
+            aria-label="台账分类切换"
+            @update:model-value="onSelectLedgerTab"
+          />
         </div>
 
         <input

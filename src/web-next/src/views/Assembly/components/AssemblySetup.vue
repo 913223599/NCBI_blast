@@ -7,6 +7,7 @@ import { getBridge } from '../../../bridge';
 import { apiGet } from '../../../bridge/electron-bridge';
 import { useAppStore } from '../../../stores/app';
 import { useI18n } from '../../../locales';
+import { BioAlertBanner } from '../../../components/ui';
 import type {
   AssemblyEngineId,
   AssemblyEngineOption,
@@ -601,23 +602,30 @@ async function onStartAssembly() {
       </div>
 
       <!-- SPAdes 未就绪或旧版提示 -->
-      <div v-if="isSpades && spadesEngineInfo && !spadesEngineInfo.ready" class="engine-notice-bar is-warn" role="alert">
-        <span>
-          {{ spadesEngineInfo.hint || (spadesEngineInfo.installed ? 'SPAdes 已安装但运行库探针未通过，请先修复后使用。' : 'SPAdes 尚未安装，无法提交任务。') }}
-        </span>
-        <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
-          {{ spadesEngineInfo.installed ? '前往「软件更新」修复 SPAdes' : '前往「软件更新」安装 SPAdes' }}
-        </button>
-      </div>
-      <div
-        v-else-if="isSpades && spadesEngineInfo && spadesEngineInfo.ready && !spadesEngineInfo.supports_frugal"
-        class="engine-notice-bar is-info"
+      <BioAlertBanner
+        v-if="isSpades && spadesEngineInfo && !spadesEngineInfo.ready"
+        tone="warning"
+        compact
+        :message="spadesEngineInfo.hint || (spadesEngineInfo.installed ? 'SPAdes 已安装但运行库探针未通过，请先修复后使用。' : 'SPAdes 尚未安装，无法提交任务。')"
       >
-        <span>当前检测为 SPAdes v{{ spadesEngineInfo.version }}，升级至 v4.3.0+ 可启用 --frugal 省内存模式与新版错误码诊断。</span>
-        <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
-          前往升级
-        </button>
-      </div>
+        <template #actions>
+          <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
+            {{ spadesEngineInfo.installed ? '前往「软件更新」修复 SPAdes' : '前往「软件更新」安装 SPAdes' }}
+          </button>
+        </template>
+      </BioAlertBanner>
+      <BioAlertBanner
+        v-else-if="isSpades && spadesEngineInfo && spadesEngineInfo.ready && !spadesEngineInfo.supports_frugal"
+        tone="info"
+        compact
+        :message="`当前检测为 SPAdes v${spadesEngineInfo.version}，升级至 v4.3.0+ 可启用 --frugal 省内存模式与新版错误码诊断。`"
+      >
+        <template #actions>
+          <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
+            前往升级
+          </button>
+        </template>
+      </BioAlertBanner>
     </fieldset>
 
     <!-- 上传区域 -->
@@ -775,22 +783,24 @@ async function onStartAssembly() {
     </div>
 
     <!-- SPAdes 不支持纯三代长读拦截提示 -->
-    <div
+    <BioAlertBanner
       v-if="isSpadesUnsupportedTech"
       data-testid="spades-unsupported-tech-banner"
-      class="engine-notice-bar is-warn"
-      role="alert"
+      tone="warning"
+      compact
+      message="SPAdes 仅支持二代短读长及二代+三代混合组装，不支持纯三代长读长单独拼接。"
     >
-      <span>SPAdes 仅支持二代短读长及二代+三代混合组装，不支持纯三代长读长单独拼接。</span>
-      <div class="notice-actions">
-        <button type="button" class="engine-link-btn" @click="engine = 'ngcs'">
-          切换回 NGCS 引擎
-        </button>
-        <button type="button" class="engine-link-btn" @click="tech = 'HYBRID'">
-          改为混合组装
-        </button>
-      </div>
-    </div>
+      <template #actions>
+        <div class="notice-actions">
+          <button type="button" class="engine-link-btn" @click="engine = 'ngcs'">
+            切换回 NGCS 引擎
+          </button>
+          <button type="button" class="engine-link-btn" @click="tech = 'HYBRID'">
+            改为混合组装
+          </button>
+        </div>
+      </template>
+    </BioAlertBanner>
 
     <!-- 高级调优参数折叠面板 (随引擎切换 NGCS / SPAdes) -->
     <div class="advanced-panel-wrapper">

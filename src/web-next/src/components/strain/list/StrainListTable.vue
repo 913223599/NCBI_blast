@@ -351,15 +351,11 @@
       </tbody>
     </table>
     
-    <div v-if="records.length === 0" class="empty-placeholder">
-      <div class="empty-icon">
-        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.4">
-          <path d="M22 12h-6l-2 3h-4l-2-3H2" />
-          <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-        </svg>
-      </div>
-      <p>未找到符合条件的样本记录</p>
-    </div>
+    <BioEmptyState
+      v-if="records.length === 0"
+      title="未找到符合条件的样本记录"
+      icon="inbox"
+    />
   </div>
 </template>
 
@@ -367,6 +363,7 @@
 import { createLogger } from '../../../utils/logger'
 const _log = createLogger('StrainListTable')
 import { ref, computed } from 'vue'
+import { BioEmptyState } from '../../ui'
 import { useStrainStore } from '../../../stores/strain'
 import type { LysisLinkSummary, StrainRecord } from '../../../stores/strain'
 import { getSampleTypeLabel as resolveSampleTypeLabel, isPhageType, normalizeSampleType } from '../../../stores/strain/sampleTypeUtils'

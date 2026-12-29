@@ -7,6 +7,18 @@ import {
   usePanGenomicsChord,
 } from '../../composables/usePanGenomicsChord'
 import type { ChordClusterItem } from '../../composables/usePanGenomicsChord'
+import { BioTabs, type BioTabItem } from '../../../../../../components/ui'
+
+const chordModeTabs: BioTabItem[] = [
+  { value: 'sample-sample', label: '样本间基因共享流 (两两互联)' },
+  { value: 'sample-function', label: '样本 ↔ 10 大功能系统关联' },
+]
+
+function onSelectChordMode(val: string): void {
+  if (val === 'sample-sample' || val === 'sample-function') {
+    chordMode.value = val
+  }
+}
 
 const props = defineProps<{
   clusters: ChordClusterItem[]
@@ -56,14 +68,14 @@ const {
       <div class="left-controls">
         <div class="mode-switch-group">
           <span class="toolbar-label">拓扑视角:</span>
-          <div class="segmented-pill">
-            <button type="button" class="seg-item" :class="{ active: chordMode === 'sample-sample' }" @click="chordMode = 'sample-sample'">
-              样本间基因共享流 (两两互联)
-            </button>
-            <button type="button" class="seg-item" :class="{ active: chordMode === 'sample-function' }" @click="chordMode = 'sample-function'">
-              样本 ↔ 10 大功能系统关联
-            </button>
-          </div>
+          <BioTabs
+            :model-value="chordMode"
+            :items="chordModeTabs"
+            variant="pill"
+            size="sm"
+            aria-label="和弦图拓扑视角"
+            @update:model-value="onSelectChordMode"
+          />
         </div>
 
         <div v-if="chordMode === 'sample-sample'" class="filter-slider-group">

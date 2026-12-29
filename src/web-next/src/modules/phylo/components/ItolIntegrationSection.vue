@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { BioEmptyState } from '../../../components/ui'
 import { useAppStore } from '../../../stores/app'
 import { phyloApi } from '../api/phyloApi'
 import { formatFileSize } from '../core/FigurePreviewHelper'
@@ -90,7 +91,7 @@ async function handlePullItol(): Promise<void> {
         需在 iTOL 官网手工精修样式时使用；日常出图优先使用上方本地高清出图。
       </p>
 
-      <div v-if="!hasJob" class="empty-hint">暂无可用任务树。</div>
+      <BioEmptyState v-if="!hasJob" title="暂无可用任务树" :compact="true" icon="inbox" />
       <template v-else>
         <div class="btn-row">
           <button type="button" class="btn-sub" @click="downloadItolBundle">下载上传 ZIP 包</button>

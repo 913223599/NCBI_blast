@@ -3,15 +3,17 @@
  * LabelDataSourcePanel - 标签数据来源管理面板
  * 支持：保藏入库与台账队列 / 单条即时填充 / 批量序列号 / Excel & CSV 导入预览。
  */
+import { computed } from 'vue'
 import type {
   LabelPrintLayoutMode,
   LabelPrintRecord,
   LabelRepeatMode,
   LabelTemplateField,
 } from '../../../../../bridge/domains/biobankLabelPrint'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import type { LabelDataSourceTab } from '../composables/useLabelPrintWorkbench'
 
-defineProps<{
+const props = defineProps<{
   activeTab: LabelDataSourceTab
   fields: LabelTemplateField[]
   queueRecords: LabelPrintRecord[]
@@ -65,55 +67,43 @@ function onFileChange(ev: Event): void {
     input.value = ''
   }
 }
+
+const sourceTabs = computed<BioTabItem[]>(() => [
+  { value: 'queue', label: '入库与台账队列', count: props.queueRecords.length, testId: 'label-src-tab-queue' },
+  { value: 'direct', label: '单条即时打印', testId: 'label-src-tab-direct' },
+  { value: 'sequence', label: '批量序列号', testId: 'label-src-tab-sequence' },
+  { value: 'import', label: '表格导入', testId: 'label-src-tab-import' },
+])
+
+function onSelectSourceTab(val: string): void {
+  if (val === 'queue' || val === 'direct' || val === 'sequence' || val === 'import') {
+    emit('update:activeTab', val)
+  }
+}
 </script>
 
 <template>
   <section class="source-panel">
     <div class="source-tabs">
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'queue' }"
-        data-testid="label-src-tab-queue"
-        @click="emit('update:activeTab', 'queue')"
-      >
-        入库与台账队列 ({{ queueRecords.length }})
-      </button>
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'direct' }"
-        data-testid="label-src-tab-direct"
-        @click="emit('update:activeTab', 'direct')"
-      >
-        单条即时打印
-      </button>
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'sequence' }"
-        data-testid="label-src-tab-sequence"
-        @click="emit('update:activeTab', 'sequence')"
-      >
-        批量序列号
-      </button>
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'import' }"
-        data-testid="label-src-tab-import"
-        @click="emit('update:activeTab', 'import')"
-      >
-        表格导入
-      </button>
+      <BioTabs
+        :model-value="activeTab"
+        :items="sourceTabs"
+        variant="underline"
+        aria-label="标签数据来源切换"
+        @update:model-value="onSelectSourceTab"
+      />
     </div>
 
     <div class="source-body">
       <!-- 1. 入库队列 -->
       <div v-if="activeTab === 'queue'" class="tab-pane">
-        <div v-if="queueRecords.length === 0" class="empty-tip">
-          当前暂无从「批量保藏」或「菌株/噬菌体台账」推送的待打印标签；您可前往台账勾选样本点「打印标签」，或切换其他数据来源。
-        </div>
+        <BioEmptyState
+          v-if="queueRecords.length === 0"
+          title="暂无待打印标签队列"
+          description="当前暂无从「批量保藏」或「菌株/噬菌体台账」推送的待打印标签；您可前往台账勾选样本点「打印标签」，或切换其他数据来源。"
+          :compact="true"
+          icon="inbox"
+        />
         <div v-else class="queue-preview">
           <div class="queue-summary">
             <span>来源：<strong>{{ queueTitle || '菌毒种库推送队列' }}</strong>（共 {{ queueRecords.length }} 张标签）</span>

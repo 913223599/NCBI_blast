@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type CSSProperties } from 'vue'
+import { BioEmptyState } from '../../../components/ui'
 import { useI18n } from '../../../locales'
 import { formatFileSize, isImagePreviewFormat, isPdfPreviewFormat } from '../../phylo/core/FigurePreviewHelper'
 import { studioApi } from '../api/studioApi'
@@ -450,10 +451,12 @@ onUnmounted(() => {
 
       <div v-else class="stage-overlay">
         <div class="overlay-card empty-card">
-          <div class="empty-title">{{ emptyTitle || t('studio.stage.empty_title') }}</div>
-          <div class="empty-desc">
-            {{ emptyDesc || t('studio.stage.empty_desc') }}
-          </div>
+          <BioEmptyState
+            :title="emptyTitle || t('studio.stage.empty_title')"
+            :description="emptyDesc || t('studio.stage.empty_desc')"
+            :compact="true"
+            icon="search"
+          />
         </div>
       </div>
     </div>

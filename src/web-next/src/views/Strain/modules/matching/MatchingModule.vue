@@ -9,6 +9,7 @@ import { getActivePinia } from 'pinia'
 import { useRouter } from 'vue-router'
 import type { MatchingMetric } from '../../../../bridge/domains/biobankMatching'
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
+import { BioEmptyState, BioPagination, BioTabs, type BioTabItem } from '../../../../components/ui'
 import { useI18n } from '../../../../locales'
 import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../../stores/workflowBus'
 import { shouldSubmitOnEnter } from '../../../../utils/ime'
@@ -197,22 +198,24 @@ watch(assayTotalPages, (maxPage) => {
   }
 })
 
-function prevAssayPage(): void {
-  if (assayPage.value > 1) {
-    assayPage.value -= 1
-  }
-}
-
-function nextAssayPage(): void {
-  if (assayPage.value < assayTotalPages.value) {
-    assayPage.value += 1
-  }
-}
-
 function onPanelSelectChange(event: Event): void {
   const target = event.target as HTMLSelectElement
   const nextId = target.value.trim() || null
   void selectPanel(nextId)
+}
+
+const matchingTabs = computed<BioTabItem[]>(() => [
+  { value: 'design', label: '实验设计', testId: 'tab-btn-design' },
+  { value: 'reading', label: '板读数录入', testId: 'tab-btn-reading' },
+  { value: 'matrix', label: t('strain.matching.tab_matrix'), testId: 'tab-btn-matrix' },
+  { value: 'assays', label: t('strain.matching.tab_assays'), count: assayBadgeCount.value, testId: 'tab-btn-assays' },
+  { value: 'bridge', label: t('strain.matching.tab_bridge'), testId: 'tab-btn-bridge' },
+])
+
+function onSelectMatchingTab(val: string): void {
+  if (val === 'design' || val === 'reading' || val === 'matrix' || val === 'assays' || val === 'bridge') {
+    activeTab.value = val
+  }
 }
 
 async function handleCreatePanelSubmit(): Promise<void> {
@@ -515,63 +518,12 @@ onActivated(() => {
     </header>
 
     <!-- 功能 Tab -->
-    <div class="wb-tabs-bar" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'design' }"
-        data-testid="tab-btn-design"
-        :aria-selected="activeTab === 'design'"
-        @click="activeTab = 'design'"
-      >
-        实验设计
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'reading' }"
-        data-testid="tab-btn-reading"
-        :aria-selected="activeTab === 'reading'"
-        @click="activeTab = 'reading'"
-      >
-        板读数录入
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'matrix' }"
-        data-testid="tab-btn-matrix"
-        :aria-selected="activeTab === 'matrix'"
-        @click="activeTab = 'matrix'"
-      >
-        {{ t('strain.matching.tab_matrix') }}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'assays' }"
-        data-testid="tab-btn-assays"
-        :aria-selected="activeTab === 'assays'"
-        @click="activeTab = 'assays'"
-      >
-        {{ t('strain.matching.tab_assays') }} ({{ assayBadgeCount }})
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'bridge' }"
-        data-testid="tab-btn-bridge"
-        :aria-selected="activeTab === 'bridge'"
-        @click="activeTab = 'bridge'"
-      >
-        {{ t('strain.matching.tab_bridge') }}
-      </button>
-    </div>
+    <BioTabs
+      :model-value="activeTab"
+      :items="matchingTabs"
+      aria-label="配型谱功能页签"
+      @update:model-value="onSelectMatchingTab"
+    />
 
     <!-- Tab 1：实验设计（命名 → 范围 → 板型 → 生成板与点位） -->
     <section v-if="activeTab === 'design'">
@@ -692,13 +644,20 @@ onActivated(() => {
         </select>
       </div>
 
-      <div v-if="assaysLoading" class="wb-surface-muted empty-inline-box">
-        <p>正在按需加载实验明细...</p>
-      </div>
+      <BioEmptyState
+        v-if="assaysLoading"
+        title="正在按需加载实验明细..."
+        :compact="true"
+        icon="loader"
+      />
 
-      <div v-else-if="filteredAssayRows.length === 0" class="wb-surface-muted empty-inline-box">
-        <template v-if="assayListRows.length > 0">
-          <p>当前筛选条件下没有匹配的测定记录</p>
+      <BioEmptyState
+        v-else-if="filteredAssayRows.length === 0 && assayListRows.length > 0"
+        title="当前筛选条件下没有匹配的测定记录"
+        :compact="true"
+        icon="search"
+      >
+        <template #actions>
           <button
             type="button"
             class="wb-btn-outline"
@@ -710,13 +669,20 @@ onActivated(() => {
             重置筛选条件
           </button>
         </template>
-        <template v-else>
-          <p>{{ t('strain.matching.empty_title') }}</p>
+      </BioEmptyState>
+
+      <BioEmptyState
+        v-else-if="filteredAssayRows.length === 0"
+        :title="t('strain.matching.empty_title')"
+        :compact="true"
+        icon="inbox"
+      >
+        <template #actions>
           <button type="button" class="wb-btn-outline" @click="openNewAssayDrawer">
             + 录入首条测定记录
           </button>
         </template>
-      </div>
+      </BioEmptyState>
 
       <template v-else>
         <div class="assays-table-wrap">
@@ -772,38 +738,19 @@ onActivated(() => {
           </table>
         </div>
 
-        <div class="assays-pagination" data-testid="assays-pagination">
-          <span class="pagination-summary">显示 {{ assayRangeText }}</span>
-          <div class="pagination-controls">
-            <label class="page-size-label">
-              每页
-              <select v-model.number="assayPageSize" class="wb-select page-size-select">
-                <option v-for="size in ASSAY_PAGE_SIZE_OPTIONS" :key="size" :value="size">
-                  {{ size }} 条
-                </option>
-              </select>
-            </label>
-            <button
-              type="button"
-              class="wb-btn-outline"
-              data-testid="assays-page-prev"
-              :disabled="assayPage <= 1"
-              @click="prevAssayPage"
-            >
-              上一页
-            </button>
-            <span class="page-indicator">第 {{ assayPage }} / {{ assayTotalPages }} 页</span>
-            <button
-              type="button"
-              class="wb-btn-outline"
-              data-testid="assays-page-next"
-              :disabled="assayPage >= assayTotalPages"
-              @click="nextAssayPage"
-            >
-              下一页
-            </button>
-          </div>
-        </div>
+        <BioPagination
+          v-model:page="assayPage"
+          v-model:page-size="assayPageSize"
+          :total="filteredAssayRows.length"
+          :page-size-options="ASSAY_PAGE_SIZE_OPTIONS"
+          :summary-text="`显示 ${assayRangeText}`"
+          :show-first-last="false"
+          :show-page-numbers="false"
+          bar-test-id="assays-pagination"
+          prev-test-id="assays-page-prev"
+          next-test-id="assays-page-next"
+          compact
+        />
       </template>
     </section>
 

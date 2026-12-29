@@ -39,33 +39,25 @@
 
     <!-- 视图切换 -->
     <div class="view-toggle">
-      <button
-        type="button"
-        class="toggle-btn"
-        :class="{ active: viewMode === 'freezers' }"
-        @click="viewMode = 'freezers'"
-      >
-        {{ t('strain.sidebar.tab_freezers') }}
-      </button>
-      <button
-        type="button"
-        class="toggle-btn"
-        :class="{ active: viewMode === 'samples' }"
-        @click="viewMode = 'samples'"
-      >
-        {{ t('strain.sidebar.tab_samples') }}
-      </button>
+      <BioTabs
+        :model-value="viewMode"
+        :items="sidebarViewTabs"
+        variant="pill"
+        size="sm"
+        aria-label="侧栏视图切换"
+        @update:model-value="onSelectSidebarView"
+      />
     </div>
 
     <!-- 冰箱列表 -->
     <div v-show="viewMode === 'freezers'" class="freezer-list">
-      <div v-if="strain.freezers.length === 0" class="empty-state">
-        <div class="empty-icon">
-          <AppIcon name="freezer" :size="38" />
-        </div>
-        <p>{{ t('strain.sidebar.empty_freezers') }}</p>
-        <p class="empty-hint">{{ t('strain.sidebar.empty_freezers_hint') }}</p>
-      </div>
+      <BioEmptyState
+        v-if="strain.freezers.length === 0"
+        :title="t('strain.sidebar.empty_freezers')"
+        :description="t('strain.sidebar.empty_freezers_hint')"
+        :compact="true"
+        icon="inbox"
+      />
 
       <div
         v-for="freezer in strain.freezers"
@@ -99,13 +91,13 @@
     <!-- 样本搜索结果（真分页按需渲染） -->
     <div v-show="viewMode === 'samples'" class="sample-results">
       <div ref="sampleListScrollRef" class="sample-list-scroll">
-        <div v-if="totalSampleGroups === 0" class="empty-state">
-          <div class="empty-icon">
-            <AppIcon name="sample" :size="38" />
-          </div>
-          <p>{{ t('strain.sidebar.empty_samples') }}</p>
-          <p class="empty-hint">{{ t('strain.sidebar.empty_samples_hint') }}</p>
-        </div>
+        <BioEmptyState
+          v-if="totalSampleGroups === 0"
+          :title="t('strain.sidebar.empty_samples')"
+          :description="t('strain.sidebar.empty_samples_hint')"
+          :compact="true"
+          icon="search"
+        />
 
         <div
           v-for="group in groupedRecords"
@@ -205,6 +197,7 @@ import { extractLogicalBoxName } from '../../stores/strain/freezerNaming'
 import { getTotalCabinets, getTotalDrawers, getTotalBoxes } from '../../stores/strain/freezerStats'
 import { getSampleTypeLabel as resolveNormalizedTypeLabel, normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../ui'
 
 const SAMPLE_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
 
@@ -225,6 +218,15 @@ const emit = defineEmits<{
 }>()
 
 const viewMode = ref<'freezers' | 'samples'>('freezers')
+const sidebarViewTabs = computed<BioTabItem[]>(() => [
+  { value: 'freezers', label: t('strain.sidebar.tab_freezers') },
+  { value: 'samples', label: t('strain.sidebar.tab_samples') },
+])
+function onSelectSidebarView(val: string): void {
+  if (val === 'freezers' || val === 'samples') {
+    viewMode.value = val
+  }
+}
 const searchKeyword = ref('')
 const samplePage = ref(1)
 const samplePageSize = ref<number>(20)

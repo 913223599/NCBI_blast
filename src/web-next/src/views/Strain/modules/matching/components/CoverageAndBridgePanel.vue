@@ -15,6 +15,7 @@ type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import BatchLinkTasksModal from '../../../../../components/strain/BatchLinkTasksModal.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import { BioEmptyState, BioMetricStrip, BioTabs, type BioMetricItem, type BioTabItem } from '../../../../../components/ui'
 import CustomCoverageSimulator from './CustomCoverageSimulator.vue'
 import GapPredictionPanel from './GapPredictionPanel.vue'
 import type { IncomingPredictTaskSeed } from './NewPhageHostPredictor.vue'
@@ -481,68 +482,66 @@ function selectCoverageSpecies(species: string): void {
   selectedSpecies.value = encodeSpeciesFilter([...next])
   recalculateCoverage()
 }
+
+const bridgeSubViewTabs: BioTabItem[] = [
+  { value: 'coverage', label: '覆盖度与鸡尾酒', testId: 'subview-tab-coverage' },
+  { value: 'custom_coverage', label: '自定义组合测算', testId: 'subview-tab-custom' },
+  { value: 'similarity', label: '表型相似推测', testId: 'subview-tab-similarity' },
+  { value: 'sentinel', label: '代表筛选组合', testId: 'subview-tab-sentinel' },
+  { value: 'gaps', label: '侵染预测与补测', testId: 'subview-tab-gaps' },
+]
+
+const coverageMetricItems = computed<BioMetricItem[]>(() => [
+  {
+    label: '宿主总数',
+    value: props.coverageReport?.total_hosts ?? 0,
+    sub: hostScopeFootText.value,
+  },
+  {
+    label: '阳性配型率',
+    value: positiveRateText.value,
+    sub: `${props.coverageReport?.positive_assays ?? 0} / ${props.coverageReport?.total_assays ?? 0} 测定`,
+    tone: 'blue',
+  },
+  {
+    label: '集合覆盖宿主率',
+    value: `${(props.coverageReport?.coverage_pct ?? 0).toFixed(1)}%`,
+    sub: `${coveredHostsCount.value} / ${props.coverageReport?.total_hosts ?? 0} 株宿主`,
+    tone: 'green',
+  },
+  {
+    label: '难治菌株数',
+    value: props.coverageReport?.refractory_hosts?.length ?? 0,
+    sub: refractoryRateText.value,
+    tone: 'amber',
+  },
+])
+
+function onSelectBridgeSubView(val: string): void {
+  if (
+    val === 'coverage' ||
+    val === 'custom_coverage' ||
+    val === 'similarity' ||
+    val === 'sentinel' ||
+    val === 'gaps'
+  ) {
+    activeSubView.value = val
+  }
+}
 </script>
 
 <template>
   <div class="coverage-bridge-panel" data-testid="coverage-bridge-panel">
     <!-- 顶部子页签 + 4 页签共用属别与判定标准条 -->
     <div class="bridge-top-bar">
-      <div class="bridge-subview-bar" role="tablist" data-testid="bridge-subview-tabs">
-        <button
-          type="button"
-          role="tab"
-          class="subview-tab-btn"
-          :class="{ active: activeSubView === 'coverage' }"
-          :aria-selected="activeSubView === 'coverage'"
-          data-testid="subview-tab-coverage"
-          @click="activeSubView = 'coverage'"
-        >
-          覆盖度与鸡尾酒
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="subview-tab-btn"
-          :class="{ active: activeSubView === 'custom_coverage' }"
-          :aria-selected="activeSubView === 'custom_coverage'"
-          data-testid="subview-tab-custom"
-          @click="activeSubView = 'custom_coverage'"
-        >
-          自定义组合测算
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="subview-tab-btn"
-          :class="{ active: activeSubView === 'similarity' }"
-          :aria-selected="activeSubView === 'similarity'"
-          data-testid="subview-tab-similarity"
-          @click="activeSubView = 'similarity'"
-        >
-          表型相似推测
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="subview-tab-btn"
-          :class="{ active: activeSubView === 'sentinel' }"
-          :aria-selected="activeSubView === 'sentinel'"
-          data-testid="subview-tab-sentinel"
-          @click="activeSubView = 'sentinel'"
-        >
-          代表筛选组合
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="subview-tab-btn"
-          :class="{ active: activeSubView === 'gaps' }"
-          :aria-selected="activeSubView === 'gaps'"
-          data-testid="subview-tab-gaps"
-          @click="activeSubView = 'gaps'"
-        >
-          侵染预测与补测
-        </button>
+      <div class="bridge-subview-bar" data-testid="bridge-subview-tabs">
+        <BioTabs
+          :model-value="activeSubView"
+          :items="bridgeSubViewTabs"
+          variant="pill"
+          aria-label="覆盖度与联动子视图"
+          @update:model-value="onSelectBridgeSubView"
+        />
       </div>
 
       <div v-if="hasAssayData" class="threshold-bar shared-scope-bar">
@@ -606,15 +605,17 @@ function selectCoverageSpecies(species: string): void {
     />
 
     <div v-else-if="!hasAssayData" class="wb-card empty-bridge-card">
-      <h4 class="section-heading">暂无可用于统计的配型测定数据</h4>
-      <p class="empty-desc">
-        请在二维矩阵录入点滴/EOP/OD600 数据，或前往在线文档与数据插件导入测定表；对未测新菌群可直接切至「代表筛选组合」从未配型菌株中挑选首轮代表株。
-      </p>
-      <div>
-        <button type="button" class="wb-btn-outline" @click="emit('go-connectors')">
-          前往在线文档与数据插件
-        </button>
-      </div>
+      <BioEmptyState
+        title="暂无可用于统计的配型测定数据"
+        description="请在二维矩阵录入点滴/EOP/OD600 数据，或前往在线文档与数据插件导入测定表；对未测新菌群可直接切至「代表筛选组合」从未配型菌株中挑选首轮代表株。"
+        icon="inbox"
+      >
+        <template #actions>
+          <button type="button" class="wb-btn-outline" @click="emit('go-connectors')">
+            前往在线文档与数据插件
+          </button>
+        </template>
+      </BioEmptyState>
     </div>
 
     <template v-else>
@@ -661,32 +662,7 @@ function selectCoverageSpecies(species: string): void {
           </div>
         </div>
 
-        <div class="wb-kpi-grid">
-          <div class="wb-kpi-card">
-            <div class="kpi-label">宿主总数</div>
-            <div class="kpi-value">{{ coverageReport?.total_hosts ?? 0 }}</div>
-            <div class="kpi-foot">{{ hostScopeFootText }}</div>
-          </div>
-          <div class="wb-kpi-card primary">
-            <div class="kpi-label">阳性配型率</div>
-            <div class="kpi-value">{{ positiveRateText }}</div>
-            <div class="kpi-foot">
-              {{ coverageReport?.positive_assays ?? 0 }} / {{ coverageReport?.total_assays ?? 0 }} 测定
-            </div>
-          </div>
-          <div class="wb-kpi-card success">
-            <div class="kpi-label">集合覆盖宿主率</div>
-            <div class="kpi-value">{{ (coverageReport?.coverage_pct ?? 0).toFixed(1) }}%</div>
-            <div class="kpi-foot">
-              {{ coveredHostsCount }} / {{ coverageReport?.total_hosts ?? 0 }} 株宿主
-            </div>
-          </div>
-          <div class="wb-kpi-card">
-            <div class="kpi-label">难治菌株数</div>
-            <div class="kpi-value warn-text">{{ coverageReport?.refractory_hosts?.length ?? 0 }}</div>
-            <div class="kpi-foot">{{ refractoryRateText }}</div>
-          </div>
-        </div>
+        <BioMetricStrip :items="coverageMetricItems" :columns="4" />
 
         <!-- 宿主种属分类速览 -->
         <div v-if="speciesBreakdown.length > 1" class="sub-block" data-testid="coverage-species-chips">

@@ -30,6 +30,7 @@ import {
   type PlatePoint,
   type ViewTransform,
 } from '../../../../../utils/plateLayout'
+import { BioEmptyState, BioStatusBadge, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import PlateOrderDialog from './PlateOrderDialog.vue'
 
 const logger = createLogger('MatchingPlateReading')
@@ -1012,6 +1013,25 @@ function statusLabel(status: string): string {
   return '待读数'
 }
 
+function statusTone(status: string): string {
+  if (status === 'read') return 'completed'
+  if (status === 'void') return 'failed'
+  if (status === 'spotted') return 'info'
+  return 'neutral'
+}
+
+const plateFilterTabs: BioTabItem[] = [
+  { value: 'all', label: '全部' },
+  { value: 'designed', label: '未读' },
+  { value: 'read', label: '已读' },
+]
+
+function onSelectPlateFilter(val: string): void {
+  if (val === 'all' || val === 'designed' || val === 'read') {
+    statusFilter.value = val
+  }
+}
+
 watch(
   () => props.panelId,
   () => {
@@ -1036,27 +1056,14 @@ onBeforeUnmount(() => {
         <span class="sidebar-count">{{ plates.length }} 块</span>
       </div>
       <div class="filter-tabs">
-        <button
-          type="button"
-          :class="{ active: statusFilter === 'all' }"
-          @click="statusFilter = 'all'"
-        >
-          全部
-        </button>
-        <button
-          type="button"
-          :class="{ active: statusFilter === 'designed' }"
-          @click="statusFilter = 'designed'"
-        >
-          未读
-        </button>
-        <button
-          type="button"
-          :class="{ active: statusFilter === 'read' }"
-          @click="statusFilter = 'read'"
-        >
-          已读
-        </button>
+        <BioTabs
+          :model-value="statusFilter"
+          :items="plateFilterTabs"
+          variant="pill"
+          size="sm"
+          aria-label="实验板状态筛选"
+          @update:model-value="onSelectPlateFilter"
+        />
       </div>
       <ul class="plate-list" data-testid="plate-list">
         <li
@@ -1069,7 +1076,7 @@ onBeforeUnmount(() => {
         >
           <div class="plate-item-head">
             <strong>{{ item.plate_no }}</strong>
-            <span class="status-chip" :class="`status-${item.status}`">{{ statusLabel(item.status) }}</span>
+            <BioStatusBadge :status="statusTone(item.status)" :label="statusLabel(item.status)" size="sm" />
           </div>
           <div class="plate-item-sub">
             {{ item.host_name }}
@@ -1093,52 +1100,61 @@ onBeforeUnmount(() => {
 
     <section class="board-panel wb-card" :class="{ 'is-empty': !plate }">
       <div v-if="!plate" class="board-empty" data-testid="plate-reading-empty">
-        <template v-if="loading">
-          <p class="empty-desc">正在加载实验板...</p>
-        </template>
-        <template v-else-if="!panelId">
-          <h4 class="empty-title">尚未选择配型实验面板</h4>
-          <p class="empty-desc">
-            板读数按具体实验面板下的实验板录入；请先从下方选择一个已有实验面板，或新建实验面板并生成板位。
-          </p>
-          <div v-if="props.panels.length > 0" class="empty-panel-picks">
-            <button
-              v-for="item in props.panels"
-              :key="item.id"
-              type="button"
-              class="empty-panel-chip"
-              :data-testid="`empty-pick-panel-${item.id}`"
-              @click="emit('select-panel', item.id)"
-            >
-              <strong>{{ item.name }}</strong>
-              <small v-if="typeof item.assay_count === 'number'">{{ item.assay_count }} 条测定</small>
-            </button>
-          </div>
-          <div class="empty-actions">
-            <button
-              type="button"
-              class="wb-btn-primary"
-              data-testid="empty-go-design-btn"
-              @click="emit('go-design')"
-            >
-              前往实验设计
-            </button>
-            <button
-              type="button"
-              class="wb-btn-outline"
-              data-testid="empty-create-panel-btn"
-              @click="emit('create-panel')"
-            >
-              + 新建实验面板
-            </button>
-          </div>
-        </template>
-        <template v-else-if="plates.length === 0">
-          <h4 class="empty-title">当前面板暂无实验板</h4>
-          <p class="empty-desc">
-            先在「实验设计」中勾选宿主菌与噬菌体并生成实验板，即可回到本页按三轮键盘流（0-5 → H → T）快速录数。
-          </p>
-          <div class="empty-actions">
+        <BioEmptyState
+          v-if="loading"
+          title="正在加载实验板..."
+          :compact="true"
+          icon="loader"
+        />
+        <BioEmptyState
+          v-else-if="!panelId"
+          title="尚未选择配型实验面板"
+          description="板读数按具体实验面板下的实验板录入；请先从下方选择一个已有实验面板，或新建实验面板并生成板位。"
+          icon="inbox"
+        >
+          <template #actions>
+            <div class="board-empty-actions-stack">
+              <div v-if="props.panels.length > 0" class="empty-panel-picks">
+                <button
+                  v-for="item in props.panels"
+                  :key="item.id"
+                  type="button"
+                  class="empty-panel-chip"
+                  :data-testid="`empty-pick-panel-${item.id}`"
+                  @click="emit('select-panel', item.id)"
+                >
+                  <strong>{{ item.name }}</strong>
+                  <small v-if="typeof item.assay_count === 'number'">{{ item.assay_count }} 条测定</small>
+                </button>
+              </div>
+              <div class="empty-actions">
+                <button
+                  type="button"
+                  class="wb-btn-primary"
+                  data-testid="empty-go-design-btn"
+                  @click="emit('go-design')"
+                >
+                  前往实验设计
+                </button>
+                <button
+                  type="button"
+                  class="wb-btn-outline"
+                  data-testid="empty-create-panel-btn"
+                  @click="emit('create-panel')"
+                >
+                  + 新建实验面板
+                </button>
+              </div>
+            </div>
+          </template>
+        </BioEmptyState>
+        <BioEmptyState
+          v-else-if="plates.length === 0"
+          title="当前面板暂无实验板"
+          description="先在「实验设计」中勾选宿主菌与噬菌体并生成实验板，即可回到本页按三轮键盘流（0-5 → H → T）快速录数。"
+          icon="inbox"
+        >
+          <template #actions>
             <button
               type="button"
               class="wb-btn-primary"
@@ -1147,12 +1163,14 @@ onBeforeUnmount(() => {
             >
               前往实验设计生成板
             </button>
-          </div>
-        </template>
-        <template v-else>
-          <h4 class="empty-title">选择左侧实验板开始读数</h4>
-          <p class="empty-desc">点击左侧列表中的任意实验板，即可进入三轮键盘循环与画笔读数。</p>
-        </template>
+          </template>
+        </BioEmptyState>
+        <BioEmptyState
+          v-else
+          title="选择左侧实验板开始读数"
+          description="点击左侧列表中的任意实验板，即可进入三轮键盘循环与画笔读数。"
+          icon="inbox"
+        />
       </div>
 
       <template v-else>

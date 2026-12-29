@@ -6,6 +6,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
+import { BioAlertBanner, BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import type {
   ColdStartPanelResponse,
   PhenotypeSimilarityEntityType,
@@ -360,6 +361,18 @@ watch(
   }
 )
 
+const sentinelModeTabs: BioTabItem[] = [
+  { value: 'phage', label: '挑代表宿主 → 筛噬菌体', testId: 'sentinel-mode-matrix' },
+  { value: 'host', label: '挑代表噬菌体 → 分型宿主', testId: 'sentinel-mode-host' },
+  { value: 'cold_start', label: '未配型新菌群初筛', testId: 'sentinel-mode-cold-start' },
+]
+
+function onSelectSentinelMode(val: string): void {
+  if (val === 'phage' || val === 'host' || val === 'cold_start') {
+    switchViewMode(val)
+  }
+}
+
 onMounted(() => {
   if (props.hasAssayData) {
     void runMatrixDesign()
@@ -376,41 +389,14 @@ onMounted(() => {
   <section class="wb-card sentinel-panel" data-testid="sentinel-panel-designer">
     <!-- 紧凑单行工具栏（与「表型相似推测」对齐） -->
     <div class="sp-toolbar">
-      <div class="seg-group" role="tablist" aria-label="筛选组合模式">
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ active: viewMode === 'phage' }"
-          :aria-selected="viewMode === 'phage'"
-          data-testid="sentinel-mode-matrix"
-          @click="switchViewMode('phage')"
-        >
-          挑代表宿主 → 筛噬菌体
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ active: viewMode === 'host' }"
-          :aria-selected="viewMode === 'host'"
-          data-testid="sentinel-mode-host"
-          @click="switchViewMode('host')"
-        >
-          挑代表噬菌体 → 分型宿主
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ active: viewMode === 'cold_start' }"
-          :aria-selected="viewMode === 'cold_start'"
-          data-testid="sentinel-mode-cold-start"
-          @click="switchViewMode('cold_start')"
-        >
-          未配型新菌群初筛
-        </button>
-      </div>
+      <BioTabs
+        :model-value="viewMode"
+        :items="sentinelModeTabs"
+        variant="pill"
+        size="sm"
+        aria-label="筛选组合模式"
+        @update:model-value="onSelectSentinelMode"
+      />
 
       <!-- 矩阵模式右侧操作 -->
       <div v-if="viewMode !== 'cold_start'" class="sp-toolbar-right">
@@ -547,10 +533,14 @@ onMounted(() => {
 
     <!-- 模式 A/B：基于配型矩阵的代表方案 -->
     <template v-if="viewMode !== 'cold_start'">
-      <div v-if="!hasAssayData" class="empty-msg">
-        当前面板暂无配型数据，请切至「未配型新菌群初筛」从台账细菌中直接精选首轮代表株。
-      </div>
-      <div v-else-if="errorMatrix" class="error-banner">{{ errorMatrix }}</div>
+      <BioEmptyState
+        v-if="!hasAssayData"
+        title="当前面板暂无配型数据"
+        description="请切至「未配型新菌群初筛」从台账细菌中直接精选首轮代表株。"
+        :compact="true"
+        icon="inbox"
+      />
+      <BioAlertBanner v-else-if="errorMatrix" tone="error" :message="errorMatrix" />
 
       <template v-else-if="matrixReport && matrixReport.panel_probes.length > 0">
         <!-- 单行简明摘要 + 快捷规模切换 -->
@@ -582,9 +572,11 @@ onMounted(() => {
           </div>
         </div>
 
-        <div v-if="matrixReport.warnings.length" class="warn-line">
-          {{ matrixReport.warnings.join('；') }}
-        </div>
+        <BioAlertBanner
+          v-if="matrixReport.warnings.length"
+          tone="warning"
+          :message="matrixReport.warnings.join('；')"
+        />
 
         <!-- 主体：推荐代表株明细表（直接位于首屏中心） -->
         <div class="table-wrap">
@@ -761,7 +753,7 @@ onMounted(() => {
         </label>
       </div>
 
-      <div v-if="errorCold" class="error-banner">{{ errorCold }}</div>
+      <BioAlertBanner v-if="errorCold" tone="error" :message="errorCold" />
 
       <div v-if="coldReport && coldReport.selected_samples.length > 0" class="table-wrap">
         <table class="clean-table" data-testid="cold-start-table">

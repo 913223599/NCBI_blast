@@ -61,22 +61,13 @@
 
       <!-- 详情资产 Tabs -->
       <div v-if="!isEditing" class="detail-tabs" data-testid="detail-asset-tabs">
-        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'overview' }"
-          data-testid="tab-overview" @click="activeTab = 'overview'">
-          基本档案
-        </button>
-        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'assays' }"
-          data-testid="tab-assays" @click="activeTab = 'assays'">
-          裂解关联 / EOP ({{ lysisLinks.as_phage.length + lysisLinks.as_host.length }})
-        </button>
-        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'batches' }"
-          data-testid="tab-batches" @click="activeTab = 'batches'">
-          传代批次与效价 ({{ sampleBatches.length }})
-        </button>
-        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'links' }" data-testid="tab-links"
-          @click="activeTab = 'links'">
-          关联生信分析 ({{ analysisLinks.length }})
-        </button>
+        <BioTabs
+          :model-value="activeTab"
+          :items="detailAssetTabs"
+          variant="underline"
+          aria-label="样本详情资产页签"
+          @update:model-value="onSelectDetailTab"
+        />
       </div>
 
       <div class="wb-dialog-body">
@@ -646,7 +637,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { BioDialog } from '../ui'
+import { BioDialog, BioTabs, type BioTabItem } from '../ui'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { formatTiterScientific } from '../../utils/titerFormat'
@@ -744,6 +735,34 @@ const {
   formatLinkSummary,
   formatAnalysisModuleLabel,
 } = useSampleDetail(props, emit)
+
+const detailAssetTabs = computed<BioTabItem[]>(() => [
+  { value: 'overview', label: '基本档案', testId: 'tab-overview' },
+  {
+    value: 'assays',
+    label: '裂解关联 / EOP',
+    count: lysisLinks.value.as_phage.length + lysisLinks.value.as_host.length,
+    testId: 'tab-assays',
+  },
+  {
+    value: 'batches',
+    label: '传代批次与效价',
+    count: sampleBatches.value.length,
+    testId: 'tab-batches',
+  },
+  {
+    value: 'links',
+    label: '关联生信分析',
+    count: analysisLinks.value.length,
+    testId: 'tab-links',
+  },
+])
+
+function onSelectDetailTab(val: string): void {
+  if (val === 'overview' || val === 'assays' || val === 'batches' || val === 'links') {
+    activeTab.value = val
+  }
+}
 
 function handlePrintLabel(): void {
   const cur = effectiveRecord.value

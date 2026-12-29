@@ -6,6 +6,7 @@
  * 3. 分层证据堆栈 (Layered Evidence Stack) 与行动建议
  */
 import { computed } from 'vue'
+import { BioEmptyState } from '../../../../../components/ui'
 import type { ArmsRaceEntry, OrthologCluster, PhageLifestyleEntry } from '../types'
 import {
   buildLifestyleTooltip,
@@ -346,9 +347,12 @@ const pairwiseComparison = computed(() => {
           </div>
         </div>
 
-        <div class="empty-card-placeholder" v-else>
-          <p>请在上方表格中选择两个样本，生成四维证据对比。</p>
-        </div>
+        <BioEmptyState
+          v-else
+          title="请在上方表格中选择两个样本，生成四维证据对比"
+          :compact="true"
+          icon="search"
+        />
       </div>
 
       <!-- Panel C: 后续行动建议 -->
@@ -390,9 +394,12 @@ const pairwiseComparison = computed(() => {
           </div>
         </div>
 
-        <div class="empty-card-placeholder" v-else>
-          <p>选定对比样本对后，将显示实验验证与配伍建议。</p>
-        </div>
+        <BioEmptyState
+          v-else
+          title="选定对比样本对后，将显示实验验证与配伍建议"
+          :compact="true"
+          icon="search"
+        />
       </div>
     </div>
   </div>

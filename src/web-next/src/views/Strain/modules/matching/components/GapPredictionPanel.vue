@@ -8,6 +8,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
+import { BioAlertBanner, BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import type {
   GapPredictCandidate,
   GapPredictResponse,
@@ -174,6 +175,34 @@ const groupedCards = computed<GroupedPrediction[]>(() => {
 const distinctPhageCount = computed(() => new Set(filteredCandidates.value.map((c) => c.phage_sample_id)).size)
 const distinctHostCount = computed(() => new Set(filteredCandidates.value.map((c) => c.host_name)).size)
 
+const subModeTabs: BioTabItem[] = [
+  { value: 'matrix_gaps', label: '库内空白补测', testId: 'gap-mode-matrix' },
+  { value: 'new_phage', label: '新测序噬菌体预测', testId: 'gap-mode-new-phage' },
+]
+
+const groupByTabs = computed<BioTabItem[]>(() => [
+  { value: 'phage', label: '按噬菌体', count: distinctPhageCount.value, testId: 'gap-group-phage' },
+  { value: 'host', label: '按宿主', count: distinctHostCount.value, testId: 'gap-group-host' },
+])
+
+const probTierTabs = computed<BioTabItem[]>(() => [
+  { value: 'all', label: '全部', count: tierCounts.value.total, testId: 'gap-tier-all' },
+  { value: 'high', label: '高可能 ≥75%', count: tierCounts.value.high, testId: 'gap-tier-high' },
+  { value: 'medium_plus', label: '中高 ≥55%', count: tierCounts.value.mediumPlus, testId: 'gap-tier-medium' },
+])
+
+function onSelectSubMode(val: string): void {
+  if (val === 'matrix_gaps' || val === 'new_phage') subMode.value = val
+}
+
+function onSelectGroupBy(val: string): void {
+  if (val === 'phage' || val === 'host') groupBy.value = val
+}
+
+function onSelectProbTier(val: string): void {
+  if (val === 'all' || val === 'high' || val === 'medium_plus') probTier.value = val
+}
+
 async function loadGapPredictions(): Promise<void> {
   loadingGaps.value = true
   errorGaps.value = ''
@@ -319,89 +348,33 @@ onMounted(() => {
     <!-- 紧凑单行工具栏 -->
     <div class="gp-toolbar">
       <div class="gp-toolbar-left">
-        <div class="seg-group" role="tablist" aria-label="预测模式">
-          <button
-            type="button"
-            role="tab"
-            class="seg-btn"
-            :class="{ active: subMode === 'matrix_gaps' }"
-            :aria-selected="subMode === 'matrix_gaps'"
-            data-testid="gap-mode-matrix"
-            @click="subMode = 'matrix_gaps'"
-          >
-            库内空白补测
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="seg-btn"
-            :class="{ active: subMode === 'new_phage' }"
-            :aria-selected="subMode === 'new_phage'"
-            data-testid="gap-mode-new-phage"
-            @click="subMode = 'new_phage'"
-          >
-            新测序噬菌体预测
-          </button>
-        </div>
+        <BioTabs
+          :model-value="subMode"
+          :items="subModeTabs"
+          variant="pill"
+          size="sm"
+          aria-label="预测模式"
+          @update:model-value="onSelectSubMode"
+        />
 
         <template v-if="subMode === 'matrix_gaps'">
-          <div class="seg-group" role="tablist" aria-label="预测汇总视角">
-            <button
-              type="button"
-              role="tab"
-              class="seg-btn"
-              :class="{ active: groupBy === 'phage' }"
-              :aria-selected="groupBy === 'phage'"
-              data-testid="gap-group-phage"
-              @click="groupBy = 'phage'"
-            >
-              按噬菌体 ({{ distinctPhageCount }})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="seg-btn"
-              :class="{ active: groupBy === 'host' }"
-              :aria-selected="groupBy === 'host'"
-              data-testid="gap-group-host"
-              @click="groupBy = 'host'"
-            >
-              按宿主 ({{ distinctHostCount }})
-            </button>
-          </div>
+          <BioTabs
+            :model-value="groupBy"
+            :items="groupByTabs"
+            variant="pill"
+            size="sm"
+            aria-label="预测汇总视角"
+            @update:model-value="onSelectGroupBy"
+          />
 
-          <div class="seg-group" role="tablist" aria-label="概率档位筛选">
-            <button
-              type="button"
-              role="tab"
-              class="seg-btn"
-              :class="{ active: probTier === 'all' }"
-              data-testid="gap-tier-all"
-              @click="probTier = 'all'"
-            >
-              全部 ({{ tierCounts.total }})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="seg-btn"
-              :class="{ active: probTier === 'high' }"
-              data-testid="gap-tier-high"
-              @click="probTier = 'high'"
-            >
-              高可能 ≥75% ({{ tierCounts.high }})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="seg-btn"
-              :class="{ active: probTier === 'medium_plus' }"
-              data-testid="gap-tier-medium"
-              @click="probTier = 'medium_plus'"
-            >
-              中高 ≥55% ({{ tierCounts.mediumPlus }})
-            </button>
-          </div>
+          <BioTabs
+            :model-value="probTier"
+            :items="probTierTabs"
+            variant="pill"
+            size="sm"
+            aria-label="概率档位筛选"
+            @update:model-value="onSelectProbTier"
+          />
 
           <label class="gp-check">
             <input v-model="onlyRefractory" type="checkbox" />
@@ -444,7 +417,7 @@ onMounted(() => {
         </span>
       </div>
 
-      <div v-if="errorGaps" class="error-banner">{{ errorGaps }}</div>
+      <BioAlertBanner v-if="errorGaps" tone="error" :message="errorGaps" />
 
       <div v-if="groupedCards.length > 0" class="group-list" data-testid="gap-candidates-list">
         <article v-for="(grp, idx) in groupedCards" :key="grp.key" class="group-card">
@@ -532,9 +505,13 @@ onMounted(() => {
           </div>
         </article>
       </div>
-      <div v-else-if="!loadingGaps" class="empty-msg">
-        当前范围内暂无足够相似参考株可推算未测空位，可更改顶部属别范围或切至「新测序噬菌体预测」。
-      </div>
+      <BioEmptyState
+        v-else-if="!loadingGaps"
+        title="暂无可推算的未测空位"
+        description="当前范围内暂无足够相似参考株可推算未测空位，可更改顶部属别范围或切至「新测序噬菌体预测」。"
+        :compact="true"
+        icon="search"
+      />
     </template>
 
     <!-- 视角 2：零点板新测序噬菌体宿主谱预测 -->

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { BioEmptyState } from '../../../components/ui'
 import { phyloApi } from '../api/phyloApi'
 import { formatFileSize, groupPublicationFiguresByLayout } from '../core/FigurePreviewHelper'
 import { usePhyloStore } from '../stores/usePhyloStore'
@@ -73,9 +74,13 @@ async function handleRender(): Promise<void> {
       </div>
     </div>
 
-    <div v-if="!hasJob" class="empty-box">
-      当前暂无已保存的任务树；请先完成构树任务或从历史任务载入后再生成发表级图件。
-    </div>
+    <BioEmptyState
+      v-if="!hasJob"
+      title="当前暂无已保存的任务树"
+      description="请先完成构树任务或从历史任务载入后再生成发表级图件。"
+      :compact="true"
+      icon="inbox"
+    />
 
     <template v-else>
       <section class="cfg-card">

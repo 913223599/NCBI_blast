@@ -4,7 +4,7 @@
  * 复用公共组件 SearchableSampleSelect (displayMode="inline") 展示拼接/注释/菌毒种库历史卡片，严格防溢出。
  */
 import { computed, ref, watch } from 'vue'
-import { BioTabs, type BioTabItem } from '../../../../../components/ui'
+import { BioCard, BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import SearchableSampleSelect, {
   type SampleOption,
   type SampleOptionTag,
@@ -47,7 +47,6 @@ const sourceTabs = computed<BioTabItem[]>(() => [
 ])
 const localFileInputRef = ref<HTMLInputElement | null>(null)
 const draggingIdx = ref<number | null>(null)
-const showAdvanced = ref(false)
 
 // 分析参数（默认采用推荐配置）
 const alignMode = ref<SyntenyAlignMode>('auto')
@@ -475,9 +474,13 @@ function handleNameKeydown(event: KeyboardEvent): void {
           </button>
         </div>
 
-        <div v-if="selectedGenomes.length === 0" class="empty-selected">
-          从左侧勾选至少 2 条拼接或注释基因组（第一条默认作为参考基因组，可拖拽调序或切换参考）。
-        </div>
+        <BioEmptyState
+          v-if="selectedGenomes.length === 0"
+          title="尚未选择待比对基因组"
+          description="从左侧勾选至少 2 条拼接或注释基因组（第一条默认作为参考基因组，可拖拽调序或切换参考）。"
+          compact
+          icon="inbox"
+        />
 
         <ul v-else class="selected-list">
           <li
@@ -588,32 +591,31 @@ function handleNameKeydown(event: KeyboardEvent): void {
             </label>
           </div>
 
-          <button
-            type="button"
-            class="adv-toggle"
-            @click="showAdvanced = !showAdvanced"
+          <BioCard
+            title="高级阈值参数"
+            subtitle="一致度 / 最小区块 / 特异岛"
+            collapsible
+            default-collapsed
           >
-            {{ showAdvanced ? '收起高级阈值参数' : '展开高级阈值参数（一致度 / 最小区块 / 特异岛）' }}
-          </button>
-
-          <div v-if="showAdvanced" class="adv-grid">
-            <div class="field">
-              <label>最小一致度 (%)</label>
-              <input v-model.number="minIdentity" type="number" min="15" max="100" class="neo-input" />
+            <div class="adv-grid">
+              <div class="field">
+                <label>最小一致度 (%)</label>
+                <input v-model.number="minIdentity" type="number" min="15" max="100" class="neo-input" />
+              </div>
+              <div class="field">
+                <label>最小片段长度 (bp)</label>
+                <input v-model.number="minAlignmentLength" type="number" min="50" max="50000" class="neo-input" />
+              </div>
+              <div class="field">
+                <label>最小共线性区块 (bp)</label>
+                <input v-model.number="minBlockLength" type="number" min="100" max="100000" class="neo-input" />
+              </div>
+              <div class="field">
+                <label>最小特异岛长度 (bp)</label>
+                <input v-model.number="minIslandLength" type="number" min="200" max="100000" class="neo-input" />
+              </div>
             </div>
-            <div class="field">
-              <label>最小片段长度 (bp)</label>
-              <input v-model.number="minAlignmentLength" type="number" min="50" max="50000" class="neo-input" />
-            </div>
-            <div class="field">
-              <label>最小共线性区块 (bp)</label>
-              <input v-model.number="minBlockLength" type="number" min="100" max="100000" class="neo-input" />
-            </div>
-            <div class="field">
-              <label>最小特异岛长度 (bp)</label>
-              <input v-model.number="minIslandLength" type="number" min="200" max="100000" class="neo-input" />
-            </div>
-          </div>
+          </BioCard>
 
           <button
             type="button"

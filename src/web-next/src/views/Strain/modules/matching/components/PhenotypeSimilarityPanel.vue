@@ -12,6 +12,7 @@ import type {
   PhenotypeSimilarityResponse,
 } from '../../../../../bridge/domains/biobankMatching'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import { BioAlertBanner, BioEmptyState, BioPagination, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import { createLogger } from '../../../../../utils/logger'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
@@ -226,6 +227,28 @@ watch(
 onMounted(() => {
   void loadSimilarity()
 })
+
+const simEntityTabs: BioTabItem[] = [
+  { value: 'phage', label: '噬菌体相似', testId: 'sim-entity-phage' },
+  { value: 'host', label: '宿主菌相似', testId: 'sim-entity-host' },
+]
+
+const simViewTabs = computed<BioTabItem[]>(() => [
+  { value: 'clusters', label: '按分组', count: report.value?.clusters.length ?? 0, testId: 'sim-view-clusters' },
+  { value: 'pairs', label: '全部配对', count: report.value?.total_pairs ?? 0, testId: 'sim-view-pairs' },
+])
+
+function onSelectSimEntity(val: string): void {
+  if (val === 'phage' || val === 'host') {
+    switchEntityType(val)
+  }
+}
+
+function onSelectSimView(val: string): void {
+  if (val === 'clusters' || val === 'pairs') {
+    viewMode.value = val
+  }
+}
 </script>
 
 <template>
@@ -233,27 +256,23 @@ onMounted(() => {
     <!-- 紧凑工具行 -->
     <div class="sim-toolbar">
       <div class="sim-toolbar-left">
-        <div class="seg-group" role="group" aria-label="分析视角">
-          <button type="button" class="seg-btn" :class="{ active: entityType === 'phage' }"
-            data-testid="sim-entity-phage" @click="switchEntityType('phage')">
-            噬菌体相似
-          </button>
-          <button type="button" class="seg-btn" :class="{ active: entityType === 'host' }" data-testid="sim-entity-host"
-            @click="switchEntityType('host')">
-            宿主菌相似
-          </button>
-        </div>
+        <BioTabs
+          :model-value="entityType"
+          :items="simEntityTabs"
+          variant="pill"
+          size="sm"
+          aria-label="分析视角"
+          @update:model-value="onSelectSimEntity"
+        />
 
-        <div class="seg-group" role="tablist" aria-label="展示模式">
-          <button type="button" role="tab" class="seg-btn" :class="{ active: viewMode === 'clusters' }"
-            :aria-selected="viewMode === 'clusters'" data-testid="sim-view-clusters" @click="viewMode = 'clusters'">
-            按分组 ({{ report?.clusters.length ?? 0 }})
-          </button>
-          <button type="button" role="tab" class="seg-btn" :class="{ active: viewMode === 'pairs' }"
-            :aria-selected="viewMode === 'pairs'" data-testid="sim-view-pairs" @click="viewMode = 'pairs'">
-            全部配对 ({{ report?.total_pairs ?? 0 }})
-          </button>
-        </div>
+        <BioTabs
+          :model-value="viewMode"
+          :items="simViewTabs"
+          variant="pill"
+          size="sm"
+          aria-label="展示模式"
+          @update:model-value="onSelectSimView"
+        />
       </div>
 
       <div class="sim-toolbar-right">
@@ -306,13 +325,17 @@ onMounted(() => {
       <span class="meta-note">{{ scopeHintText }}</span>
     </div>
 
-    <div v-if="errorText" class="wb-surface-muted sim-error">{{ errorText }}</div>
+    <BioAlertBanner v-if="errorText" tone="error" :message="errorText" />
 
     <!-- 主视图 A：紧凑按分组列表（组内配对按需展开） -->
     <template v-else-if="report && viewMode === 'clusters'">
-      <div v-if="report.clusters.length === 0" class="wb-surface-muted sim-empty">
-        当前阈值（≥ {{ Math.round(report.min_similarity * 100) }}%）下暂无相似分组，可调低阈值重算。
-      </div>
+      <BioEmptyState
+        v-if="report.clusters.length === 0"
+        title="当前阈值下暂无相似分组"
+        :description="`当前阈值（≥ ${Math.round(report.min_similarity * 100)}%）下暂无相似分组，可调低阈值重算。`"
+        :compact="true"
+        icon="search"
+      />
       <div v-else class="cluster-list" data-testid="sim-cluster-list">
         <article v-for="(cluster, idx) in report.clusters" :key="cluster.cluster_id" class="cluster-row"
           data-testid="sim-cluster-row">
@@ -468,18 +491,16 @@ onMounted(() => {
           </table>
         </div>
 
-        <div v-if="pairTotalPages > 1" class="sim-pagination">
-          <span>第 {{ pairPage }} / {{ pairTotalPages }} 页</span>
-          <div class="sim-page-btns">
-            <button type="button" class="wb-btn-outline compact-btn" :disabled="pairPage <= 1" @click="pairPage -= 1">
-              上一页
-            </button>
-            <button type="button" class="wb-btn-outline compact-btn" :disabled="pairPage >= pairTotalPages"
-              @click="pairPage += 1">
-              下一页
-            </button>
-          </div>
-        </div>
+        <BioPagination
+          v-if="pairTotalPages > 1"
+          v-model:page="pairPage"
+          :total="filteredPairs.length"
+          :page-size="PAIR_PAGE_SIZE"
+          :page-size-options="[]"
+          :show-first-last="false"
+          :show-page-numbers="false"
+          compact
+        />
       </template>
     </template>
   </section>

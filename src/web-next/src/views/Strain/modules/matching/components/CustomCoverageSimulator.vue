@@ -6,6 +6,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import StrainPhageRangePicker from './StrainPhageRangePicker.vue'
+import { BioAlertBanner, BioEmptyState, BioMetricStrip, BioTabs, type BioMetricItem, type BioTabItem } from '../../../../../components/ui'
 import { getBridge } from '../../../../../bridge'
 import type {
   CoverageReportResponse,
@@ -235,6 +236,67 @@ watch(
   },
   { deep: true }
 )
+
+const customCoverageMetrics = computed<BioMetricItem[]>(() => {
+  const s = result.value?.summary
+  if (!s) return []
+  const testedExtra = s.untested_hosts_count > 0 ? `（已测中 ${s.tested_coverage_pct.toFixed(1)}%）` : ''
+  return [
+    {
+      key: 'cov',
+      label: '组合宿主覆盖率',
+      value: `${s.coverage_pct.toFixed(1)}%`,
+      valueTestId: 'custom-cov-pct',
+      sub: `已覆盖 ${s.covered_hosts_count} / ${s.target_hosts_count} 株${testedExtra}`,
+      tone: 'green',
+    },
+    {
+      key: 'multi',
+      label: '双重保险覆盖率 (≥2 株有效)',
+      value: `${s.multi_hit_pct.toFixed(1)}%`,
+      valueTestId: 'custom-multi-pct',
+      sub: `多株协同 ${s.multi_hit_hosts_count} 株 · 单株覆盖 ${s.single_hit_hosts_count} 株`,
+      tone: 'blue',
+    },
+    {
+      key: 'score',
+      label: '已覆盖宿主最高均分',
+      value: s.mean_best_lysis_score !== null ? `${s.mean_best_lysis_score.toFixed(1)} 分` : '-',
+      sub: '按每株宿主取组合内最强裂解分均值',
+      tone: 'teal',
+    },
+    {
+      key: 'uncovered',
+      label: '未覆盖宿主',
+      value: s.refractory_hosts_count + s.untested_hosts_count,
+      sub: `实测全阴 ${s.refractory_hosts_count} 株 · 尚未测定 ${s.untested_hosts_count} 株`,
+      tone: s.refractory_hosts_count > 0 ? 'red' : 'slate',
+    },
+  ]
+})
+
+const detailStatusTabs = computed<BioTabItem[]>(() => {
+  const s = result.value?.summary
+  return [
+    { value: 'all', label: '全部' },
+    { value: 'refractory_tested', label: '实测全阴', count: s?.refractory_hosts_count ?? 0 },
+    { value: 'untested', label: '尚未测定', count: s?.untested_hosts_count ?? 0 },
+    { value: 'covered_single', label: '单株覆盖', count: s?.single_hit_hosts_count ?? 0 },
+    { value: 'covered_multi', label: '多株协同', count: s?.multi_hit_hosts_count ?? 0 },
+  ]
+})
+
+function onSelectDetailStatus(val: string): void {
+  if (
+    val === 'all' ||
+    val === 'refractory_tested' ||
+    val === 'untested' ||
+    val === 'covered_single' ||
+    val === 'covered_multi'
+  ) {
+    detailStatusFilter.value = val
+  }
+}
 </script>
 
 <template>
@@ -299,49 +361,20 @@ watch(
     </section>
 
     <!-- 2. 实时测算报告区 -->
-    <div v-if="errorText" class="error-banner">{{ errorText }}</div>
+    <BioAlertBanner v-if="errorText" tone="error" :message="errorText" compact />
 
     <section v-if="selectedPhageIds.length === 0" class="wb-card empty-sim-card">
-      <p>请在上方右侧勾选至少 1 株噬菌体（或点击「带入推荐鸡尾酒」作为起点），实时测算该组合的覆盖表现。</p>
+      <BioEmptyState
+        title="请先勾选至少 1 株噬菌体"
+        description="在上方右侧勾选至少 1 株噬菌体（或点击「带入推荐鸡尾酒」作为起点），实时测算该组合的覆盖表现。"
+        compact
+        icon="inbox"
+      />
     </section>
 
     <template v-else-if="result">
       <section class="wb-card result-card" data-testid="custom-coverage-report">
-        <div class="wb-kpi-grid">
-          <div class="wb-kpi-card success">
-            <div class="kpi-label">组合宿主覆盖率</div>
-            <div class="kpi-value" data-testid="custom-cov-pct">{{ result.summary.coverage_pct.toFixed(1) }}%</div>
-            <div class="kpi-foot">
-              已覆盖 {{ result.summary.covered_hosts_count }} / {{ result.summary.target_hosts_count }} 株
-              <template v-if="result.summary.untested_hosts_count > 0">
-                （已测中 {{ result.summary.tested_coverage_pct.toFixed(1) }}%）
-              </template>
-            </div>
-          </div>
-          <div class="wb-kpi-card primary">
-            <div class="kpi-label">双重保险覆盖率 (≥2 株有效)</div>
-            <div class="kpi-value" data-testid="custom-multi-pct">{{ result.summary.multi_hit_pct.toFixed(1) }}%</div>
-            <div class="kpi-foot">
-              多株协同 {{ result.summary.multi_hit_hosts_count }} 株 · 单株覆盖 {{ result.summary.single_hit_hosts_count }} 株
-            </div>
-          </div>
-          <div class="wb-kpi-card">
-            <div class="kpi-label">已覆盖宿主最高均分</div>
-            <div class="kpi-value">
-              {{ result.summary.mean_best_lysis_score !== null ? `${result.summary.mean_best_lysis_score.toFixed(1)} 分` : '-' }}
-            </div>
-            <div class="kpi-foot">按每株宿主取组合内最强裂解分均值</div>
-          </div>
-          <div class="wb-kpi-card" :class="{ danger: result.summary.refractory_hosts_count > 0 }">
-            <div class="kpi-label">未覆盖宿主</div>
-            <div class="kpi-value">
-              {{ result.summary.refractory_hosts_count + result.summary.untested_hosts_count }}
-            </div>
-            <div class="kpi-foot">
-              实测全阴 {{ result.summary.refractory_hosts_count }} 株 · 尚未测定 {{ result.summary.untested_hosts_count }} 株
-            </div>
-          </div>
-        </div>
+        <BioMetricStrip :items="customCoverageMetrics" :columns="4" />
 
         <!-- 入选噬菌体贡献与冗余拆解 -->
         <div class="sub-section">
@@ -394,53 +427,14 @@ watch(
           <div class="detail-bar">
             <div class="detail-bar-left">
               <h5 class="sub-title">目标宿主逐株覆盖明细 ({{ filteredHostDetails.length }} / {{ result.host_details.length }})</h5>
-              <div class="seg-group" role="tablist" aria-label="宿主覆盖状态筛选">
-                <button
-                  type="button"
-                  role="tab"
-                  class="seg-btn"
-                  :class="{ active: detailStatusFilter === 'all' }"
-                  @click="detailStatusFilter = 'all'"
-                >
-                  全部
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="seg-btn"
-                  :class="{ active: detailStatusFilter === 'refractory_tested' }"
-                  @click="detailStatusFilter = 'refractory_tested'"
-                >
-                  实测全阴 ({{ result.summary.refractory_hosts_count }})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="seg-btn"
-                  :class="{ active: detailStatusFilter === 'untested' }"
-                  @click="detailStatusFilter = 'untested'"
-                >
-                  尚未测定 ({{ result.summary.untested_hosts_count }})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="seg-btn"
-                  :class="{ active: detailStatusFilter === 'covered_single' }"
-                  @click="detailStatusFilter = 'covered_single'"
-                >
-                  单株覆盖 ({{ result.summary.single_hit_hosts_count }})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="seg-btn"
-                  :class="{ active: detailStatusFilter === 'covered_multi' }"
-                  @click="detailStatusFilter = 'covered_multi'"
-                >
-                  多株协同 ({{ result.summary.multi_hit_hosts_count }})
-                </button>
-              </div>
+              <BioTabs
+                :model-value="detailStatusFilter"
+                :items="detailStatusTabs"
+                variant="pill"
+                size="sm"
+                aria-label="宿主覆盖状态筛选"
+                @update:model-value="onSelectDetailStatus"
+              />
             </div>
 
             <div class="detail-bar-right">
@@ -463,7 +457,12 @@ watch(
           </div>
 
           <div class="host-detail-grid" data-testid="custom-host-details">
-            <div v-if="filteredHostDetails.length === 0" class="empty-mini">当前状态下无宿主记录</div>
+            <BioEmptyState
+              v-if="filteredHostDetails.length === 0"
+              title="当前状态下无宿主记录"
+              :compact="true"
+              icon="search"
+            />
             <div
               v-for="h in filteredHostDetails"
               :key="h.host_name"

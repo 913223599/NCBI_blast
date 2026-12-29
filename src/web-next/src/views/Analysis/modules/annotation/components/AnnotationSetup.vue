@@ -10,6 +10,7 @@ import { apiGet } from '../../../../../bridge/electron-bridge'
 import UnifiedBioInput from '../../../../../components/bio/UnifiedBioInput.vue'
 import SearchableSampleSelect from '../../../../../components/common/SearchableSampleSelect.vue'
 import type { SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
+import { BioCard } from '../../../../../components/ui'
 import { useAppStore } from '../../../../../stores/app'
 import { useStrainStore } from '../../../../../stores/strain'
 import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
@@ -86,7 +87,6 @@ const assemblyHistory = ref<AssemblyHistoryItem[]>([])
 const selectedAssemblyTask = ref<string>('')
 const selectedSampleId = ref<string>('')
 const isAssemblyLoading = ref<boolean>(false)
-const showAdvanced = ref<boolean>(false)
 
 function getWorkflowBusSafe() {
   return getActivePinia() ? useWorkflowBusStore() : null
@@ -501,24 +501,15 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 4. 高级参数抽屉 -->
+    <!-- 4. 高级参数折叠卡片 -->
     <div class="advanced-section">
-      <button type="button" class="toggle-advanced-btn" @click="showAdvanced = !showAdvanced">
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          :style="{ transform: showAdvanced ? 'rotate(90deg)' : 'none', transition: 'transform 0.2s' }"
-        >
-          <polyline points="9 18 15 12 9 6" />
-        </svg>
-        高级参数 (密码子表 / 最小长度 / 流程开关)
-      </button>
-
-      <div v-show="showAdvanced" class="advanced-body">
+      <BioCard
+        title="高级参数"
+        subtitle="密码子表 / 最小长度 / 流程开关"
+        collapsible
+        default-collapsed
+        toggle-class="toggle-advanced-btn"
+      >
         <div class="params-grid">
           <div class="form-group">
             <label>遗传密码子表 (Genetic Code)</label>
@@ -573,7 +564,7 @@ onMounted(() => {
             </label>
           </div>
         </div>
-      </div>
+      </BioCard>
     </div>
 
     <!-- 5. 操作触发按钮 -->

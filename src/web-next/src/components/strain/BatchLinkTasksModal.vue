@@ -15,7 +15,7 @@ import { useAppStore } from '../../stores/app'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import SearchableSampleSelect from '../common/SearchableSampleSelect.vue'
 import type { SampleOption } from '../common/SearchableSampleSelect.vue'
-import { BioDialog, BioEmptyState } from '../ui'
+import { BioDialog, BioEmptyState, BioTabs, type BioTabItem } from '../ui'
 import {
   formatAnalysisModuleLabel,
   resolveRecordOriginalCode,
@@ -116,6 +116,17 @@ const filteredTasks = computed<LinkableGenomicTask[]>(() => {
 })
 
 const unlinkedCount = computed(() => tasks.value.filter((t) => t.linked_sample_ids.length === 0).length)
+
+const linkStateTabs = computed<BioTabItem[]>(() => [
+  { value: 'unlinked', label: '未关联', count: unlinkedCount.value },
+  { value: 'all', label: '全部任务', count: tasks.value.length },
+])
+
+function onSelectLinkState(val: string): void {
+  if (val === 'unlinked' || val === 'all') {
+    linkStateFilter.value = val
+  }
+}
 
 async function loadData(): Promise<void> {
   loading.value = true
@@ -285,24 +296,14 @@ onMounted(() => {
 
         <!-- 2. 全量任务筛选与逐条快配 -->
         <div class="filter-bar">
-          <div class="filter-tabs">
-            <button
-              type="button"
-              class="ft-btn"
-              :class="{ active: linkStateFilter === 'unlinked' }"
-              @click="linkStateFilter = 'unlinked'"
-            >
-              未关联 ({{ unlinkedCount }})
-            </button>
-            <button
-              type="button"
-              class="ft-btn"
-              :class="{ active: linkStateFilter === 'all' }"
-              @click="linkStateFilter = 'all'"
-            >
-              全部任务 ({{ tasks.length }})
-            </button>
-          </div>
+          <BioTabs
+            :model-value="linkStateFilter"
+            :items="linkStateTabs"
+            variant="pill"
+            size="sm"
+            aria-label="关联状态筛选"
+            @update:model-value="onSelectLinkState"
+          />
 
           <select v-model="moduleFilter" class="wb-select select-mod">
             <option value="all">全部模块</option>
@@ -320,7 +321,12 @@ onMounted(() => {
           />
         </div>
 
-        <div v-if="loading" class="empty-state">正在读取已完成的生信分析任务...</div>
+        <BioEmptyState
+          v-if="loading"
+          title="正在读取已完成的生信分析任务..."
+          :compact="true"
+          icon="loader"
+        />
         <BioEmptyState
           v-else-if="filteredTasks.length === 0"
           :title="linkStateFilter === 'unlinked' ? '所有已完成生信任务均已关联样本' : '暂无符合条件的已完成生信任务'"

@@ -14,6 +14,7 @@ import { shouldSubmitOnEnter } from '../../../../utils/ime'
 import BatchSampleSelector, { type BatchSampleItem } from './components/BatchSampleSelector.vue'
 import PanGenomicsHistoryPanel from './components/PanGenomicsHistoryPanel.vue'
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
+import { BioAlertBanner, BioEmptyState, BioTabs, type BioTabItem } from '../../../../components/ui'
 import { useAppStore } from '../../../../stores/app'
 import { useWorkflowBusStore, type ArtifactInput } from '../../../../stores/workflowBus'
 import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder'
@@ -50,6 +51,13 @@ const trackedStrainSampleIds = ref<string[]>([])
 const taskNameInput = ref('')
 const identityThreshold = ref<number>(0.5)
 const activeWorkspace = ref<string>('population')
+
+const workspaceTabs: BioTabItem[] = [
+  { value: 'population', label: 'Q1 群体演化与同源矩阵 (Population)' },
+  { value: 'pangenome', label: 'Q2 基因组去冗余与代表株优选 (De-redundancy)' },
+  { value: 'genome', label: 'Q3 基因组空间共线性 (Synteny)' },
+  { value: 'biological', label: 'Q4 生物学特性与综合评估 (Interpretation)' },
+]
 
 // 计算分析结果与全局对比聚焦对
 const analysisResult = ref<PanGenomicsAnalysisResult | null>(null)
@@ -631,9 +639,7 @@ onActivated(() => {
         </div>
 
         <!-- 报错提示 -->
-        <div class="error-banner" v-if="errorMessage">
-          {{ errorMessage }}
-        </div>
+        <BioAlertBanner v-if="errorMessage" tone="error" :message="errorMessage" />
       </div>
 
       <!-- 当前查阅的历史记录元信息条 -->
@@ -709,38 +715,12 @@ onActivated(() => {
       <div class="results-workspace" v-if="analysisResult">
         <div class="workspaces-nav-bar">
           <div class="workspaces-list">
-            <button
-              type="button"
-              :class="['ws-tab-btn', { active: activeWorkspace === 'population' }]"
-              @click="activeWorkspace = 'population'"
-            >
-              <span class="step-num">Q1</span>
-              <span class="ws-name">群体演化与同源矩阵 (Population)</span>
-            </button>
-            <button
-              type="button"
-              :class="['ws-tab-btn', { active: activeWorkspace === 'pangenome' }]"
-              @click="activeWorkspace = 'pangenome'"
-            >
-              <span class="step-num">Q2</span>
-              <span class="ws-name">基因组去冗余与代表株优选 (De-redundancy)</span>
-            </button>
-            <button
-              type="button"
-              :class="['ws-tab-btn', { active: activeWorkspace === 'genome' }]"
-              @click="activeWorkspace = 'genome'"
-            >
-              <span class="step-num">Q3</span>
-              <span class="ws-name">基因组空间共线性 (Synteny)</span>
-            </button>
-            <button
-              type="button"
-              :class="['ws-tab-btn', { active: activeWorkspace === 'biological' }]"
-              @click="activeWorkspace = 'biological'"
-            >
-              <span class="step-num">Q4</span>
-              <span class="ws-name">生物学特性与综合评估 (Interpretation)</span>
-            </button>
+            <BioTabs
+              v-model="activeWorkspace"
+              :items="workspaceTabs"
+              variant="underline"
+              aria-label="比较基因组学工作区切换"
+            />
           </div>
 
           <div class="nav-right-actions">
@@ -840,26 +820,22 @@ onActivated(() => {
 
       <!-- 初始待运行占位提示 -->
       <div class="init-placeholder-card" v-else>
-        <div class="ph-icon">
-          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="1.5" aria-hidden="true">
-            <circle cx="12" cy="12" r="10" />
-            <line x1="2" y1="12" x2="22" y2="12" />
-            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-          </svg>
-        </div>
-        <h3>请选择 2 个及以上噬菌体样本，启动比较基因组学分析</h3>
-        <p v-if="latestCompletedTask">
-          也可以直接查阅左侧历史记录，或打开最近一次保存的分析结果。
-        </p>
-        <button
-          v-if="latestCompletedTask"
-          type="button"
-          class="btn-open-latest"
-          data-testid="pan-open-latest-history-btn"
-          @click="handleOpenLatestHistory"
+        <BioEmptyState
+          title="请选择 2 个及以上噬菌体样本，启动比较基因组学分析"
+          :description="latestCompletedTask ? '也可以直接查阅左侧历史记录，或打开最近一次保存的分析结果。' : undefined"
+          icon="search"
         >
-          打开最近一次结果：{{ latestCompletedTask.task_name }}
-        </button>
+          <template v-if="latestCompletedTask" #actions>
+            <button
+              type="button"
+              class="btn-open-latest"
+              data-testid="pan-open-latest-history-btn"
+              @click="handleOpenLatestHistory"
+            >
+              打开最近一次结果：{{ latestCompletedTask.task_name }}
+            </button>
+          </template>
+        </BioEmptyState>
       </div>
     </div>
   </div>

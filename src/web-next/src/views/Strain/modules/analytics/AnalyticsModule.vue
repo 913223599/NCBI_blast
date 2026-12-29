@@ -11,6 +11,7 @@ import type {
 } from '../../../../bridge/domains/biobankMatching'
 import StatisticsPanel from '../../../../components/strain/StatisticsPanel.vue'
 import SpeciesGenusFilter from '../../../../components/strain/SpeciesGenusFilter.vue'
+import { BioAlertBanner, BioEmptyState, BioMetricStrip, type BioMetricItem } from '../../../../components/ui'
 import { buildSpeciesGroups, encodeSpeciesFilter } from '../../../../utils/hostSpeciesGroups'
 
 const emit = defineEmits<{
@@ -68,6 +69,37 @@ const coveredHosts = computed(
   () => coverage.value?.covered_hosts_count ?? coverage.value?.total_covered ?? 0
 )
 const coveragePct = computed(() => coverage.value?.coverage_pct ?? 0)
+
+const analyticsMetricItems = computed<BioMetricItem[]>(() => [
+  {
+    key: 'seq_phages',
+    label: '已测序噬菌体数',
+    value: sequencedPhages.value,
+    sub: `在谱噬菌体共 ${totalPhages.value} 株`,
+    tone: 'blue',
+  },
+  {
+    key: 'seq_hosts',
+    label: '已测序宿主数',
+    value: sequencedHosts.value,
+    sub: `在谱宿主共 ${totalHosts.value} 株`,
+    tone: 'green',
+  },
+  {
+    key: 'pos_rate',
+    label: '阳性配型率',
+    value: `${positiveRatePct.value}%`,
+    sub: `阳性 ${positiveAssays.value} / 共 ${totalAssays.value} 条测定`,
+    tone: 'teal',
+  },
+  {
+    key: 'covered',
+    label: '覆盖宿主数',
+    value: coveredHosts.value,
+    sub: `${selectedSpecies.value.length ? `${selectedSpecies.value.join('、')} 覆盖率` : '宿主谱总覆盖率'} ${coveragePct.value}%`,
+    tone: 'purple',
+  },
+])
 
 async function loadMatchingOverview(): Promise<void> {
   if (loading.value) return
@@ -178,59 +210,29 @@ onActivated(() => {
         正在加载配型与测序统计...
       </div>
 
-      <div v-else-if="loadError" class="overview-state error-state">
-        <span>{{ loadError }}</span>
-      </div>
+      <BioAlertBanner v-else-if="loadError" tone="error" :message="loadError" compact />
 
-      <div
+      <BioEmptyState
         v-else-if="!hasMatchingData"
-        class="wb-surface-muted empty-matching-state"
+        title="暂无配型记录"
+        description="录入点滴法、EOP 或 OD600 裂解曲线后，此处将自动展示已测序噬菌体/宿主数、阳性配型率与宿主覆盖度。"
+        icon="inbox"
         data-testid="analytics-matching-empty"
       >
-        <div class="empty-copy">
-          <strong>暂无配型记录</strong>
-          <p>
-            录入点滴法、EOP 或 OD600 裂解曲线后，此处将自动展示已测序噬菌体/宿主数、阳性配型率与宿主覆盖度。
-          </p>
-        </div>
-        <button
-          type="button"
-          class="wb-btn-primary"
-          data-testid="go-matching-btn"
-          @click="emit('open-matching')"
-        >
-          前往菌株-噬菌体配型谱
-        </button>
-      </div>
+        <template #actions>
+          <button
+            type="button"
+            class="wb-btn-primary"
+            data-testid="go-matching-btn"
+            @click="emit('open-matching')"
+          >
+            前往菌株-噬菌体配型谱
+          </button>
+        </template>
+      </BioEmptyState>
 
       <div v-else class="overview-content">
-        <div class="wb-kpi-grid">
-          <div class="wb-kpi-card primary">
-            <div class="kpi-label">已测序噬菌体数</div>
-            <div class="kpi-value">{{ sequencedPhages }}</div>
-            <div class="kpi-sub">在谱噬菌体共 {{ totalPhages }} 株</div>
-          </div>
-
-          <div class="wb-kpi-card success">
-            <div class="kpi-label">已测序宿主数</div>
-            <div class="kpi-value">{{ sequencedHosts }}</div>
-            <div class="kpi-sub">在谱宿主共 {{ totalHosts }} 株</div>
-          </div>
-
-          <div class="wb-kpi-card">
-            <div class="kpi-label">阳性配型率</div>
-            <div class="kpi-value">{{ positiveRatePct }}%</div>
-            <div class="kpi-sub">阳性 {{ positiveAssays }} / 共 {{ totalAssays }} 条测定</div>
-          </div>
-
-          <div class="wb-kpi-card">
-            <div class="kpi-label">覆盖宿主数</div>
-            <div class="kpi-value">{{ coveredHosts }}</div>
-            <div class="kpi-sub">
-              {{ selectedSpecies.length ? `${selectedSpecies.join('、')} 覆盖率` : '宿主谱总覆盖率' }} {{ coveragePct }}%
-            </div>
-          </div>
-        </div>
+        <BioMetricStrip :items="analyticsMetricItems" :columns="4" />
 
         <div
           v-if="speciesBreakdown.length > 0"

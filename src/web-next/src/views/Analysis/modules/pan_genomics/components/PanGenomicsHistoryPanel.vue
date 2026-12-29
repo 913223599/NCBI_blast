@@ -4,7 +4,7 @@
  * 支持搜索、状态筛选、时间排序、结果查阅、重命名、载入配置、取消及删除清理。
  */
 import { computed, ref } from 'vue'
-import { BioEmptyState, BioStatusBadge } from '../../../../../components/ui'
+import { BioEmptyState, BioStatusBadge, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import {
   formatDisplayTime,
   sortAnnotationTasks,
@@ -64,6 +64,17 @@ function toggleSortOrder(): void {
 const completedCount = computed(() =>
   props.tasks.filter((item) => item.status === 'completed').length
 )
+
+const historyStatusTabs = computed<BioTabItem[]>(() => [
+  { value: 'all', label: '全部', count: props.tasks.length, testId: 'pan-history-filter-all' },
+  { value: 'completed', label: '已完成', count: completedCount.value, testId: 'pan-history-filter-completed' },
+])
+
+function onSelectHistoryStatus(val: string): void {
+  if (val === 'all' || val === 'completed') {
+    statusFilter.value = val
+  }
+}
 
 const filteredTasks = computed<PanGenomicsHistoryItem[]>(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -209,28 +220,14 @@ function formatSamplePreview(item: PanGenomicsHistoryItem): string {
       </div>
 
       <div class="ph-filter-row">
-        <div class="ph-filter-tabs" role="group" aria-label="记录状态筛选">
-          <button
-            type="button"
-            class="ph-filter-tab"
-            :class="{ active: statusFilter === 'all' }"
-            data-testid="pan-history-filter-all"
-            :aria-pressed="statusFilter === 'all'"
-            @click="statusFilter = 'all'"
-          >
-            全部 ({{ tasks.length }})
-          </button>
-          <button
-            type="button"
-            class="ph-filter-tab"
-            :class="{ active: statusFilter === 'completed' }"
-            data-testid="pan-history-filter-completed"
-            :aria-pressed="statusFilter === 'completed'"
-            @click="statusFilter = 'completed'"
-          >
-            已完成 ({{ completedCount }})
-          </button>
-        </div>
+        <BioTabs
+          :model-value="statusFilter"
+          :items="historyStatusTabs"
+          variant="pill"
+          size="sm"
+          aria-label="记录状态筛选"
+          @update:model-value="onSelectHistoryStatus"
+        />
 
         <button
           type="button"
