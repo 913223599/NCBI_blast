@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 109 份文档，含发布清单与 108 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 110 份文档，含发布清单与 109 份分类子文档）。
 
 ## 目录结构
 
@@ -124,6 +124,7 @@ docs/
 - [records/engineering/ai_gateway_migration_and_sangon_fix_record.md](records/engineering/ai_gateway_migration_and_sangon_fix_record.md) — 统一 AI 网关迁移（替代独立 C# WebView2 桥接）与生工 16S 向检测报告流转 400 修复研发留档
 - [records/engineering/automation_detection_report_and_sangon_fixes_record.md](records/engineering/automation_detection_report_and_sangon_fixes_record.md) — 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.163：旧项目自愈、6×6 cm 裁切旋转选样、生工明细同步、网页版/LLM AI 全链路、协同审校修复、无菌落样本联动与提示词反口语化重构）
 - [records/engineering/spades_v4_3_integration_and_updater_record.md](records/engineering/spades_v4_3_integration_and_updater_record.md) — SPAdes v4.3.0 拼接引擎全栈整合（NGCS/SPAdes 引擎切换、`--frugal` 等 4.3 参数、WSL 沙盒与产物规范化）与软件更新跟踪升级研发留档
+- [records/engineering/ngcs_wave17_vntr_contracted_graph_and_brush_report.md](records/engineering/ngcs_wave17_vntr_contracted_graph_and_brush_report.md) — NGCS Wave 17 串联自环连通性解耦、收缩图含短环复合重复与封闭单进单出含环集群最大似然解离、环体喉道多拷贝判定、M/D/∞ 高 k 净收益门控及短毛刺阻塞根治验收报告（105/105 C++ 单测绿灯，`aer_1` 桌面端质控与原始版严格 0-N 均达 `N50 986.2k` / `max 1.82M` 反超 SPAdes 含 N 支架，`aer_6` `N50 263.8k->335.8k`，`ecoli_k12_pe100` `Contigs 197->187` / `NGA50 40.2k->44.5k`）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

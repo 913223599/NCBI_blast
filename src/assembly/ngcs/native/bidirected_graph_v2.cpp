@@ -423,6 +423,8 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
         if (!((dl == 0 && dr > 0) || (dr == 0 && dl > 0))) continue;
 
         double max_sib_cov = 0.0;
+        double max_sib_kmers = 0.0;
+        size_t max_sib_len = 0u;
         double max_anchor_cov = 0.0;
         size_t max_anchor_len = 0u;
         bool has_sibling = false;
@@ -438,7 +440,11 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
                 for (const auto& sib : ins(tgt)) {
                     if (sib.u == u || !nodes[sib.u].active) continue;
                     has_sibling = true;
+                    const size_t sl = nodes[sib.u].seq.size();
                     if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
+                    if (sl > max_sib_len) max_sib_len = sl;
+                    const double skm = static_cast<double>(sl > static_cast<size_t>(overlap) ? (sl - static_cast<size_t>(overlap)) : 1u) * nodes[sib.u].cov;
+                    if (skm > max_sib_kmers) max_sib_kmers = skm;
                     if (sib_is_strong(sib, sib.rc(), u_len)) has_strong_sib = true;
                     if (nodes[sib.u].is_circular || out_deg(sib.rc()) > 0) has_non_de_sib = true;
                 }
@@ -452,7 +458,11 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
                 for (const auto& sib : outs(src)) {
                     if (sib.u == u || !nodes[sib.u].active) continue;
                     has_sibling = true;
+                    const size_t sl = nodes[sib.u].seq.size();
                     if (nodes[sib.u].cov > max_sib_cov) max_sib_cov = nodes[sib.u].cov;
+                    if (sl > max_sib_len) max_sib_len = sl;
+                    const double skm = static_cast<double>(sl > static_cast<size_t>(overlap) ? (sl - static_cast<size_t>(overlap)) : 1u) * nodes[sib.u].cov;
+                    if (skm > max_sib_kmers) max_sib_kmers = skm;
                     if (sib_is_strong(sib, sib, u_len)) has_strong_sib = true;
                     if (nodes[sib.u].is_circular || out_deg(sib) > 0) has_non_de_sib = true;
                 }
@@ -504,7 +514,21 @@ size_t BidirectedUnitigGraph::clip_tips(const std::string& mode, double eff_read
                 max_anchor_cov > 0.0 &&
                 c < 0.65 * max_anchor_cov
             );
-            should_clip = (is_err_tip || is_short_dom_tip || is_short_blind_end || is_low_ratio_tip) && !matches_real_comp;
+            // Wave 17.4a: Ultra-short (<=15 bp net) systematic-error dead-end spur hanging off a
+            // verified non-repeat single-copy anchor alongside a vastly longer sibling trunk.
+            const double u_kmers = static_cast<double>(u_len > static_cast<size_t>(overlap) ? (u_len - static_cast<size_t>(overlap)) : 1u) * c;
+            bool is_ultrashort_syserr_spur = (
+                !anchor_is_repeat &&
+                !sib_is_repeat &&
+                u_len <= static_cast<size_t>(k + 14) &&
+                max_anchor_len >= static_cast<size_t>(4 * k) &&
+                max_sib_len >= std::max<size_t>(static_cast<size_t>(4 * k), 300u) &&
+                (has_non_de_sib || max_sib_len >= static_cast<size_t>(6 * k)) &&
+                max_anchor_cov > 0.0 &&
+                c <= 2.0 * max_anchor_cov &&
+                u_kmers * 100.0 <= max_sib_kmers
+            );
+            should_clip = (is_err_tip || is_short_dom_tip || is_short_blind_end || is_low_ratio_tip || is_ultrashort_syserr_spur) && !matches_real_comp;
         } else {
             bool is_err_tip = (c <= 1.2);
             bool is_low_ratio_tip = (ref_cov > 0.0 && c < tip_ratio * ref_cov);

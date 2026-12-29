@@ -107,6 +107,31 @@ inline bool has_bilateral_pe_conflict(
     return (o_max >= 3u && o_max >= 2u * m_tot) || (m1 == 0u && o1 >= 3u) || (m2 == 0u && o2 >= 3u);
 }
 
+// Wave 17.4b: Detect a dead-end short-tip brush where every outgoing edge of a long trunk endpoint
+// terminates immediately in a short closed dead-end tip (len < 2*k, in_deg == 1, out_deg == 0).
+inline bool is_short_tip_brush(const BidirectedUnitigGraph& g, OrientNode ep) {
+    const auto& nx_list = g.outs(ep);
+    if (nx_list.size() < 2u) return false;
+    const size_t brush_len_cap = static_cast<size_t>(std::max(2 * g.k, 150));
+    for (const auto& nx : nx_list) {
+        if (nx.u == ep.u || nx.u >= g.nodes.size()) return false;
+        const auto& nd = g.nodes[nx.u];
+        if (!nd.active || nd.is_circular || nd.seq.size() >= brush_len_cap) return false;
+        if (g.out_deg(nx) != 0 || g.in_deg(nx) != 1) return false;
+    }
+    return true;
+}
+
+inline void deactivate_short_tip_brush(BidirectedUnitigGraph& g, OrientNode ep, uint32_t protect_u) {
+    if (!is_short_tip_brush(g, ep)) return;
+    auto nx_copy = g.outs(ep);
+    for (const auto& nx : nx_copy) {
+        if (nx.u != ep.u && nx.u != protect_u && nx.u < g.nodes.size() && g.nodes[nx.u].active) {
+            g.deactivate_node(nx.u);
+        }
+    }
+}
+
 } // namespace
 
 size_t DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
@@ -141,6 +166,12 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
             if (g.out_deg(ep) == 0) {
                 dead_ends.push_back(ep);
                 dead_node_mask[u] = 1u;
+            } else if (!is_meta && is_short_tip_brush(g, ep)) {
+                dead_ends.push_back(ep);
+                dead_node_mask[u] = 1u;
+                for (const auto& tip : g.outs(ep)) {
+                    if (tip.u < dead_node_mask.size()) dead_node_mask[tip.u] = 1u;
+                }
             }
         }
     }
@@ -415,13 +446,17 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
             const size_t slot = static_cast<size_t>(s);
             if (slot < rps.mappings.size() && rps.is_mapped(slot)) {
                 const auto& m = rps.mappings[slot];
-                const bool near_dead_end = (
-                    m.path_len == 1u &&
-                    m.path_off < rps.path_pool.size() &&
-                    rps.path_pool[m.path_off].u < dead_node_mask.size() &&
-                    dead_node_mask[rps.path_pool[m.path_off].u] != 0u &&
-                    (m.start_off <= END_WIN || m.end_off <= END_WIN)
-                );
+                bool near_dead_end = false;
+                if (m.path_len == 1u && m.path_off < rps.path_pool.size()) {
+                    const uint32_t u0 = rps.path_pool[m.path_off].u;
+                    near_dead_end = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u &&
+                                     (m.start_off <= END_WIN || m.end_off <= END_WIN));
+                } else if (m.path_len == 2u && static_cast<size_t>(m.path_off) + 1u < rps.path_pool.size()) {
+                    const uint32_t u0 = rps.path_pool[m.path_off].u;
+                    const uint32_t u1 = rps.path_pool[m.path_off + 1u].u;
+                    near_dead_end = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u) ||
+                                    (u1 < dead_node_mask.size() && dead_node_mask[u1] != 0u);
+                }
                 if (!near_dead_end) continue;
             }
             pool->decode_slot_into(slot, buf);
@@ -436,16 +471,19 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
                 const size_t p = static_cast<size_t>(pi);
                 const uint32_t midx = merged_pool->pair_to_merged[p];
                 if (midx == UINT32_MAX || static_cast<size_t>(midx) >= merged_pool->size()) continue;
-                if (p < rps.merged_mappings.size() &&
-                    rps.has_merged_pair(p) &&
-                    rps.merged_mappings[p].path_len == 1u) {
+                if (p < rps.merged_mappings.size() && rps.has_merged_pair(p)) {
                     const auto& mm = rps.merged_mappings[p];
-                    const bool near_dead_end = (
-                        mm.path_off < rps.merged_path_pool.size() &&
-                        rps.merged_path_pool[mm.path_off].u < dead_node_mask.size() &&
-                        dead_node_mask[rps.merged_path_pool[mm.path_off].u] != 0u &&
-                        (mm.start_off <= END_WIN || mm.end_off <= END_WIN)
-                    );
+                    bool near_dead_end = false;
+                    if (mm.path_len == 1u && mm.path_off < rps.merged_path_pool.size()) {
+                        const uint32_t u0 = rps.merged_path_pool[mm.path_off].u;
+                        near_dead_end = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u &&
+                                         (mm.start_off <= END_WIN || mm.end_off <= END_WIN));
+                    } else if (mm.path_len == 2u && static_cast<size_t>(mm.path_off) + 1u < rps.merged_path_pool.size()) {
+                        const uint32_t u0 = rps.merged_path_pool[mm.path_off].u;
+                        const uint32_t u1 = rps.merged_path_pool[mm.path_off + 1u].u;
+                        near_dead_end = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u) ||
+                                        (u1 < dead_node_mask.size() && dead_node_mask[u1] != 0u);
+                    }
                     if (!near_dead_end) continue;
                 }
                 merged_pool->decode_into(midx, buf);
@@ -652,6 +690,8 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
         }
 
         if (ep1.u == ep2.u) {
+            deactivate_short_tip_brush(g, ep1, ep1.u);
+            deactivate_short_tip_brush(g, ep2, ep1.u);
             if (eff_gap >= 0) {
                 if (s1.size() <= trim1 + trim2) continue;
                 g.nodes[ep1.u].seq = s1.substr(trim2, s1.size() - trim1 - trim2) + mid_seq;
@@ -668,6 +708,10 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
             bridged++;
             continue;
         }
+
+        // Clean any dead-end short-tip brushes hanging off bridged ends before rewiring
+        deactivate_short_tip_brush(g, ep1, ep2.u);
+        deactivate_short_tip_brush(g, ep2, ep1.u);
 
         std::vector<OrientNode> preds;
         for (const auto& r_in : g.outs(ep1.rc())) {
@@ -964,7 +1008,7 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
     constexpr uint64_t SEED_DUP = UINT64_MAX;
     const int n_threads = std::max(1, threads);
 
-    // 1. Collect active non-circular dead ends sorted deterministically
+    // 1. Collect active non-circular effective dead ends (bare dead ends + isolate short-tip brushes)
     std::vector<OrientNode> dead_ends;
     std::vector<uint8_t> dead_node_mask(g.nodes.size(), 0u);
     for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
@@ -975,6 +1019,12 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
             if (g.out_deg(ep) == 0) {
                 dead_ends.push_back(ep);
                 dead_node_mask[u] = 1u;
+            } else if (!is_meta && is_short_tip_brush(g, ep)) {
+                dead_ends.push_back(ep);
+                dead_node_mask[u] = 1u;
+                for (const auto& tip : g.outs(ep)) {
+                    if (tip.u < dead_node_mask.size()) dead_node_mask[tip.u] = 1u;
+                }
             }
         }
     }
@@ -1189,13 +1239,17 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
             const size_t slot = static_cast<size_t>(s);
             if (slot < rps.mappings.size() && rps.is_mapped(slot)) {
                 const auto& m = rps.mappings[slot];
-                const bool near_de = (
-                    m.path_len == 1u &&
-                    m.path_off < rps.path_pool.size() &&
-                    rps.path_pool[m.path_off].u < dead_node_mask.size() &&
-                    dead_node_mask[rps.path_pool[m.path_off].u] != 0u &&
-                    (m.start_off <= END_WIN || m.end_off <= END_WIN)
-                );
+                bool near_de = false;
+                if (m.path_len == 1u && m.path_off < rps.path_pool.size()) {
+                    const uint32_t u0 = rps.path_pool[m.path_off].u;
+                    near_de = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u &&
+                               (m.start_off <= END_WIN || m.end_off <= END_WIN));
+                } else if (m.path_len == 2u && static_cast<size_t>(m.path_off) + 1u < rps.path_pool.size()) {
+                    const uint32_t u0 = rps.path_pool[m.path_off].u;
+                    const uint32_t u1 = rps.path_pool[m.path_off + 1u].u;
+                    near_de = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u) ||
+                              (u1 < dead_node_mask.size() && dead_node_mask[u1] != 0u);
+                }
                 if (!near_de) continue;
             }
             pool->decode_slot_into(slot, buf);
@@ -1209,16 +1263,19 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
                 const uint32_t midx = merged_pool->pair_to_merged[p];
                 if (midx == UINT32_MAX || static_cast<size_t>(midx) >= merged_pool->size()) continue;
                 if (merged_pool->is_periodic_or_indel(midx)) continue;
-                if (p < rps.merged_mappings.size() &&
-                    rps.has_merged_pair(p) &&
-                    rps.merged_mappings[p].path_len == 1u) {
+                if (p < rps.merged_mappings.size() && rps.has_merged_pair(p)) {
                     const auto& mm = rps.merged_mappings[p];
-                    const bool near_de = (
-                        mm.path_off < rps.merged_path_pool.size() &&
-                        rps.merged_path_pool[mm.path_off].u < dead_node_mask.size() &&
-                        dead_node_mask[rps.merged_path_pool[mm.path_off].u] != 0u &&
-                        (mm.start_off <= END_WIN || mm.end_off <= END_WIN)
-                    );
+                    bool near_de = false;
+                    if (mm.path_len == 1u && mm.path_off < rps.merged_path_pool.size()) {
+                        const uint32_t u0 = rps.merged_path_pool[mm.path_off].u;
+                        near_de = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u &&
+                                   (mm.start_off <= END_WIN || mm.end_off <= END_WIN));
+                    } else if (mm.path_len == 2u && static_cast<size_t>(mm.path_off) + 1u < rps.merged_path_pool.size()) {
+                        const uint32_t u0 = rps.merged_path_pool[mm.path_off].u;
+                        const uint32_t u1 = rps.merged_path_pool[mm.path_off + 1u].u;
+                        near_de = (u0 < dead_node_mask.size() && dead_node_mask[u0] != 0u) ||
+                                  (u1 < dead_node_mask.size() && dead_node_mask[u1] != 0u);
+                    }
                     if (!near_de) continue;
                 }
                 merged_pool->decode_into(midx, buf);
@@ -1419,8 +1476,8 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
                 const size_t off2 = static_cast<size_t>((*ap) & 0xFFFFULL);
                 if (cand_i2 != i && off2 <= MAX_BACK) {
                     const std::string& ent2 = ep_entries[cand_i2];
-                    // Confirm next 5 bp match ep2.rc() or stop cleanly if at entry end
-                    const size_t check_n = std::min<size_t>(5u, ent2.size() > off2 + static_cast<size_t>(KL) ? (ent2.size() - off2 - static_cast<size_t>(KL)) : 0u);
+                    // Confirm next 2 bp match ep2.rc() (full path validation happens in joint Dijkstra)
+                    const size_t check_n = std::min<size_t>(2u, ent2.size() > off2 + static_cast<size_t>(KL) ? (ent2.size() - off2 - static_cast<size_t>(KL)) : 0u);
                     uint64_t probe = cur;
                     bool ok5 = true;
                     for (size_t ci = 0; ci < check_n; ++ci) {
@@ -1917,6 +1974,8 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
         }
 
         if (ep1.u == ep2.u) {
+            deactivate_short_tip_brush(g, ep1, ep1.u);
+            deactivate_short_tip_brush(g, ep2, ep1.u);
             if (eff_gap >= 0) {
                 if (s1.size() <= back1 + back2) continue;
                 g.nodes[ep1.u].seq = s1.substr(back2, s1.size() - back1 - back2) + walk.substr(0u, static_cast<size_t>(eff_gap));
@@ -1927,6 +1986,8 @@ size_t DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
             }
             g.nodes[ep1.u].is_circular = true;
         } else {
+            deactivate_short_tip_brush(g, ep1, ep2.u);
+            deactivate_short_tip_brush(g, ep2, ep1.u);
             OrientNode dst2 = ep2.rc();
             std::vector<OrientNode> preds;
             for (const auto& r_in : g.outs(ep1.rc())) {

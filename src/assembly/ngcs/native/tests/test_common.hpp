@@ -389,6 +389,11 @@ void test_wave16_high_q_restore_and_polisher();
 void test_wave16_next_k_resolvable_branch_gate();
 void test_wave16_merged_pool_hist_refresh_and_mercy();
 void test_wave16_deterministic_deadend_order();
+void test_wave17_short_period_tandem_self_loop_decoupling();
+void test_wave17_high_k_lw_net_gain_gate();
+void test_wave17_contracted_cyclic_cluster_resolver();
+void test_wave17_short_tip_mass_and_brush_deadend_bridging();
+void test_wave17_closed_1in_1out_cyclic_cluster_ml();
 
 } // namespace ngcs_test
 

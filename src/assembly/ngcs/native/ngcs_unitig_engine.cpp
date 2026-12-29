@@ -895,13 +895,16 @@ int main(int argc, char** argv) {
             );
             bool stop_here = beyond_raw
                 ? !nk.ok
-                : (nk.lambda_eff < static_cast<double>(c_min));
+                : (!nk.raw_ladder_net_gain_ok || nk.lambda_eff < static_cast<double>(c_min));
             if (stop_here) {
                 std::cout << "[Stage] Stopping k-ladder before k=" << k
                           << " (lambda_eff=" << std::fixed << std::setprecision(2)
                           << nk.lambda_eff << ", lambda_merged=" << nk.lambda_merged
                           << ", lambda_unmerged=" << nk.lambda_unmerged
-                          << ", E_gaps=" << nk.expected_gaps << ", c_min=" << c_min << ")\n" << std::flush;
+                          << ", E_gaps=" << nk.expected_gaps
+                          << ", E_gap_clusters=" << nk.expected_gap_clusters
+                          << ", res_k_br=" << nk.resolvable_k_branches
+                          << ", c_min=" << c_min << ")\n" << std::flush;
                 final_graph = std::move(prev_graph);
                 final_graph.clean_short_isolated_noise(mode);
                 last_executed_k = prev_k;
@@ -1137,9 +1140,12 @@ int main(int argc, char** argv) {
         }
 
         // Pre-phasing low-depth error micro-bubble cleanup clears noise before haplotype phasing
+        size_t pre_sb_total = 0u;
+        size_t post_sb_total = 0u;
         {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t pre_sb = final_graph.pop_superbubbles(mode, /*post_pe=*/false, rstats.mean_len);
+            pre_sb_total = pre_sb;
             if (pre_sb > 0u) {
                 final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, final_eff_tip_read_len);
                 rps.incremental_rebuild(
@@ -1169,6 +1175,7 @@ int main(int argc, char** argv) {
         {
             GraphSnapshot snap = GraphSnapshot::capture(final_graph);
             size_t sb_popped = final_graph.pop_superbubbles(mode, /*post_pe=*/true, rstats.mean_len);
+            post_sb_total = sb_popped;
             if (sb_popped > 0u) {
                 final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, rstats.mean_len);
                 rps.incremental_rebuild(
@@ -1188,6 +1195,50 @@ int main(int argc, char** argv) {
                     );
                     final_ins = rps.ins;
                 }
+            }
+        }
+
+        // Wave 17.4c: Post-bubble / post-phasing dead-end closure pass closes newly exposed dead ends
+        if (pre_sb_total > 0u || phased_bubble_sites > 0u || post_sb_total > 0u) {
+            GraphSnapshot snap_sp = GraphSnapshot::capture(final_graph);
+            size_t post_sp = DeadEndLocalAssembler::bridge_dead_ends_by_spanning_reads(
+                final_graph, rps, pool.loaded ? &pool : nullptr, active_merged_ptr, threads, mode
+            );
+            if (post_sp > 0u) {
+                deadend_bridges += post_sp;
+                final_graph.contract_linear_paths();
+                final_graph.clip_tips(mode, final_eff_tip_read_len);
+                final_graph.contract_linear_paths();
+                rps.incremental_rebuild(
+                    final_graph, snap_sp, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
+                final_ins = rps.ins;
+            }
+            GraphSnapshot snap_lg = GraphSnapshot::capture(final_graph);
+            size_t post_lg = DeadEndLocalAssembler::bridge_dead_ends_by_local_read_graph(
+                final_graph, rps, pool.loaded ? &pool : nullptr, active_merged_ptr, threads, mode
+            );
+            if (post_lg > 0u) {
+                deadend_bridges += post_lg;
+                final_graph.contract_linear_paths();
+                final_graph.clip_tips(mode, final_eff_tip_read_len);
+                final_graph.contract_linear_paths();
+                rps.incremental_rebuild(
+                    final_graph, snap_lg, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
+                final_ins = rps.ins;
+            }
+            GraphSnapshot snap_ov = GraphSnapshot::capture(final_graph);
+            size_t post_ov = DeadEndLocalAssembler::bridge_dead_ends_by_exact_overlap(
+                final_graph, rps, mode
+            );
+            if (post_ov > 0u) {
+                deadend_bridges += post_ov;
+                final_graph.contract_linear_paths();
+                rps.incremental_rebuild(
+                    final_graph, snap_ov, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, active_merged_ptr
+                );
+                final_ins = rps.ins;
             }
         }
 

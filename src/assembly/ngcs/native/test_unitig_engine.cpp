@@ -109,6 +109,11 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_wave16_next_k_resolvable_branch_gate();
     ngcs_test::test_wave16_merged_pool_hist_refresh_and_mercy();
     ngcs_test::test_wave16_deterministic_deadend_order();
-    std::cout << "\n[ALL 100 TEST SUITES PASSED]\n";
+    ngcs_test::test_wave17_short_period_tandem_self_loop_decoupling();
+    ngcs_test::test_wave17_high_k_lw_net_gain_gate();
+    ngcs_test::test_wave17_contracted_cyclic_cluster_resolver();
+    ngcs_test::test_wave17_short_tip_mass_and_brush_deadend_bridging();
+    ngcs_test::test_wave17_closed_1in_1out_cyclic_cluster_ml();
+    std::cout << "\n[ALL 105 TEST SUITES PASSED]\n";
     return 0;
 }

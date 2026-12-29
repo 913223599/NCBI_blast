@@ -59,6 +59,7 @@ TEST_SOURCES: Tuple[Path, ...] = (
     NATIVE_TESTS_DIR / "test_wave14.cpp",
     NATIVE_TESTS_DIR / "test_wave15.cpp",
     NATIVE_TESTS_DIR / "test_wave16.cpp",
+    NATIVE_TESTS_DIR / "test_wave17.cpp",
 )
 
 HEADERS: Tuple[Path, ...] = (

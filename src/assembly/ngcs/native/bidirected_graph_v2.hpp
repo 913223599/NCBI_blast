@@ -90,11 +90,14 @@ struct NextKStats {
     double lambda_unmerged = 0.0;
     double lambda_eff = 0.0;
     double expected_gaps = 0.0;
+    double expected_gap_clusters = 0.0;
     size_t branch_cnt = 0;
     size_t resolvable_branches = 0;
+    size_t resolvable_k_branches = 0;
     bool has_repeat_node = false;
     bool has_resolvable_repeat = false;
     bool ok = false;
+    bool raw_ladder_net_gain_ok = true;
 };
 
 // Bidirected Unitig Graph with iterative simplification and FR repeat resolution
@@ -320,6 +323,7 @@ inline NextKStats evaluate_next_k_support(
     NextKStats res;
     if (next_k <= 0) return res;
     const size_t resolvable_len_cap = static_cast<size_t>(target_max_k > next_k ? target_max_k : next_k);
+    const size_t next_k_len_cap = static_cast<size_t>(next_k);
     uint64_t g_total_bp = 0u;
     for (const auto& nd : cur_graph.nodes) {
         if (!nd.active) continue;
@@ -328,10 +332,14 @@ inline NextKStats evaluate_next_k_support(
             int id = cur_graph.in_deg(OrientNode{nd.id, 0});
             int od = cur_graph.out_deg(OrientNode{nd.id, 0});
             const bool is_resolvable = (nd.seq.size() < resolvable_len_cap);
+            const bool is_k_resolvable = (nd.seq.size() < next_k_len_cap);
             if (id >= 2 || od >= 2) {
                 res.branch_cnt++;
                 if (is_resolvable) {
                     res.resolvable_branches++;
+                }
+                if (is_k_resolvable) {
+                    res.resolvable_k_branches++;
                 }
             }
             if (id >= 2 && od >= 2) {
@@ -344,26 +352,51 @@ inline NextKStats evaluate_next_k_support(
     }
     if (g_total_bp == 0u) return res;
 
+    const bool exact_zero_dup = (
+        pool != nullptr &&
+        pool->loaded &&
+        pool->has_r2 &&
+        merged_pool.size() > 0u &&
+        merged_pool.pair_to_merged.size() == pool->pair_count()
+    );
+
     uint64_t merged_kmers = 0u;
+    uint64_t active_merged_reads = 0u;
     for (size_t i = 0; i < merged_pool.size(); ++i) {
+        if (exact_zero_dup && merged_pool.is_periodic_or_indel(i)) continue;
         uint64_t mlen = merged_pool.base_offsets[i + 1u] - merged_pool.base_offsets[i];
         if (mlen >= static_cast<uint64_t>(next_k)) {
             merged_kmers += mlen - static_cast<uint64_t>(next_k) + 1u;
+            active_merged_reads++;
         }
     }
 
     double unmerged_kmers = 0.0;
+    double active_unmerged_reads = 0.0;
     if (pool && pool->loaded) {
         uint64_t raw_kmers = 0u;
+        uint64_t raw_reads = 0u;
         const size_t n_slots = pool->slot_count();
         for (size_t i = 0; i < n_slots; ++i) {
+            if (exact_zero_dup) {
+                const size_t pi = i >> 1;
+                const uint32_t midx = merged_pool.pair_to_merged[pi];
+                if (midx != UINT32_MAX && !merged_pool.is_periodic_or_indel(midx)) continue;
+            }
             uint64_t rlen = pool->base_offsets[i + 1u] - pool->base_offsets[i];
             if (rlen >= static_cast<uint64_t>(next_k)) {
                 raw_kmers += rlen - static_cast<uint64_t>(next_k) + 1u;
+                raw_reads++;
             }
         }
-        const double unmerged_frac = std::clamp(1.0 - merged_frac, 0.0, 1.0);
-        unmerged_kmers = unmerged_frac * static_cast<double>(raw_kmers);
+        if (exact_zero_dup) {
+            unmerged_kmers = static_cast<double>(raw_kmers);
+            active_unmerged_reads = static_cast<double>(raw_reads);
+        } else {
+            const double unmerged_frac = std::clamp(1.0 - merged_frac, 0.0, 1.0);
+            unmerged_kmers = unmerged_frac * static_cast<double>(raw_kmers);
+            active_unmerged_reads = unmerged_frac * static_cast<double>(raw_reads);
+        }
     }
 
     const double g_bp = static_cast<double>(g_total_bp);
@@ -375,12 +408,45 @@ inline NextKStats evaluate_next_k_support(
     const double p_drop = poisson_lower_tail(res.lambda_eff, eff_cmin);
     res.expected_gaps = g_bp * p_drop;
 
+    // Exact M/D/infinity down-crossing rate for independent coverage gap clusters below solid floor c=2:
+    //   E[gap_clusters] = (G / mean_window) * lambda * P(Pois(lambda) = 1) = (G / mean_window) * lambda^2 * exp(-lambda)
+    // Accounts for strong spatial autocorrelation over each read's effective k-mer window (mean_window = valid_kmers / active_reads).
+    // For single-copy low-depth transitions, use the actual 0x/1x Poisson lower tail when deciding whether
+    // stepping up to next_k will fracture more unique loci than it can resolve:
+    //   - Below the 3-sigma floor (lambda - 3*sqrt(lambda) < c_min) AND expected_gap_clusters exceeds both
+    //     a minimal genome-scale fraction and 2x resolvable <next_k branches, stop before tearing the graph.
+    const double total_valid_kmers = static_cast<double>(merged_kmers) + unmerged_kmers;
+    const double total_active_reads = static_cast<double>(active_merged_reads) + active_unmerged_reads;
+    const double mean_win = (total_active_reads > 0.0)
+        ? std::max(1.0, total_valid_kmers / total_active_reads)
+        : 1.0;
+    const double eff_segments = g_bp / mean_win;
+    if (res.lambda_eff <= 0.0) {
+        res.expected_gap_clusters = eff_segments;
+    } else if (res.lambda_eff >= 2.0) {
+        const double log_rate = 2.0 * std::log(res.lambda_eff) - res.lambda_eff;
+        res.expected_gap_clusters = (log_rate > -745.0) ? (eff_segments * std::exp(log_rate)) : 0.0;
+    } else {
+        res.expected_gap_clusters = eff_segments * poisson_lower_tail(res.lambda_eff, 2);
+    }
+
     const bool source_ok = !require_merged_dominant || (res.lambda_merged > 0.0 && res.lambda_merged >= res.lambda_unmerged);
     const bool sep_ok = (res.lambda_eff - 3.0 * std::sqrt(std::max(0.0, res.lambda_eff))) >= static_cast<double>(eff_cmin);
     const bool has_resolvable_target = (res.resolvable_branches >= 2u) || res.has_resolvable_repeat;
     const bool gap_ok = has_resolvable_target &&
         (res.expected_gaps < std::max(1.0, 0.5 * static_cast<double>(res.resolvable_branches)));
     res.ok = source_ok && sep_ok && gap_ok;
+
+    // Raw high-k net continuity gain gate:
+    //   1) Expected 0x/1x gap clusters are tolerable if they remain sparse relative to both
+    //      resolvable <next_k branches and the prior-projected backbone survival rate.
+    //   2) At very low per-k-mer depth where P(Pois(lambda) < 2) > 0.02 (lambda < 6.0),
+    //      0x/1x fractures exceed 2% of all genome positions and outpace prior/local recovery.
+    //      When E[gap_clusters] also exceeds 2x resolvable branches (and > 20 clusters), stop cleanly.
+    const double p_low_cov_site = poisson_lower_tail(res.lambda_eff, 2);
+    const double max_tolerable_clusters = std::max(20.0, 2.0 * static_cast<double>(res.resolvable_k_branches));
+    res.raw_ladder_net_gain_ok = (res.lambda_eff >= static_cast<double>(eff_cmin)) &&
+        !(p_low_cov_site > 0.02 && res.expected_gap_clusters > max_tolerable_clusters);
     return res;
 }
 
