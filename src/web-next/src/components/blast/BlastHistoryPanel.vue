@@ -6,6 +6,7 @@ import { apiGet, apiDelete } from '../../bridge/electron-bridge'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import { createLogger } from '../../utils/logger'
+import { BioEmptyState, BioStatusBadge } from '../ui'
 import type { DiversityHistoryTask } from './diversity/useDiversityModal'
 
 const logger = createLogger('BlastHistoryPanel')
@@ -171,7 +172,7 @@ defineExpose({
           <span>{{ t.task_name }}</span>
         </div>
         <div class="meta">
-          <span class="status" :class="t.status">{{ statusLabel(t.status) }}</span>
+          <BioStatusBadge :status="t.status" :label="statusLabel(t.status)" size="xs" />
           <span class="meta-sub" v-if="t.total_samples">共 {{ t.total_samples }} 个点位</span>
         </div>
         <div class="progress-bar-container" v-if="['running', 'queued'].includes(t.status)">
@@ -187,9 +188,12 @@ defineExpose({
         </div>
       </div>
 
-      <div v-if="diversityTasks.length === 0" class="empty-hint-text">
-        暂无多样性历史分析记录
-      </div>
+      <BioEmptyState
+        v-if="diversityTasks.length === 0"
+        title="暂无多样性历史分析记录"
+        compact
+        icon="history"
+      />
 
       <div v-if="diversityTasks.length > 0" class="history-footer">
         <button type="button" class="text-btn-warn" @click="handleClearDiversity">清空全部历史记录</button>
@@ -221,7 +225,7 @@ defineExpose({
           />
         </div>
         <div class="meta">
-          <span class="status" :class="t.status">{{ statusLabel(t.status) }}</span>
+          <BioStatusBadge :status="t.status" :label="statusLabel(t.status)" size="xs" />
         </div>
         <div class="progress-bar-container" v-if="['running', 'paused', 'queued', 'pending', 'error', 'failed', 'cancelled'].includes(t.status)">
           <div class="progress-bar-fill" :style="{ width: t.progress + '%' }"></div>
@@ -250,6 +254,12 @@ defineExpose({
           </button>
         </div>
       </div>
+      <BioEmptyState
+        v-if="blast.tasks.length === 0"
+        title="暂无单株鉴定历史记录"
+        compact
+        icon="history"
+      />
       <div v-if="blast.tasks.length > 0" class="history-footer">
         <button type="button" class="text-btn-warn" @click="emit('clearHistory')">{{ t('blast.hist.clear') }}</button>
       </div>
@@ -269,12 +279,6 @@ defineExpose({
 .task-card .title { font-weight: 600; font-size: 0.82rem; color: #334155; margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-card .meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .meta-sub { font-size: 0.72rem; color: #64748b; }
-.status { font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 4px; text-transform: uppercase; }
-.status.done, .status.completed { background: #d1fae5; color: #065f46; }
-.status.running { background: #dbeafe; color: #1e40af; }
-.status.queued { background: #f1f5f9; color: #475569; }
-.status.paused { background: #fef3c7; color: #92400e; }
-.status.error, .status.failed { background: #fee2e2; color: #991b1b; }
 
 .progress-bar-container { height: 6px; background: #e2e8f0; border-radius: 3px; margin-top: 10px; overflow: hidden; position: relative; }
 .progress-bar-fill { height: 100%; background: #3b82f6; transition: width 0.3s ease; }

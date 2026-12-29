@@ -1,13 +1,11 @@
 <template>
-  <div class="dialog-overlay" @click.self="emit('close')">
-    <div class="dialog-content">
-      <div class="dialog-header">
-        <h3 class="dialog-title">添加 -80°C 冰箱</h3>
-        <button type="button" class="close-btn" @click="emit('close')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
-      </div>
-
-      <div class="dialog-body">
-        <div class="dialog-columns">
+  <BioDialog
+    :open="true"
+    title="添加 -80°C 冰箱"
+    size="lg"
+    @close="emit('close')"
+  >
+    <div class="dialog-columns">
           <!-- 左侧：基本信息 -->
           <div class="left-column">
             <div class="form-section">
@@ -160,21 +158,20 @@
               </div>
             </div>
           </div>
-        </div>
       </div>
 
-      <div class="dialog-footer">
-        <button type="button" class="btn-cancel" @click="emit('close')">取消</button>
-        <button type="button" class="btn-confirm" @click="handleConfirm" :disabled="!canSubmit">
-          确认添加
-        </button>
-      </div>
-    </div>
-  </div>
+    <template #footer>
+      <button type="button" class="btn-cancel" @click="emit('close')">取消</button>
+      <button type="button" class="btn-confirm" :disabled="!canSubmit" @click="handleConfirm">
+        确认添加
+      </button>
+    </template>
+  </BioDialog>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { BioDialog } from '../ui'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import {

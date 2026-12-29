@@ -1,18 +1,11 @@
 <template>
-  <div class="wb-dialog-overlay" @click.self="emit('close')">
-    <div class="wb-dialog-content batch-import-panel">
-      <!-- 头部 -->
-      <div class="wb-dialog-header">
-        <h3 class="title">批量导入样本</h3>
-        <button type="button" class="close-btn" @click="emit('close')">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-      </div>
-
-      <div class="wb-dialog-body import-body">
+  <BioDialog
+    :open="true"
+    title="批量导入样本"
+    size="lg"
+    @close="emit('close')"
+  >
+    <div class="import-body">
         <!-- 目标位置选择 -->
         <div v-if="importMode !== 'logical'" class="form-section">
           <h4 class="section-label">选择目标冰箱</h4>
@@ -217,37 +210,36 @@
         </div>
       </div>
 
-      <!-- 底部按钮 -->
-      <div class="wb-dialog-footer">
-        <label class="print-after-check">
-          <input v-model="printAfterImport" type="checkbox" data-testid="batch-import-print-after" />
-          <span>导入后立即打印标签</span>
-        </label>
-        <button type="button" class="wb-btn-outline btn-cancel" @click="emit('close')">取消</button>
-        <button
-          type="button"
-          class="wb-btn-primary btn-confirm"
-          data-testid="batch-import-confirm-btn"
-          :disabled="!canImport || importing"
-          @click="handleImport"
-        >
-          {{ importing ? '导入中...' : `导入 ${parsedRecords.length} 条记录` }}
-        </button>
-      </div>
-    </div>
+    <template #footer>
+      <label class="print-after-check">
+        <input v-model="printAfterImport" type="checkbox" data-testid="batch-import-print-after" />
+        <span>导入后立即打印标签</span>
+      </label>
+      <button type="button" class="wb-btn-outline btn-cancel" @click="emit('close')">取消</button>
+      <button
+        type="button"
+        class="wb-btn-primary btn-confirm"
+        data-testid="batch-import-confirm-btn"
+        :disabled="!canImport || importing"
+        @click="handleImport"
+      >
+        {{ importing ? '导入中...' : `导入 ${parsedRecords.length} 条记录` }}
+      </button>
+    </template>
+  </BioDialog>
 
-    <!-- 智能分配回执对话框 -->
-    <AllocationReceiptDialog
-      v-model:show="showReceipt"
-      :results="allocationResults"
-      @confirm="handleConfirmPlacement"
-    />
-  </div>
+  <!-- 智能分配回执对话框 -->
+  <AllocationReceiptDialog
+    v-model:show="showReceipt"
+    :results="allocationResults"
+    @confirm="handleConfirmPlacement"
+  />
 </template>
 
 <script setup lang="ts">
 import AllocationReceiptDialog from '../../modules/BioSpatial-Coordinator/ui/AllocationReceiptDialog.vue'
 import AppIcon from '../common/AppIcon.vue'
+import { BioDialog } from '../ui'
 import { useBatchImport } from './useBatchImport'
 
 withDefaults(

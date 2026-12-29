@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { BioEmptyState, BioStatusBadge, BioTabs, type BioTabItem } from '../ui'
 import DbBackupExportTab from './db_backup/DbBackupExportTab.vue'
 import DbBackupRestoreTab from './db_backup/DbBackupRestoreTab.vue'
 import { useDbBackupPanel } from './db_backup/useDbBackupPanel'
@@ -53,6 +54,15 @@ const {
   formatBytes,
   formatTimestamp,
 } = useDbBackupPanel()
+
+const backupTabs: BioTabItem[] = [
+  { value: 'export', label: '导出备份' },
+  { value: 'restore', label: '校验与恢复' },
+]
+
+function onSelectBackupTab(val: string): void {
+  activeTab.value = val === 'restore' ? 'restore' : 'export'
+}
 </script>
 
 <template>
@@ -96,8 +106,9 @@ const {
         <div>
           <div class="job-title">
             {{ currentJob.kind === 'export' ? '数据库导出任务' : '数据库恢复任务' }}
-            <span class="backup-badge" :class="currentJob.status === 'success' ? 'ok' : currentJob.status === 'error' ? 'err' : 'info'" style="margin-left: 8px">
-              {{
+            <BioStatusBadge
+              :status="currentJob.status"
+              :label="
                 currentJob.status === 'running'
                   ? '执行中'
                   : currentJob.status === 'success'
@@ -105,8 +116,10 @@ const {
                     : currentJob.status === 'cancelled'
                       ? '已取消'
                       : '失败'
-              }}
-            </span>
+              "
+              size="xs"
+              style="margin-left: 8px"
+            />
           </div>
           <div class="job-msg">{{ currentJob.message }}</div>
         </div>
@@ -163,23 +176,13 @@ const {
     </div>
 
     <!-- 功能页签 -->
-    <div class="backup-tabs" role="tablist" aria-label="备份与恢复模式">
-      <button
-        type="button"
-        class="backup-tab-btn"
-        :class="{ active: activeTab === 'export' }"
-        @click="activeTab = 'export'"
-      >
-        导出备份
-      </button>
-      <button
-        type="button"
-        class="backup-tab-btn"
-        :class="{ active: activeTab === 'restore' }"
-        @click="activeTab = 'restore'"
-      >
-        校验与恢复
-      </button>
+    <div class="backup-tabs-wrap">
+      <BioTabs
+        :model-value="activeTab"
+        :items="backupTabs"
+        aria-label="备份与恢复模式"
+        @update:model-value="onSelectBackupTab"
+      />
     </div>
 
     <DbBackupExportTab
@@ -246,18 +249,29 @@ const {
       <div v-if="loadingHistory && historyItems.length === 0" class="backup-empty">
         正在读取本地备份记录...
       </div>
-      <div v-else-if="historyItems.length === 0" class="backup-empty">
-        默认备份目录暂无历史快照。导出后或执行恢复留底时将显示在此处。
-      </div>
+      <BioEmptyState
+        v-else-if="historyItems.length === 0"
+        title="暂无本地备份快照"
+        description="默认备份目录暂无历史快照。导出后或执行恢复留底时将显示在此处。"
+        compact
+        icon="history"
+      />
       <div v-else class="backup-list">
         <div v-for="item in historyItems" :key="item.path" class="backup-item-row">
           <div class="backup-item-info">
             <div class="backup-item-title-row">
               <span class="backup-item-name">{{ item.name }}</span>
-              <span v-if="item.is_pre_restore" class="backup-badge warn">恢复前自动留底</span>
-              <span class="backup-badge info">
-                {{ item.package_mode === 'zip' ? '压缩包' : '文件夹包' }}
-              </span>
+              <BioStatusBadge
+                v-if="item.is_pre_restore"
+                status="warning"
+                label="恢复前自动留底"
+                size="xs"
+              />
+              <BioStatusBadge
+                status="info"
+                :label="item.package_mode === 'zip' ? '压缩包' : '文件夹包'"
+                size="xs"
+              />
             </div>
             <div class="backup-item-desc">
               {{ item.db_names.join('、') || `${item.entry_count} 个数据库` }}

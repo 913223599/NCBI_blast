@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
+import { BioDialog } from '../../../../../components/ui'
 
 export interface BatchSampleItem {
   sample_id: string
@@ -388,83 +389,77 @@ function modalClearAll() {
     </div>
 
     <!-- 4. 样本批量选择弹窗 -->
-    <div v-if="showModalSelector" class="modal-backdrop" @click.self="showModalSelector = false">
-      <div class="modal-container">
-        <div class="modal-header">
-          <div class="modal-title-group">
-            <h3>样本批量选择器</h3>
-            <span class="modal-subtitle">在样本库中过滤、排序并批量选择对比样本</span>
-          </div>
-          <button type="button" class="btn-close-modal" @click="showModalSelector = false">&times;</button>
-        </div>
-
-        <div class="modal-body">
-          <div class="modal-toolbar">
-            <input 
-              v-model="searchQuery" 
-              type="text" 
-              placeholder="快速过滤名称 / ID..." 
-              class="modal-search-input"
-            />
-            <div class="modal-quick-actions">
-              <button type="button" class="modal-btn-action" @click="modalSelectAll">全选当前 ({{ filteredSamples.length }})</button>
-              <button type="button" class="modal-btn-action" @click="modalClearAll">清空全部</button>
-            </div>
-          </div>
-
-          <!-- 样本表格列表 -->
-          <div class="modal-table-container">
-            <table class="modal-samples-table">
-              <thead>
-                <tr>
-                  <th style="width: 48px; text-align: center;">选择</th>
-                  <th>样本名称</th>
-                  <th>类型</th>
-                  <th>CDS 数量</th>
-                  <th>任务 / 来源 ID</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr 
-                  v-for="s in filteredSamples" 
-                  :key="s.sample_id"
-                  :class="{ 'row-selected': modalSelectedIds.has(s.sample_id) }"
-                  @click="toggleModalSample(s.sample_id)"
-                >
-                  <td style="text-align: center;">
-                    <input 
-                      type="checkbox" 
-                      :checked="modalSelectedIds.has(s.sample_id)" 
-                      @click.stop="toggleModalSample(s.sample_id)"
-                    />
-                  </td>
-                  <td class="col-name">{{ s.sample_name }}</td>
-                  <td>
-                    <span class="table-type-badge">
-                      {{ s.source_type === 'external_file' ? '外部导入' : (s.sample_type || 'PHAGE') }}
-                    </span>
-                  </td>
-                  <td class="col-cds">{{ s.cds_count || '-' }}</td>
-                  <td class="col-id">{{ s.sample_id }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="modal-footer">
-          <div class="modal-footer-stat">
-            已勾选 <strong>{{ modalSelectedIds.size }}</strong> 个样本
-          </div>
-          <div class="modal-footer-btns">
-            <button type="button" class="btn-modal-cancel" @click="showModalSelector = false">取消</button>
-            <button type="button" class="btn-modal-confirm" @click="applyModalSelection">
-              确认选择 ({{ modalSelectedIds.size }})
-            </button>
-          </div>
+    <BioDialog
+      :open="showModalSelector"
+      title="样本批量选择器"
+      subtitle="在样本库中过滤、排序并批量选择对比样本"
+      size="lg"
+      @update:open="showModalSelector = $event"
+    >
+      <div class="modal-toolbar">
+        <input 
+          v-model="searchQuery" 
+          type="text" 
+          placeholder="快速过滤名称 / ID..." 
+          class="modal-search-input"
+        />
+        <div class="modal-quick-actions">
+          <button type="button" class="modal-btn-action" @click="modalSelectAll">全选当前 ({{ filteredSamples.length }})</button>
+          <button type="button" class="modal-btn-action" @click="modalClearAll">清空全部</button>
         </div>
       </div>
-    </div>
+
+      <!-- 样本表格列表 -->
+      <div class="modal-table-container">
+        <table class="modal-samples-table">
+          <thead>
+            <tr>
+              <th style="width: 48px; text-align: center;">选择</th>
+              <th>样本名称</th>
+              <th>类型</th>
+              <th>CDS 数量</th>
+              <th>任务 / 来源 ID</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr 
+              v-for="s in filteredSamples" 
+              :key="s.sample_id"
+              :class="{ 'row-selected': modalSelectedIds.has(s.sample_id) }"
+              @click="toggleModalSample(s.sample_id)"
+            >
+              <td style="text-align: center;">
+                <input 
+                  type="checkbox" 
+                  :checked="modalSelectedIds.has(s.sample_id)" 
+                  @click.stop="toggleModalSample(s.sample_id)"
+                />
+              </td>
+              <td class="col-name">{{ s.sample_name }}</td>
+              <td>
+                <span class="table-type-badge">
+                  {{ s.source_type === 'external_file' ? '外部导入' : (s.sample_type || 'PHAGE') }}
+                </span>
+              </td>
+              <td class="col-cds">{{ s.cds_count || '-' }}</td>
+              <td class="col-id">{{ s.sample_id }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <template #footer>
+        <div class="modal-footer-stat">
+          已勾选 <strong>{{ modalSelectedIds.size }}</strong> 个样本
+        </div>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn-modal-cancel" @click="showModalSelector = false">取消</button>
+          <button type="button" class="btn-modal-confirm" @click="applyModalSelection">
+            确认选择 ({{ modalSelectedIds.size }})
+          </button>
+        </div>
+      </template>
+    </BioDialog>
   </div>
 </template>
 

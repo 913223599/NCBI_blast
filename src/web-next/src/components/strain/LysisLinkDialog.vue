@@ -1,29 +1,27 @@
 <template>
-  <!-- Teleport 到 body：确保登记弹窗始终位于样本详情弹窗（z-index 9999）及其他浮层之上 -->
-  <Teleport to="body">
-    <div
-      v-if="strain.lysisLinkOpen && context"
-      class="lysis-dialog-overlay"
-      data-testid="lysis-link-dialog"
-      @click.self="close"
-    >
-      <div class="lysis-dialog" role="dialog" aria-modal="true">
-        <header class="lysis-dialog-header">
-          <div class="header-main">
-            <h3>登记噬菌体 ⇄ 菌株裂解关联</h3>
-            <p class="lysis-anchor" data-testid="lysis-link-anchor">
-              发起对象：<strong>{{ anchorLabel }}</strong>
-              <span class="anchor-role" :class="anchorIsPhage ? 'phage' : 'bacteria'">
-                {{ anchorIsPhage ? '噬菌体' : '菌株' }}
-              </span>
-            </p>
-          </div>
-          <button type="button" class="lysis-close" data-testid="lysis-link-close-btn" :disabled="saving" @click="close">
-            关闭
-          </button>
-        </header>
+  <BioDialog
+    :open="Boolean(strain.lysisLinkOpen && context)"
+    size="xl"
+    :teleport="true"
+    :close-on-backdrop="!saving"
+    dialog-class="lysis-dialog-overlay"
+    dialog-test-id="lysis-link-dialog"
+    close-test-id="lysis-link-close-btn"
+    @close="close"
+  >
+    <template #header>
+      <div class="header-main">
+        <h1 class="lysis-dlg-title">登记噬菌体 ⇄ 菌株裂解关联</h1>
+        <p class="lysis-anchor" data-testid="lysis-link-anchor">
+          发起对象：<strong>{{ anchorLabel }}</strong>
+          <span class="anchor-role" :class="anchorIsPhage ? 'phage' : 'bacteria'">
+            {{ anchorIsPhage ? '噬菌体' : '菌株' }}
+          </span>
+        </p>
+      </div>
+    </template>
 
-        <div class="lysis-dialog-body">
+    <div v-if="context" class="lysis-dialog-body">
           <section class="lysis-section">
             <div class="section-head">
               <h4>已关联{{ targetTypeLabel }}（{{ existingLinks.length }}）</h4>
@@ -328,28 +326,27 @@
           </section>
         </div>
 
-        <footer class="lysis-dialog-footer">
-          <span v-if="saveError" class="save-error">{{ saveError }}</span>
-          <button type="button" class="btn-footer" :disabled="saving" @click="close">取消</button>
-          <button
-            type="button"
-            class="btn-footer primary"
-            data-testid="lysis-link-save-btn"
-            :disabled="pendingCount === 0 || saving"
-            @click="saveSelected"
-          >
-            {{ saving ? '保存中…' : `登记 ${pendingCount} 条关联` }}
-          </button>
-        </footer>
+    <template #footer>
+      <span v-if="saveError" class="save-error">{{ saveError }}</span>
+      <button type="button" class="btn-footer" :disabled="saving" @click="close">取消</button>
+      <button
+        type="button"
+        class="btn-footer primary"
+        data-testid="lysis-link-save-btn"
+        :disabled="pendingCount === 0 || saving"
+        @click="saveSelected"
+      >
+        {{ saving ? '保存中…' : `登记 ${pendingCount} 条关联` }}
+      </button>
+    </template>
 
-        <OperationOverlay :visible="saving" title="正在保存裂解关联" detail="正在写入配型谱并同步双向关联…" />
-      </div>
-    </div>
-  </Teleport>
+    <OperationOverlay :visible="saving" title="正在保存裂解关联" detail="正在写入配型谱并同步双向关联…" />
+  </BioDialog>
 </template>
 
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
+import { BioDialog } from '../ui'
 import { useStrainStore } from '../../stores/strain'
 import type { LysisLinkItem, StrainRecord } from '../../stores/strain'
 import { isBacteriaType, isPhageType } from '../../stores/strain/sampleTypeUtils'

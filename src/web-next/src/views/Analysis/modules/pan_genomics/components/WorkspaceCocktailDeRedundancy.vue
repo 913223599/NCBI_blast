@@ -4,6 +4,7 @@
  * 核心推理引擎、KPI 与导出逻辑已抽离至 cocktail/useCocktailDeRedundancy.ts，样式已抽离至 cocktail/cocktailDeRedundancy.css
  */
 import { computed } from 'vue'
+import { BioDrawer } from '../../../../../components/ui'
 import {
   useCocktailDeRedundancy,
   type CocktailDeRedundancyProps,
@@ -515,19 +516,23 @@ const evidenceSummary = computed(() => {
     <!-- ========================================================================= -->
     <!-- 4. 解释抽屉层 (Evidence & Decision Drawer) -->
     <!-- ========================================================================= -->
-    <div v-if="isDrawerOpen && selectedDrawerSample" class="drawer-overlay" @click.self="closeDrawer">
-      <div class="decision-drawer">
-        <!-- 抽屉头部 -->
-        <div class="drawer-header">
-          <div class="drawer-title-box">
-            <span :class="['badge-decision', selectedDrawerSample.decision.toLowerCase()]">
-              {{ selectedDrawerSample.decision_label }}
-            </span>
-            <h4>{{ selectedDrawerSample.sample_name }}</h4>
-          </div>
-          <button type="button" class="btn-close-drawer" @click="closeDrawer">&times;</button>
+    <BioDrawer
+      :open="Boolean(isDrawerOpen && selectedDrawerSample)"
+      side="right"
+      size="md"
+      panel-class="decision-drawer"
+      @close="closeDrawer"
+    >
+      <template v-if="selectedDrawerSample" #header>
+        <div class="drawer-title-box">
+          <span :class="['badge-decision', selectedDrawerSample.decision.toLowerCase()]">
+            {{ selectedDrawerSample.decision_label }}
+          </span>
+          <h4>{{ selectedDrawerSample.sample_name }}</h4>
         </div>
+      </template>
 
+      <template v-if="selectedDrawerSample">
         <div class="drawer-body">
           <!-- 置信度评分条 -->
           <div class="drawer-section">
@@ -654,20 +659,20 @@ const evidenceSummary = computed(() => {
             </div>
           </div>
         </div>
+      </template>
 
-        <!-- 抽屉底部动作 -->
-        <div class="drawer-footer">
-          <button type="button" 
-            v-if="selectedDrawerSample.redundant_with" 
-            class="btn-drawer-compare"
-            @click="handleCompare(selectedDrawerSample.sample_id, selectedDrawerSample.redundant_with!)"
-          >
-            与代表株进行两两比对 &rarr;
-          </button>
-          <button type="button" class="btn-drawer-close" @click="closeDrawer">关闭抽屉</button>
-        </div>
-      </div>
-    </div>
+      <template v-if="selectedDrawerSample" #footer>
+        <button
+          v-if="selectedDrawerSample.redundant_with"
+          type="button"
+          class="btn-drawer-compare"
+          @click="handleCompare(selectedDrawerSample.sample_id, selectedDrawerSample.redundant_with!)"
+        >
+          与代表株进行两两比对 &rarr;
+        </button>
+        <button type="button" class="btn-drawer-close" @click="closeDrawer">关闭抽屉</button>
+      </template>
+    </BioDrawer>
   </div>
 </template>
 

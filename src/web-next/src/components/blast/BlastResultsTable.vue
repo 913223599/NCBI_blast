@@ -795,19 +795,9 @@ td {
   border-color: #cbd5e1;
 }
 
-@keyframes spin {
-  from {
-    transform: rotate(0deg);
-  }
-
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 .spinner-icon {
   display: inline-block;
-  animation: spin 2s linear infinite;
+  animation: bio-spin 2s linear infinite;
 }
 
 .pending-spinner {

@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * StructureHistory - 噬菌体结构与形态预测历史列表（复用 WorkbenchHistoryList + WorkbenchHistoryCard）
+ */
+import { WorkbenchHistoryCard, WorkbenchHistoryList } from '../../../../../components/workbench'
 import type { StructureTaskHistoryItem } from '../types'
 import { getMorphotypeTheme } from '../utils'
 
@@ -17,16 +21,11 @@ function statusLabel(item: StructureTaskHistoryItem): string {
     return item.queue_position ? `排队 #${item.queue_position}` : '排队中'
   }
   switch (item.status) {
-    case 'completed':
-      return '已完成'
-    case 'running':
-      return item.progress > 0 ? `预测中 ${item.progress}%` : '预测中'
-    case 'cancelled':
-      return '已中止'
-    case 'failed':
-      return '失败'
-    default:
-      return item.status
+    case 'completed': return '已完成'
+    case 'running': return item.progress > 0 ? `预测中 ${item.progress}%` : '预测中'
+    case 'cancelled': return '已中止'
+    case 'failed': return '失败'
+    default: return item.status
   }
 }
 
@@ -39,243 +38,105 @@ function sourceModeText(mode: string): string {
 </script>
 
 <template>
-  <div class="history-list">
-    <div v-if="tasks.length === 0" class="empty-history">
-      暂无结构与形态预测记录
-    </div>
-
-    <div
-      v-for="item in tasks"
-      :key="item.task_id"
-      class="history-item"
-      :class="{ active: activeTaskId === item.task_id }"
-      @click="emit('select', item)"
+  <div class="structure-history-wrap">
+    <WorkbenchHistoryList
+      :count="tasks.length"
+      :show-refresh="false"
+      empty-title="暂无结构与形态预测记录"
     >
-      <div class="item-head">
-        <span class="item-name" :title="item.task_name">{{ item.task_name }}</span>
-        <button
-          type="button"
-          class="del-btn"
-          title="删除此预测记录"
-          @click.stop="emit('delete', item.task_id)"
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="3 6 5 6 21 6" />
-            <path d="M19 6l-1 14H6L5 6" />
-            <path d="M10 11v6" />
-            <path d="M14 11v6" />
-          </svg>
-        </button>
-      </div>
+      <WorkbenchHistoryCard
+        v-for="item in tasks"
+        :key="item.task_id"
+        :title="item.task_name"
+        :status="item.status"
+        :status-label="statusLabel(item)"
+        :active="activeTaskId === item.task_id"
+        :progress="item.progress"
+        :step-text="item.current_step"
+        :time-text="item.status !== 'completed' && typeof item.created_at === 'string' ? item.created_at.slice(5, 16) : ''"
+        @select="emit('select', item)"
+      >
+        <template #top-actions>
+          <button
+            type="button"
+            class="st-del-btn"
+            title="删除此预测记录"
+            @click.stop="emit('delete', item.task_id)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14H6L5 6" />
+              <path d="M10 11v6M14 11v6" />
+            </svg>
+          </button>
+        </template>
 
-      <div class="item-badges">
-        <span class="status-pill" :class="item.status">{{ statusLabel(item) }}</span>
-        <span
-          v-if="item.status === 'completed' && item.summary?.primary_morphotype"
-          class="morph-pill"
-          :style="{
-            backgroundColor: getMorphotypeTheme(item.summary.primary_morphotype).badgeBg,
-            color: getMorphotypeTheme(item.summary.primary_morphotype).badgeText,
-            borderColor: getMorphotypeTheme(item.summary.primary_morphotype).badgeBorder,
-          }"
-        >
-          {{ getMorphotypeTheme(item.summary.primary_morphotype).shortLabel }}
-        </span>
-        <span class="src-tag">{{ sourceModeText(item.source_mode) }}</span>
-        <span v-if="item.status === 'completed' && item.summary?.estimated_tail_length_nm != null" class="len-txt">
-          {{ item.summary.estimated_tail_length_nm }} nm
-        </span>
-        <span v-else-if="item.status === 'completed' && item.summary?.primary_morphotype === 'Podoviridae-like'" class="len-txt">
-          10–25 nm
-        </span>
-        <span v-else-if="item.status === 'completed' && item.summary?.primary_morphotype === 'Non-tailed'" class="len-txt">
-          无尾
-        </span>
-      </div>
-
-      <div v-if="item.status === 'running' || item.status === 'queued'" class="mini-progress-wrap">
-        <div class="mini-progress-bar">
-          <div
-            class="mini-progress-fill"
-            :class="item.status"
-            :style="{ width: `${item.status === 'running' ? Math.max(8, item.progress || 8) : 12}%` }"
-          ></div>
-        </div>
-        <div v-if="item.current_step" class="item-step" :title="item.current_step">
-          {{ item.current_step }}
-        </div>
-      </div>
-
-      <div v-if="item.status !== 'completed'" class="item-foot">
-        <span>{{ typeof item.created_at === 'string' ? item.created_at.slice(5, 16) : '' }}</span>
-      </div>
-    </div>
+        <template #badges>
+          <span
+            v-if="item.status === 'completed' && item.summary?.primary_morphotype"
+            class="morph-pill"
+            :style="{
+              backgroundColor: getMorphotypeTheme(item.summary.primary_morphotype).badgeBg,
+              color: getMorphotypeTheme(item.summary.primary_morphotype).badgeText,
+              borderColor: getMorphotypeTheme(item.summary.primary_morphotype).badgeBorder,
+            }"
+          >
+            {{ getMorphotypeTheme(item.summary.primary_morphotype).shortLabel }}
+          </span>
+          <span class="src-tag">{{ sourceModeText(item.source_mode) }}</span>
+          <span v-if="item.status === 'completed' && item.summary?.estimated_tail_length_nm != null" class="len-txt">
+            {{ item.summary.estimated_tail_length_nm }} nm
+          </span>
+          <span v-else-if="item.status === 'completed' && item.summary?.primary_morphotype === 'Podoviridae-like'" class="len-txt">
+            10–25 nm
+          </span>
+          <span v-else-if="item.status === 'completed' && item.summary?.primary_morphotype === 'Non-tailed'" class="len-txt">
+            无尾
+          </span>
+        </template>
+      </WorkbenchHistoryCard>
+    </WorkbenchHistoryList>
   </div>
 </template>
 
 <style scoped>
-.history-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+.structure-history-wrap {
+  padding: 6px;
 }
-
-.empty-history {
-  padding: 28px 12px;
-  text-align: center;
-  color: #94a3b8;
-  font-size: 0.84rem;
+.morph-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
 }
-
-.history-item {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  padding: 7px 9px;
-  cursor: pointer;
-  transition: all 0.16s ease;
-}
-
-.history-item:hover {
-  border-color: #93c5fd;
-  background: #f8fafc;
-}
-
-.history-item.active {
-  border-color: #2563eb;
-  background: #eff6ff;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.08);
-}
-
-.item-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.item-name {
-  font-size: 0.82rem;
+.src-tag {
+  font-size: 10px;
   font-weight: 600;
-  color: #1e293b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #475569;
 }
-
-.del-btn {
+.len-txt {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #0f766e;
+}
+.st-del-btn {
   border: none;
   background: transparent;
   color: #94a3b8;
-  cursor: pointer;
-  padding: 2px;
+  width: 22px;
+  height: 22px;
   border-radius: 4px;
-  display: flex;
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
+  cursor: pointer;
 }
-
-.del-btn:hover {
-  color: #ef4444;
+.st-del-btn:hover {
   background: #fee2e2;
-}
-
-.item-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 4px;
-}
-
-.len-txt {
-  font-size: 0.72rem;
-  color: #64748b;
-  align-self: center;
-}
-
-.status-pill,
-.morph-pill,
-.src-tag {
-  font-size: 0.72rem;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-weight: 600;
-}
-
-.status-pill.completed {
-  background: #dcfce7;
-  color: #15803d;
-}
-
-.status-pill.running {
-  background: #dbeafe;
-  color: #1d4ed8;
-}
-
-.status-pill.queued {
-  background: #fef3c7;
-  color: #b45309;
-}
-
-.status-pill.failed {
-  background: #fee2e2;
-  color: #b91c1c;
-}
-
-.status-pill.cancelled {
-  background: #f1f5f9;
-  color: #64748b;
-}
-
-.morph-pill {
-  border: 1px solid;
-}
-
-.src-tag {
-  background: #f1f5f9;
-  color: #475569;
-  font-weight: 500;
-}
-
-.item-foot {
-  margin-top: 3px;
-  font-size: 0.74rem;
-  color: #64748b;
-}
-
-.mini-progress-wrap {
-  margin-top: 7px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.mini-progress-bar {
-  height: 4px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
-}
-
-.mini-progress-fill {
-  height: 100%;
-  border-radius: 999px;
-  transition: width 0.3s ease;
-}
-
-.mini-progress-fill.running {
-  background: linear-gradient(90deg, #2563eb, #0ea5e9);
-}
-
-.mini-progress-fill.queued {
-  background: #f59e0b;
-  opacity: 0.65;
-}
-
-.item-step {
-  font-size: 0.71rem;
-  color: #475569;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: #dc2626;
 }
 </style>

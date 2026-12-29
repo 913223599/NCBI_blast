@@ -4,6 +4,7 @@
  * 核心状态与接口调度已抽离至 ./mail_pipeline/useMailPipeline.ts
  */
 import { useI18n } from '../../../locales'
+import { BioDialog } from '../../../components/ui'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -458,88 +459,82 @@ const {
     </div>
 
     <!-- 邮箱配置 -->
-    <div v-if="showConfigModal" class="modal-backdrop" @click.self="showConfigModal = false">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h3>邮箱配置</h3>
-          <button type="button" class="close-btn" @click="showConfigModal = false">&times;</button>
-        </div>
-        <div class="modal-body">
-          <div class="form-grid">
-            <label><span>IMAP 服务器</span><input v-model="configForm.imap_server" type="text" /></label>
-            <label><span>IMAP 端口</span><input v-model.number="configForm.imap_port" type="number" /></label>
-            <label><span>收件账号</span><input v-model="configForm.account" type="text" /></label>
-            <label>
-              <span>收件邮箱 Key ({{ auth.imap_ready ? `当前: ${auth.imap_masked}` : '未配置' }})</span>
-              <input v-model="authForm.imap" type="password" autocomplete="new-password" placeholder="输入新授权码，留空不修改" />
-            </label>
-            <label><span>SMTP 服务器</span><input v-model="configForm.smtp_server" type="text" /></label>
-            <label><span>SMTP 端口</span><input v-model.number="configForm.smtp_port" type="number" /></label>
-            <label><span>发件账号</span><input v-model="configForm.smtp_account" type="text" /></label>
-            <label>
-              <span>发件邮箱 Key ({{ auth.smtp_ready ? `当前: ${auth.smtp_masked}` : '复用收件 Key' }})</span>
-              <input v-model="authForm.smtp" type="password" autocomplete="new-password" placeholder="同账号可留空，留空不修改" />
-            </label>
-            <label><span>发件人白名单（逗号分隔）</span><input v-model="configForm.sender_whitelist_str" type="text" /></label>
-            <label><span>默认回传收件人</span><input v-model="configForm.reply_to" type="text" /></label>
-            <label><span>发件显示名称</span><input v-model="configForm.smtp_display_name" type="text" /></label>
-            <label><span>默认收件天数</span><input v-model.number="configForm.since_days" type="number" min="1" /></label>
-            <label class="full-span">
-              <span>附件下载目录（输入，修改后自动迁移）</span>
-              <input v-model="configForm.download_dir" type="text" class="mono-input" />
-            </label>
-            <label class="full-span">
-              <span>结果回传目录（输出，修改后自动迁移）</span>
-              <input v-model="configForm.send_dir" type="text" class="mono-input" />
-            </label>
-          </div>
-          <p class="form-note">邮箱 Key 独立保存在本机 .mail_auth 文件中，不写入配置文件；修改输入/输出目录后已有数据自动迁移至新目录。</p>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn-outline" @click="showConfigModal = false">取消</button>
-          <button type="button" class="btn-primary" :disabled="busy" @click="handleSaveConfig">{{ busy ? '保存中...' : '保存' }}</button>
-        </div>
+    <BioDialog
+      :open="showConfigModal"
+      title="邮箱配置"
+      size="lg"
+      @update:open="showConfigModal = $event"
+    >
+      <div class="form-grid">
+        <label><span>IMAP 服务器</span><input v-model="configForm.imap_server" type="text" /></label>
+        <label><span>IMAP 端口</span><input v-model.number="configForm.imap_port" type="number" /></label>
+        <label><span>收件账号</span><input v-model="configForm.account" type="text" /></label>
+        <label>
+          <span>收件邮箱 Key ({{ auth.imap_ready ? `当前: ${auth.imap_masked}` : '未配置' }})</span>
+          <input v-model="authForm.imap" type="password" autocomplete="new-password" placeholder="输入新授权码，留空不修改" />
+        </label>
+        <label><span>SMTP 服务器</span><input v-model="configForm.smtp_server" type="text" /></label>
+        <label><span>SMTP 端口</span><input v-model.number="configForm.smtp_port" type="number" /></label>
+        <label><span>发件账号</span><input v-model="configForm.smtp_account" type="text" /></label>
+        <label>
+          <span>发件邮箱 Key ({{ auth.smtp_ready ? `当前: ${auth.smtp_masked}` : '复用收件 Key' }})</span>
+          <input v-model="authForm.smtp" type="password" autocomplete="new-password" placeholder="同账号可留空，留空不修改" />
+        </label>
+        <label><span>发件人白名单（逗号分隔）</span><input v-model="configForm.sender_whitelist_str" type="text" /></label>
+        <label><span>默认回传收件人</span><input v-model="configForm.reply_to" type="text" /></label>
+        <label><span>发件显示名称</span><input v-model="configForm.smtp_display_name" type="text" /></label>
+        <label><span>默认收件天数</span><input v-model.number="configForm.since_days" type="number" min="1" /></label>
+        <label class="full-span">
+          <span>附件下载目录（输入，修改后自动迁移）</span>
+          <input v-model="configForm.download_dir" type="text" class="mono-input" />
+        </label>
+        <label class="full-span">
+          <span>结果回传目录（输出，修改后自动迁移）</span>
+          <input v-model="configForm.send_dir" type="text" class="mono-input" />
+        </label>
       </div>
-    </div>
+      <p class="form-note">邮箱 Key 独立保存在本机 .mail_auth 文件中，不写入配置文件；修改输入/输出目录后已有数据自动迁移至新目录。</p>
+      <template #footer>
+        <button type="button" class="btn-outline" @click="showConfigModal = false">取消</button>
+        <button type="button" class="btn-primary" :disabled="busy" @click="handleSaveConfig">{{ busy ? '保存中...' : '保存' }}</button>
+      </template>
+    </BioDialog>
 
     <!-- 授权码 -->
-    <div v-if="showAuthModal" class="modal-backdrop" @click.self="showAuthModal = false">
-      <div class="modal-card narrow">
-        <div class="modal-header">
-          <h3>邮箱授权码</h3>
-          <button type="button" class="close-btn" @click="showAuthModal = false">&times;</button>
+    <BioDialog
+      :open="showAuthModal"
+      title="邮箱授权码"
+      size="sm"
+      @update:open="showAuthModal = $event"
+    >
+      <div class="auth-block">
+        <div class="auth-title">
+          收件授权码（IMAP，{{ configForm.account || '-' }}）
+          <span :class="['auth-state', auth.imap_ready ? 'ok' : 'warn']">{{ auth.imap_ready ? `当前: ${auth.imap_masked}` : '未配置' }}</span>
         </div>
-        <div class="modal-body">
-          <div class="auth-block">
-            <div class="auth-title">
-              收件授权码（IMAP，{{ configForm.account || '-' }}）
-              <span :class="['auth-state', auth.imap_ready ? 'ok' : 'warn']">{{ auth.imap_ready ? `当前: ${auth.imap_masked}` : '未配置' }}</span>
-            </div>
-            <input v-model="authForm.imap" type="password" autocomplete="new-password" placeholder="输入新授权码，留空不修改" />
-            <div class="auth-file">保存位置: {{ auth.imap_file }}</div>
-          </div>
-          <div class="auth-block">
-            <div class="auth-title">
-              发件授权码（SMTP，{{ configForm.smtp_account || '-' }}）
-              <span :class="['auth-state', auth.smtp_ready ? 'ok' : 'warn']">
-                {{ auth.smtp_ready ? `当前: ${auth.smtp_masked}${auth.smtp_separate ? '' : '（复用收件授权码）'}` : '未配置' }}
-              </span>
-            </div>
-            <input v-model="authForm.smtp" type="password" autocomplete="new-password" :disabled="authForm.clearSmtp" placeholder="发件账号与收件账号相同时可留空" />
-            <label v-if="auth.smtp_separate" class="auth-clear">
-              <input v-model="authForm.clearSmtp" type="checkbox" />
-              <span>删除独立发件授权码</span>
-            </label>
-            <div class="auth-file">保存位置: {{ auth.smtp_file }}</div>
-          </div>
-          <p class="form-note">授权码只保存在本机密钥文件中，不写入 mail_config.json，不提交到 Git。</p>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn-outline" @click="showAuthModal = false">取消</button>
-          <button type="button" class="btn-primary" @click="handleSaveAuth">保存</button>
-        </div>
+        <input v-model="authForm.imap" type="password" autocomplete="new-password" placeholder="输入新授权码，留空不修改" />
+        <div class="auth-file">保存位置: {{ auth.imap_file }}</div>
       </div>
-    </div>
+      <div class="auth-block">
+        <div class="auth-title">
+          发件授权码（SMTP，{{ configForm.smtp_account || '-' }}）
+          <span :class="['auth-state', auth.smtp_ready ? 'ok' : 'warn']">
+            {{ auth.smtp_ready ? `当前: ${auth.smtp_masked}${auth.smtp_separate ? '' : '（复用收件授权码）'}` : '未配置' }}
+          </span>
+        </div>
+        <input v-model="authForm.smtp" type="password" autocomplete="new-password" :disabled="authForm.clearSmtp" placeholder="发件账号与收件账号相同时可留空" />
+        <label v-if="auth.smtp_separate" class="auth-clear">
+          <input v-model="authForm.clearSmtp" type="checkbox" />
+          <span>删除独立发件授权码</span>
+        </label>
+        <div class="auth-file">保存位置: {{ auth.smtp_file }}</div>
+      </div>
+      <p class="form-note">授权码只保存在本机密钥文件中，不写入 mail_config.json，不提交到 Git。</p>
+      <template #footer>
+        <button type="button" class="btn-outline" @click="showAuthModal = false">取消</button>
+        <button type="button" class="btn-primary" @click="handleSaveAuth">保存</button>
+      </template>
+    </BioDialog>
 
     <!-- SMTP 测试发信 -->
     <MailComposeModal
@@ -563,59 +558,56 @@ const {
     />
 
     <!-- 批次重跑注释与回传 -->
-    <div v-if="showBatchRunModal" class="modal-backdrop" @click.self="showBatchRunModal = false">
-      <div class="modal-card narrow">
-        <div class="modal-header">
-          <h3>批次重跑注释与回传</h3>
-          <button type="button" class="close-btn" @click="showBatchRunModal = false">&times;</button>
-        </div>
-        <div class="modal-body">
-          <div class="auth-block">
-            <div class="auth-title">目标批次：{{ batchRunForm.batchName }}</div>
-            <div class="meta-sub">主题：{{ batchRunForm.subject }}</div>
-            <div class="meta-sub">序列附件：{{ batchRunForm.attachmentsDesc }}</div>
-          </div>
-          <div class="auth-block">
-            <div class="auth-title">重跑完成后的回传方式</div>
-            <div class="radio-group">
-              <label class="radio-item">
-                <input type="radio" v-model="batchRunForm.sendMode" value="only_pack" />
-                <span>仅注释与打包（不发送邮件）</span>
-              </label>
-              <label class="radio-item">
-                <input type="radio" v-model="batchRunForm.sendMode" value="self" />
-                <span>完成后发给自己测试（{{ configForm.account || configForm.smtp_account || '本人邮箱' }}）</span>
-              </label>
-              <label class="radio-item">
-                <input type="radio" v-model="batchRunForm.sendMode" value="custom" />
-                <span>完成后回传给指定收件人（留空则发往 {{ configForm.reply_to || '-' }}）</span>
-              </label>
-            </div>
-            <input
-              v-if="batchRunForm.sendMode === 'custom'"
-              v-model="batchRunForm.customTo"
-              type="text"
-              :placeholder="configForm.reply_to || '留空使用默认回传地址'"
-              class="key-input-plain"
-            />
-          </div>
-          <div class="auth-block">
-            <div class="auth-title">回传主题前缀与报告备注（可选）</div>
-            <input v-model="batchRunForm.subjectPrefix" type="text" placeholder="【自动】" class="key-input-plain" />
-            <input v-model="batchRunForm.extraNote" type="text" placeholder="追加写入 Word 报告备注" class="key-input-plain" />
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn-outline" @click="showBatchRunModal = false">取消</button>
-          <button type="button" class="btn-secondary" :disabled="runtime.running" @click="confirmBatchRun('self')">
-            重跑并发给自己
-          </button>
-          <button type="button" class="btn-primary" :disabled="runtime.running" @click="confirmBatchRun()">
-            开始重跑
-          </button>
-        </div>
+    <BioDialog
+      :open="showBatchRunModal"
+      title="批次重跑注释与回传"
+      size="sm"
+      @update:open="showBatchRunModal = $event"
+    >
+      <div class="auth-block">
+        <div class="auth-title">目标批次：{{ batchRunForm.batchName }}</div>
+        <div class="meta-sub">主题：{{ batchRunForm.subject }}</div>
+        <div class="meta-sub">序列附件：{{ batchRunForm.attachmentsDesc }}</div>
       </div>
-    </div>
+      <div class="auth-block">
+        <div class="auth-title">重跑完成后的回传方式</div>
+        <div class="radio-group">
+          <label class="radio-item">
+            <input type="radio" v-model="batchRunForm.sendMode" value="only_pack" />
+            <span>仅注释与打包（不发送邮件）</span>
+          </label>
+          <label class="radio-item">
+            <input type="radio" v-model="batchRunForm.sendMode" value="self" />
+            <span>完成后发给自己测试（{{ configForm.account || configForm.smtp_account || '本人邮箱' }}）</span>
+          </label>
+          <label class="radio-item">
+            <input type="radio" v-model="batchRunForm.sendMode" value="custom" />
+            <span>完成后回传给指定收件人（留空则发往 {{ configForm.reply_to || '-' }}）</span>
+          </label>
+        </div>
+        <input
+          v-if="batchRunForm.sendMode === 'custom'"
+          v-model="batchRunForm.customTo"
+          type="text"
+          :placeholder="configForm.reply_to || '留空使用默认回传地址'"
+          class="key-input-plain"
+        />
+      </div>
+      <div class="auth-block">
+        <div class="auth-title">回传主题前缀与报告备注（可选）</div>
+        <input v-model="batchRunForm.subjectPrefix" type="text" placeholder="【自动】" class="key-input-plain" />
+        <input v-model="batchRunForm.extraNote" type="text" placeholder="追加写入 Word 报告备注" class="key-input-plain" />
+      </div>
+      <template #footer>
+        <button type="button" class="btn-outline" @click="showBatchRunModal = false">取消</button>
+        <button type="button" class="btn-secondary" :disabled="runtime.running" @click="confirmBatchRun('self')">
+          重跑并发给自己
+        </button>
+        <button type="button" class="btn-primary" :disabled="runtime.running" @click="confirmBatchRun()">
+          开始重跑
+        </button>
+      </template>
+    </BioDialog>
 
     <!-- 发送已打包注释结果压缩包 -->
     <MailComposeModal

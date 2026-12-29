@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import UniversalUpload from '../../../components/common/UniversalUpload.vue'
+import { BioAlertBanner, BioEmptyState, BioMetricStrip, type BioMetricItem } from '../../../components/ui'
 import { usePhyloStore } from '../stores/usePhyloStore'
 
 const store = usePhyloStore()
@@ -24,6 +25,27 @@ function formatSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
+
+const profileMetricItems = computed<BioMetricItem[]>(() => {
+  const p = store.profile
+  if (!p) return []
+  return [
+    { key: 'seq', label: '序列条数', value: p.sequence_count, tone: 'blue' },
+    {
+      key: 'len',
+      label: '长度范围',
+      value: `${p.min_length.toLocaleString()} - ${p.max_length.toLocaleString()}`,
+      tone: 'teal',
+    },
+    { key: 'bases', label: '总碱基/残基', value: p.total_bases.toLocaleString(), tone: 'purple' },
+    {
+      key: 'align',
+      label: '对齐状态',
+      value: p.is_aligned ? '已等长对齐' : '未对齐',
+      tone: p.is_aligned ? 'green' : 'slate',
+    },
+  ]
+})
 </script>
 
 <template>
@@ -69,9 +91,13 @@ function formatSize(bytes: number): string {
     </div>
 
     <div class="file-list">
-      <div v-if="store.workspaceFiles.length === 0" class="empty-hint">
-        暂无序列文件，请先导入序列
-      </div>
+      <BioEmptyState
+        v-if="store.workspaceFiles.length === 0"
+        title="暂无序列文件"
+        description="请先导入或粘贴序列"
+        compact
+        icon="inbox"
+      />
       <div v-for="file in store.workspaceFiles" :key="file.name" class="file-item">
         <span class="file-ext">{{ file.ext.replace('.', '').toUpperCase() }}</span>
         <span class="file-name" :title="file.name">{{ file.name }}</span>
@@ -89,27 +115,16 @@ function formatSize(bytes: number): string {
         <span class="mol-tag">{{ store.profile.mol_type.toUpperCase() }}</span>
       </div>
 
-      <div class="profile-grid">
-        <div class="metric">
-          <div class="m-label">序列条数</div>
-          <div class="m-val">{{ store.profile.sequence_count }}</div>
-        </div>
-        <div class="metric">
-          <div class="m-label">长度范围</div>
-          <div class="m-val">{{ store.profile.min_length.toLocaleString() }} - {{ store.profile.max_length.toLocaleString() }}</div>
-        </div>
-        <div class="metric">
-          <div class="m-label">总碱基/残基</div>
-          <div class="m-val">{{ store.profile.total_bases.toLocaleString() }}</div>
-        </div>
-        <div class="metric">
-          <div class="m-label">对齐状态</div>
-          <div class="m-val">{{ store.profile.is_aligned ? '已等长对齐' : '未对齐' }}</div>
-        </div>
-      </div>
+      <BioMetricStrip :items="profileMetricItems" :columns="2" compact />
 
       <div v-if="store.profile.warnings.length > 0" class="warn-list">
-        <div v-for="(w, idx) in store.profile.warnings" :key="idx" class="warn-item">{{ w }}</div>
+        <BioAlertBanner
+          v-for="(w, idx) in store.profile.warnings"
+          :key="idx"
+          tone="warning"
+          :message="w"
+          compact
+        />
       </div>
     </div>
   </div>
@@ -141,10 +156,5 @@ function formatSize(bytes: number): string {
 .profile-badge.genome { background: #dcfce7; color: #166534; }
 .profile-badge.gene { background: #dbeafe; color: #1e40af; }
 .mol-tag { font-size: 11px; font-weight: 700; color: #475569; background: #e2e8f0; padding: 2px 7px; border-radius: 4px; }
-.profile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.metric { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; }
-.m-label { font-size: 10px; color: #64748b; }
-.m-val { font-size: 12px; font-weight: 700; color: #0f172a; margin-top: 2px; }
 .warn-list { display: flex; flex-direction: column; gap: 4px; }
-.warn-item { font-size: 11px; color: #92400e; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; padding: 6px 8px; line-height: 1.4; }
 </style>

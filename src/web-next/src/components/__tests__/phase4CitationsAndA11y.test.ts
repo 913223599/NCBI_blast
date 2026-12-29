@@ -91,10 +91,10 @@ describe('Phase 4 科研引文库接线、工作台语义按钮与结构蛋白�
     expect(w1.find('button.citations-btn').exists()).toBe(true)
 
     const w2 = mount(AnalysisView)
-    expect(w2.findAll('button.tool-card').length).toBe(6)
+    expect(w2.findAll('button.tool-card').length).toBe(7)
 
     const w3 = mount(OtherToolsView)
-    expect(w3.findAll('button.tool-card').length).toBe(2)
+    expect(w3.findAll('button.tool-card').length).toBe(3)
   })
 
   it('safeHtml 应为 Markdown 标题分配安全锚点并拦截 DOM Clobbering 非法 id', async () => {

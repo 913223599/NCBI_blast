@@ -4,6 +4,7 @@
  * 支持选择参考株，对比氨基酸长度差异、物理位置及功能产物注释。
  */
 import { ref, watch } from 'vue'
+import { BioStatusBadge } from '../../../../../../components/ui'
 import { getCatColor, getCategoryChinese, getAminoAcidVariation } from '../../utils/pangenomeVariants'
 import type { EnrichedOrthologCluster, GenePresenceEntry } from '../../types'
 
@@ -102,8 +103,11 @@ watch(
               <span v-if="sid === selectedBaselineSampleId" class="badge-ref-tag">参考株</span>
             </td>
             <td>
-              <span class="status-pill status-present" v-if="getPresence(cluster, sid)">存在</span>
-              <span class="status-pill status-absent" v-else>缺失</span>
+              <BioStatusBadge
+                :status="getPresence(cluster, sid) ? 'completed' : 'cancelled'"
+                :label="getPresence(cluster, sid) ? '存在' : '缺失'"
+                size="xs"
+              />
             </td>
             <td>
               <div class="variation-cell">

@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { onEvent } from '../../bridge'
 import { useI18n } from '../../locales'
+import { BioAlertBanner, BioStatusBadge } from '../ui'
 import CloudDbAuthTab from './cloud_db/CloudDbAuthTab.vue'
 import CloudDbConflictsTab from './cloud_db/CloudDbConflictsTab.vue'
 import CloudDbConnectionsTab from './cloud_db/CloudDbConnectionsTab.vue'
@@ -92,16 +93,16 @@ onUnmounted(() => {
     <header class="cloud-compact-header">
       <div class="cloud-header-left">
         <h2 class="cloud-main-title">{{ t('cloud_db.title') }}</h2>
-        <span class="cloud-driver-pill" :class="{ ready: connections.driverAvailable.value }">
-          <span class="p-status-dot" :class="{ active: connections.driverAvailable.value }"></span>
-          <span>
-            {{
-              connections.driverAvailable.value
-                ? t('cloud_db.driver_ready', { driver: connections.driverName.value })
-                : t('cloud_db.driver_missing', { driver: connections.driverName.value })
-            }}
-          </span>
-        </span>
+        <BioStatusBadge
+          :status="connections.driverAvailable.value ? 'completed' : 'warning'"
+          :pulse="connections.driverAvailable.value"
+          size="sm"
+          :label="
+            connections.driverAvailable.value
+              ? t('cloud_db.driver_ready', { driver: connections.driverName.value })
+              : t('cloud_db.driver_missing', { driver: connections.driverName.value })
+          "
+        />
       </div>
       <span class="cloud-secret-hint" :title="t('cloud_db.subtitle')">
         {{ t('cloud_db.secret_isolation_hint', { path: connections.secretStoreRel.value }) }}
@@ -113,9 +114,13 @@ onUnmounted(() => {
       <span>{{ t('cloud_db.loading') }}</span>
     </div>
 
-    <div v-if="connections.loadError.value" class="cloud-error-box">
-      <span>{{ connections.loadError.value }}</span>
-    </div>
+    <BioAlertBanner
+      v-if="connections.loadError.value"
+      tone="error"
+      :message="connections.loadError.value"
+      compact
+      style="margin-bottom: 12px"
+    />
 
     <div
       class="cloud-tablist"

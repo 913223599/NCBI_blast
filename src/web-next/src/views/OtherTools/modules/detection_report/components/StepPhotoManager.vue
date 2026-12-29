@@ -33,7 +33,7 @@ const emit = defineEmits<{
   (e: 'add-no-growth-groups', groupIds: string[], category: string): void
 }>()
 
-const { confirm } = useConfirmDialog()
+const { confirm: openConfirmDialog } = useConfirmDialog()
 const fileRef = ref<HTMLInputElement | null>(null)
 const kind = ref('plate')
 const caption = ref('')
@@ -172,7 +172,7 @@ function onRotatePhoto(photoId: string, angle: 90 | -90): void {
 }
 
 async function confirmRemove(photoId: string, filename: string): Promise<void> {
-  const ok = await confirm({
+  const ok = await openConfirmDialog({
     title: '删除样本附图',
     message: `确定移除附图「${filename}」？`,
     confirmText: '删除',

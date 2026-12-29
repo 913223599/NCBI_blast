@@ -7,6 +7,7 @@
  * 3. 展示无头浏览器（Playwright Chromium）启动检查状态、切换有头/无头及系统兜底并触发一键自修复。
  */
 import { computed, ref, watch } from 'vue'
+import { BioAlertBanner, BioDialog, BioStatusBadge } from '../../../components/ui'
 import type { BrowserEnvStatus, SangonAuthMeta } from '../sangonTypes'
 
 const props = defineProps<{
@@ -98,15 +99,14 @@ function handleRepairBrowser(): void {
 </script>
 
 <template>
-  <div v-if="visible" class="modal-backdrop" @click.self="emit('close')">
-    <div class="modal-card">
-      <div class="modal-header">
-        <h3>生工官网账号与无头浏览器配置</h3>
-        <button type="button" class="close-btn" @click="emit('close')">&times;</button>
-      </div>
-
-      <div class="modal-body">
-        <div v-if="hintText" class="hint-banner">{{ hintText }}</div>
+  <BioDialog
+    :open="visible"
+    title="生工官网账号与无头浏览器配置"
+    size="md"
+    @close="emit('close')"
+  >
+    <div class="sangon-acct-body">
+      <BioAlertBanner v-if="hintText" tone="info" :message="hintText" :compact="true" />
 
         <div class="status-row">
           <span>
@@ -170,20 +170,11 @@ function handleRepairBrowser(): void {
                 </template>
               </span>
             </div>
-            <span
-              :class="[
-                'env-badge',
-                !browserEnv
-                  ? 'muted'
-                  : !browserEnv.enabled
-                    ? 'muted'
-                    : browserEnv.ready
-                      ? 'ok'
-                      : 'warn'
-              ]"
-            >
-              {{ !browserEnv ? '未检测' : !browserEnv.enabled ? '已禁用' : browserEnv.ready ? '已就绪' : '需修复' }}
-            </span>
+            <BioStatusBadge
+              :status="!browserEnv || !browserEnv.enabled ? 'neutral' : browserEnv.ready ? 'completed' : 'warning'"
+              :label="!browserEnv ? '未检测' : !browserEnv.enabled ? '已禁用' : browserEnv.ready ? '已就绪' : '需修复'"
+              size="xs"
+            />
           </div>
 
           <div v-if="browserEnv?.effective_browsers_path" class="file-hint">
@@ -225,71 +216,28 @@ function handleRepairBrowser(): void {
               {{ repairingBrowser ? '检查修复中...' : '保存设置并检查浏览器' }}
             </button>
           </div>
-        </div>
-      </div>
-
-      <div class="modal-footer">
-        <button type="button" class="btn-outline" @click="emit('close')">取消</button>
-        <button
-          type="button"
-          class="btn-primary"
-          :disabled="busy || !accountInput.trim() || (!authMeta.password_ready && !passwordInput.trim())"
-          @click="handleSubmit"
-        >
-          保存配置
-        </button>
       </div>
     </div>
-  </div>
+
+    <template #footer>
+      <button type="button" class="btn-outline" @click="emit('close')">取消</button>
+      <button
+        type="button"
+        class="btn-primary"
+        :disabled="busy || !accountInput.trim() || (!authMeta.password_ready && !passwordInput.trim())"
+        @click="handleSubmit"
+      >
+        保存配置
+      </button>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-}
-
-.modal-card {
-  background: white;
-  border-radius: 12px;
-  width: 560px;
-  max-width: 92vw;
-  max-height: 90vh;
-  display: flex;
-  flex-direction: column;
-  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.15);
-}
-
-.modal-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 14px 20px;
-  border-bottom: 1px solid #e2e8f0;
-}
-.modal-header h3 { margin: 0; font-size: 15px; color: #0f172a; }
-.close-btn { background: none; border: none; font-size: 20px; cursor: pointer; color: #64748b; }
-
-.modal-body {
-  padding: 16px 20px;
+.sangon-acct-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  overflow-y: auto;
-}
-
-.hint-banner {
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1e40af;
-  border-radius: 8px;
-  padding: 8px 12px;
-  font-size: 12px;
 }
 
 .status-row {

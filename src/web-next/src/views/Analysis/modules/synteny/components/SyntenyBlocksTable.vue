@@ -4,6 +4,7 @@
  * 遵循无障碍可排序表格规范：表头 <th scope="col"> 内置 <button type="button">，仅当前排序列设置 aria-sort。
  */
 import { computed, ref } from 'vue'
+import { BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { formatLength } from '../../../../../utils/genomeTrackKernel'
 import type { SyntenyBlock, SyntenyResult, SyntenyUnalignedIsland } from '../types'
 
@@ -15,7 +16,11 @@ const emit = defineEmits<{
   (e: 'extract-region', payload: { genomeId: string; label: string; start: number; end: number; contigId?: string }): void
 }>()
 
-const subTab = ref<'blocks' | 'islands'>('blocks')
+const subTab = ref<string>('blocks')
+const subTabs = computed<BioTabItem[]>(() => [
+  { value: 'blocks', label: '共线性区块与结构变异', count: props.result.blocks.length, testId: 'synteny-subtab-blocks' },
+  { value: 'islands', label: '特异插入 / 缺失岛', count: props.result.islands.length, testId: 'synteny-subtab-islands' },
+])
 const eventFilter = ref<'all' | 'collinear' | 'inversion' | 'translocation'>('all')
 const sortCol = ref<'length_bp' | 'identity' | 'event_type'>('length_bp')
 const sortDir = ref<'ascending' | 'descending'>('descending')
@@ -61,37 +66,16 @@ function eventBadgeText(ev: SyntenyBlock['event_type']): string {
 
 <template>
   <div class="tables-wrap">
-    <div class="subtab-bar">
-      <div class="subtabs" role="tablist" aria-label="明细表视图">
-        <button
-          type="button"
-          role="tab"
-          data-testid="synteny-subtab-blocks"
-          class="subtab-btn"
-          :aria-selected="subTab === 'blocks'"
-          @click="subTab = 'blocks'"
-        >
-          共线性区块与结构变异 ({{ result.blocks.length }})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          data-testid="synteny-subtab-islands"
-          class="subtab-btn"
-          :aria-selected="subTab === 'islands'"
-          @click="subTab = 'islands'"
-        >
-          特异插入 / 缺失岛 ({{ result.islands.length }})
-        </button>
-      </div>
-
-      <div v-if="subTab === 'blocks'" class="filter-chips">
-        <button type="button" class="f-chip" :class="{ active: eventFilter === 'all' }" @click="eventFilter = 'all'">全部</button>
-        <button type="button" class="f-chip" :class="{ active: eventFilter === 'collinear' }" @click="eventFilter = 'collinear'">正向</button>
-        <button type="button" class="f-chip" :class="{ active: eventFilter === 'inversion' }" @click="eventFilter = 'inversion'">倒位</button>
-        <button type="button" class="f-chip" :class="{ active: eventFilter === 'translocation' }" @click="eventFilter = 'translocation'">易位</button>
-      </div>
-    </div>
+    <BioTabs v-model="subTab" :items="subTabs" aria-label="明细表视图">
+      <template #extra>
+        <div v-if="subTab === 'blocks'" class="filter-chips">
+          <button type="button" class="f-chip" :class="{ active: eventFilter === 'all' }" @click="eventFilter = 'all'">全部</button>
+          <button type="button" class="f-chip" :class="{ active: eventFilter === 'collinear' }" @click="eventFilter = 'collinear'">正向</button>
+          <button type="button" class="f-chip" :class="{ active: eventFilter === 'inversion' }" @click="eventFilter = 'inversion'">倒位</button>
+          <button type="button" class="f-chip" :class="{ active: eventFilter === 'translocation' }" @click="eventFilter = 'translocation'">易位</button>
+        </div>
+      </template>
+    </BioTabs>
 
     <!-- 共线性区块表 -->
     <div v-if="subTab === 'blocks'" class="table-scroll" role="region" aria-label="共线性区块表" tabindex="0">

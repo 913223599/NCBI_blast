@@ -10,6 +10,7 @@
  * 模板模式还支持插入/删除「占位孔」（保留位置但不分配噬菌体）。
  */
 import { computed, ref, watch } from 'vue'
+import { BioDialog } from '../../../../../components/ui'
 import { generateRowLayout, MAX_PLATE_CAPACITY } from '../../../../../utils/plateLayout'
 import type { PlateLayout, PlatePoint } from '../../../../../utils/plateLayout'
 
@@ -401,19 +402,16 @@ function confirm(): void {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="order-overlay" data-testid="plate-order-dialog" @click.self="emit('close')">
-      <div class="order-shell" role="dialog" aria-modal="true">
-        <header class="order-header">
-          <div>
-            <h3>{{ title }}</h3>
-            <p>先选拖拽模式再拖点位：{{ activeHint }}。顺序决定「第几个噬菌体分到哪个点位」。</p>
-          </div>
-          <button type="button" class="wb-btn-outline" data-testid="order-close-btn" @click="emit('close')">
-            关闭
-          </button>
-        </header>
-
+  <BioDialog
+    :open="open"
+    :title="title"
+    :subtitle="`先选拖拽模式再拖点位：${activeHint}。顺序决定「第几个噬菌体分到哪个点位」。`"
+    size="xl"
+    :teleport="true"
+    dialog-test-id="plate-order-dialog"
+    close-test-id="order-close-btn"
+    @close="emit('close')"
+  >
         <div class="mode-bar" data-testid="order-mode-bar">
           <button
             v-for="option in visibleModeOptions"
@@ -554,15 +552,13 @@ function confirm(): void {
           </aside>
         </div>
 
-        <footer class="order-footer">
+        <template #footer>
           <button type="button" class="wb-btn-outline" @click="emit('close')">取消</button>
           <button type="button" class="wb-btn-primary" data-testid="order-confirm-btn" @click="confirm">
             {{ confirmText }}
           </button>
-        </footer>
-      </div>
-    </div>
-  </Teleport>
+        </template>
+  </BioDialog>
 </template>
 
 <style scoped src="./PlateOrderDialog.css"></style>

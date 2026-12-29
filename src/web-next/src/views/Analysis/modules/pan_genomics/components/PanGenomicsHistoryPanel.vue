@@ -4,6 +4,7 @@
  * 支持搜索、状态筛选、时间排序、结果查阅、重命名、载入配置、取消及删除清理。
  */
 import { computed, ref } from 'vue'
+import { BioEmptyState, BioStatusBadge } from '../../../../../components/ui'
 import {
   formatDisplayTime,
   sortAnnotationTasks,
@@ -85,24 +86,6 @@ const filteredTasks = computed<PanGenomicsHistoryItem[]>(() => {
 
 function isActiveStatus(status: PanGenomicsHistoryItem['status']): boolean {
   return status === 'running' || status === 'queued' || status === 'pending'
-}
-
-function getStatusBadgeClass(status: PanGenomicsHistoryItem['status']): string {
-  switch (status) {
-    case 'completed':
-      return 'badge-success'
-    case 'running':
-      return 'badge-running'
-    case 'queued':
-    case 'pending':
-      return 'badge-queued'
-    case 'failed':
-      return 'badge-failed'
-    case 'cancelled':
-      return 'badge-cancelled'
-    default:
-      return 'badge-cancelled'
-  }
 }
 
 function getStatusLabel(item: PanGenomicsHistoryItem): string {
@@ -266,27 +249,30 @@ function formatSamplePreview(item: PanGenomicsHistoryItem): string {
       <span>正在读取历史记录...</span>
     </div>
 
-    <div v-else-if="tasks.length === 0" class="ph-empty">
-      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="1.6" aria-hidden="true">
-        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-        <polyline points="14 2 14 8 20 8" />
-        <line x1="16" y1="13" x2="8" y2="13" />
-        <line x1="16" y1="17" x2="8" y2="17" />
-      </svg>
-      <p class="ph-empty-title">暂无保存的分析记录</p>
-      <p class="ph-empty-desc">运行比较基因组学分析后，结果将自动保存在此，便于随时查阅。</p>
-    </div>
+    <BioEmptyState
+      v-else-if="tasks.length === 0"
+      title="暂无保存的分析记录"
+      description="运行比较基因组学分析后，结果将自动保存在此，便于随时查阅。"
+      :compact="true"
+      icon="history"
+    />
 
-    <div v-else-if="filteredTasks.length === 0" class="ph-empty">
-      <p class="ph-empty-title">未找到匹配的记录</p>
-      <button
-        type="button"
-        class="ph-reset-btn"
-        @click="searchQuery = ''; statusFilter = 'all'"
-      >
-        重置筛选条件
-      </button>
-    </div>
+    <BioEmptyState
+      v-else-if="filteredTasks.length === 0"
+      title="未找到匹配的记录"
+      :compact="true"
+      icon="search"
+    >
+      <template #actions>
+        <button
+          type="button"
+          class="ph-reset-btn"
+          @click="searchQuery = ''; statusFilter = 'all'"
+        >
+          重置筛选条件
+        </button>
+      </template>
+    </BioEmptyState>
 
     <ul v-else class="ph-list">
       <li
@@ -308,9 +294,7 @@ function formatSamplePreview(item: PanGenomicsHistoryItem): string {
         >
           <div class="ph-card-head">
             <span class="ph-card-name" :title="item.task_name">{{ item.task_name || item.task_id }}</span>
-            <span :class="['ph-status-badge', getStatusBadgeClass(item.status)]">
-              {{ getStatusLabel(item) }}
-            </span>
+            <BioStatusBadge :status="item.status" :label="getStatusLabel(item)" size="xs" />
           </div>
 
           <div class="ph-card-meta">

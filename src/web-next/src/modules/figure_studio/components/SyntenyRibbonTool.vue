@@ -4,6 +4,7 @@ import SearchableSampleSelect, {
   type SampleOption,
   type SampleOptionTag,
 } from '../../../components/common/SearchableSampleSelect.vue'
+import { BioTabs, type BioTabItem } from '../../../components/ui'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { useWorkflowBusStore } from '../../../stores/workflowBus'
@@ -34,6 +35,18 @@ const workflowBus = useWorkflowBusStore()
 
 type SourceMode = 'synteny_task' | 'assembly' | 'annotation'
 const sourceMode = ref<SourceMode>('annotation')
+
+const sourceModeTabs = computed<BioTabItem[]>(() => [
+  { value: 'synteny_task', label: '共线性', count: syntenyTasks.value.length },
+  { value: 'assembly', label: '拼接', count: assemblyTasks.value.length },
+  { value: 'annotation', label: '注释', count: annoTasks.value.length },
+])
+
+function onSelectSourceMode(val: string): void {
+  if (val === 'synteny_task' || val === 'assembly' || val === 'annotation') {
+    sourceMode.value = val
+  }
+}
 
 const syntenyTasks = ref<StudioSyntenySourceItem[]>([])
 const selectedSyntenyTaskId = ref<string>('')
@@ -418,32 +431,13 @@ onActivated(() => {
 
       <div class="field">
         <label>数据来源</label>
-        <div class="src-mode-tabs">
-          <button
-            type="button"
-            class="src-tab"
-            :class="{ active: sourceMode === 'synteny_task' }"
-            @click="sourceMode = 'synteny_task'"
-          >
-            共线性 ({{ syntenyTasks.length }})
-          </button>
-          <button
-            type="button"
-            class="src-tab"
-            :class="{ active: sourceMode === 'assembly' }"
-            @click="sourceMode = 'assembly'"
-          >
-            拼接 ({{ assemblyTasks.length }})
-          </button>
-          <button
-            type="button"
-            class="src-tab"
-            :class="{ active: sourceMode === 'annotation' }"
-            @click="sourceMode = 'annotation'"
-          >
-            注释 ({{ annoTasks.length }})
-          </button>
-        </div>
+        <BioTabs
+          :model-value="sourceMode"
+          :items="sourceModeTabs"
+          variant="pill"
+          aria-label="数据来源"
+          @update:model-value="onSelectSourceMode"
+        />
       </div>
 
       <!-- 来源 1：复用公共组件 SearchableSampleSelect 选择共线性任务 -->
@@ -635,29 +629,6 @@ onActivated(() => {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.src-mode-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-}
-.src-tab {
-  border: 1px solid #cbd5e1;
-  background: #f8fafc;
-  color: #475569;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 5px 4px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.src-tab.active {
-  background: #0f766e;
-  border-color: #0f766e;
-  color: #fff;
 }
 .track-item-badge {
   margin-left: 4px;

@@ -6,6 +6,7 @@
  * 2. 支持一键「恢复默认模板」、「设为自己 / 填回传地址」快捷填入，以及安全隔离的「发给自己测试」。
  */
 import { computed, ref, watch } from 'vue'
+import { BioDialog } from '../../../components/ui'
 
 export interface MailDraftPayload {
   to: string
@@ -167,14 +168,13 @@ function handleSubmit(toSelf: boolean): void {
 </script>
 
 <template>
-  <div v-if="visible" class="modal-backdrop" @click.self="emit('close')">
-    <div class="compose-card">
-      <div class="modal-header">
-        <h3>{{ title }}</h3>
-        <button class="close-btn" type="button" @click="emit('close')">&times;</button>
-      </div>
-
-      <div class="compose-body">
+  <BioDialog
+    :open="visible"
+    :title="title"
+    size="lg"
+    @close="emit('close')"
+  >
+    <div class="compose-body">
         <div class="context-banner">
           <div class="context-main">{{ contextTitle }}</div>
           <div v-if="attachSummary" class="context-sub">{{ attachSummary }}</div>
@@ -315,7 +315,7 @@ function handleSubmit(toSelf: boolean): void {
         <p v-if="safetyNote" class="safety-note">{{ safetyNote }}</p>
       </div>
 
-      <div class="modal-footer">
+      <template #footer>
         <button class="btn-outline" type="button" @click="emit('close')">取消</button>
         <button
           class="btn-secondary"
@@ -334,57 +334,11 @@ function handleSubmit(toSelf: boolean): void {
         >
           {{ sending ? '发送中...' : '发送邮件' }}
         </button>
-      </div>
-    </div>
-  </div>
+      </template>
+  </BioDialog>
 </template>
 
 <style scoped>
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-}
-
-.compose-card {
-  background: white;
-  border-radius: 12px;
-  width: 680px;
-  max-width: 94vw;
-  max-height: 92vh;
-  display: flex;
-  flex-direction: column;
-  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.18);
-  overflow: hidden;
-}
-
-.modal-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 14px 20px;
-  border-bottom: 1px solid #e2e8f0;
-  flex-shrink: 0;
-}
-
-.modal-header h3 {
-  margin: 0;
-  font-size: 15px;
-  color: #0f172a;
-}
-
-.close-btn {
-  background: none;
-  border: none;
-  font-size: 20px;
-  cursor: pointer;
-  color: #64748b;
-  line-height: 1;
-}
 
 .compose-body {
   padding: 16px 20px;

@@ -1,15 +1,22 @@
 <script setup lang="ts">
 /**
- * SyntenyResults - 共线性分析综合结果看板（线性图 / 点阵图 / 区块与特异岛表 / 矩阵与重排诊断）
+ * SyntenyResults - 共线性分析综合结果看板（复用 BioMetricStrip + BioTabs）
  */
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import {
+  BioAlertBanner,
+  BioMetricStrip,
+  BioTabs,
+  type BioMetricItem,
+  type BioTabItem,
+} from '../../../../../components/ui'
 import type { SyntenyResult } from '../types'
-import SyntenyLinearCanvas from './SyntenyLinearCanvas.vue'
-import SyntenyDotplotCanvas from './SyntenyDotplotCanvas.vue'
 import SyntenyBlocksTable from './SyntenyBlocksTable.vue'
+import SyntenyDotplotCanvas from './SyntenyDotplotCanvas.vue'
+import SyntenyLinearCanvas from './SyntenyLinearCanvas.vue'
 import SyntenyOverviewMatrix from './SyntenyOverviewMatrix.vue'
 
-defineProps<{
+const props = defineProps<{
   result: SyntenyResult
 }>()
 
@@ -21,7 +28,52 @@ const emit = defineEmits<{
   (e: 'extract-region', payload: { genomeId: string; label: string; start: number; end: number; contigId?: string }): void
 }>()
 
-const activeView = ref<'linear' | 'dotplot' | 'tables' | 'overview'>('linear')
+const activeView = ref<string>('linear')
+
+const metricItems = computed<BioMetricItem[]>(() => [
+  {
+    key: 'blocks',
+    label: '共线性区块',
+    value: props.result.summary.total_blocks,
+    sub: `正向 ${props.result.summary.collinear_blocks} · 易位 ${props.result.summary.translocation_blocks}`,
+    tone: 'blue',
+  },
+  {
+    key: 'inversions',
+    label: '倒位区块',
+    value: props.result.summary.inversion_blocks,
+    sub: '反向互补结构重排',
+    tone: 'red',
+  },
+  {
+    key: 'islands',
+    label: '特异插入 / 缺失岛',
+    value: props.result.summary.island_count,
+    sub: '支持一键提取发 BLAST',
+    tone: 'amber',
+  },
+  {
+    key: 'coverage',
+    label: '平均共线性覆盖度',
+    value: `${props.result.summary.mean_coverage_pct}%`,
+    sub: '成对共线性覆盖均值',
+    tone: 'green',
+  },
+  {
+    key: 'identity',
+    label: '平均序列一致度',
+    value: `${props.result.summary.mean_identity}%`,
+    sub: '区块长度加权一致度',
+    tone: 'teal',
+  },
+])
+
+const viewTabs: BioTabItem[] = [
+  { value: 'linear', label: '线性共线性丝带图', testId: 'synteny-tab-linear' },
+  { value: 'dotplot', label: '成对点阵图 (Dotplot)', testId: 'synteny-tab-dotplot' },
+  { value: 'tables', label: '区块 / 结构变异 / 特异岛表', testId: 'synteny-tab-tables' },
+  { value: 'overview', label: 'ANI 汇总与 Contig 重排诊断', testId: 'synteny-tab-overview' },
+]
 </script>
 
 <template>
@@ -53,82 +105,13 @@ const activeView = ref<'linear' | 'dotplot' | 'tables' | 'overview'>('linear')
       </div>
     </div>
 
-    <div v-if="result.warnings.length > 0" class="warn-banner">
+    <BioAlertBanner v-if="result.warnings.length > 0" tone="warning">
       <p v-for="(w, idx) in result.warnings" :key="'w-' + idx">{{ w }}</p>
-    </div>
+    </BioAlertBanner>
 
-    <!-- 5 宫格核心统计指标 -->
-    <div class="metrics-strip">
-      <div class="m-card blue">
-        <span class="m-lbl">共线性区块</span>
-        <strong class="m-val">{{ result.summary.total_blocks }}</strong>
-        <small>正向 {{ result.summary.collinear_blocks }} · 易位 {{ result.summary.translocation_blocks }}</small>
-      </div>
-      <div class="m-card red">
-        <span class="m-lbl">倒位区块</span>
-        <strong class="m-val">{{ result.summary.inversion_blocks }}</strong>
-        <small>反向互补结构重排</small>
-      </div>
-      <div class="m-card amber">
-        <span class="m-lbl">特异插入 / 缺失岛</span>
-        <strong class="m-val">{{ result.summary.island_count }}</strong>
-        <small>支持一键提取发 BLAST</small>
-      </div>
-      <div class="m-card green">
-        <span class="m-lbl">平均共线性覆盖度</span>
-        <strong class="m-val">{{ result.summary.mean_coverage_pct }}%</strong>
-        <small>成对共线性覆盖均值</small>
-      </div>
-      <div class="m-card teal">
-        <span class="m-lbl">平均序列一致度</span>
-        <strong class="m-val">{{ result.summary.mean_identity }}%</strong>
-        <small>区块长度加权一致度</small>
-      </div>
-    </div>
+    <BioMetricStrip :items="metricItems" :columns="5" />
 
-    <!-- 4 视图导航标签页 -->
-    <div class="view-tabs" role="tablist" aria-label="共线性分析视图">
-      <button
-        type="button"
-        role="tab"
-        data-testid="synteny-tab-linear"
-        class="v-tab"
-        :aria-selected="activeView === 'linear'"
-        @click="activeView = 'linear'"
-      >
-        线性共线性丝带图
-      </button>
-      <button
-        type="button"
-        role="tab"
-        data-testid="synteny-tab-dotplot"
-        class="v-tab"
-        :aria-selected="activeView === 'dotplot'"
-        @click="activeView = 'dotplot'"
-      >
-        成对点阵图 (Dotplot)
-      </button>
-      <button
-        type="button"
-        role="tab"
-        data-testid="synteny-tab-tables"
-        class="v-tab"
-        :aria-selected="activeView === 'tables'"
-        @click="activeView = 'tables'"
-      >
-        区块 / 结构变异 / 特异岛表
-      </button>
-      <button
-        type="button"
-        role="tab"
-        data-testid="synteny-tab-overview"
-        class="v-tab"
-        :aria-selected="activeView === 'overview'"
-        @click="activeView = 'overview'"
-      >
-        ANI 汇总与 Contig 重排诊断
-      </button>
-    </div>
+    <BioTabs v-model="activeView" :items="viewTabs" aria-label="共线性分析视图" />
 
     <div class="view-stage">
       <SyntenyLinearCanvas
@@ -232,69 +215,6 @@ const activeView = ref<'linear' | 'dotplot' | 'tables' | 'overview'>('linear')
 }
 .warn-banner p {
   margin: 0;
-}
-.metrics-strip {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-@media (max-width: 1080px) {
-  .metrics-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-.m-card {
-  background: #fff;
-  border: 1px solid #e2e8f0;
-  border-left: 3px solid #2563eb;
-  border-radius: 8px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.m-card.red { border-left-color: #dc2626; }
-.m-card.amber { border-left-color: #d97706; }
-.m-card.green { border-left-color: #16a34a; }
-.m-card.teal { border-left-color: #0d9488; }
-.m-lbl {
-  font-size: 11px;
-  color: #64748b;
-  font-weight: 600;
-}
-.m-val {
-  font-size: 19px;
-  color: #0f172a;
-}
-.m-card small {
-  font-size: 10.5px;
-  color: #94a3b8;
-}
-.view-tabs {
-  display: flex;
-  gap: 6px;
-  border-bottom: 1px solid #e2e8f0;
-  overflow-x: auto;
-}
-.v-tab {
-  position: relative;
-  border: none;
-  background: transparent;
-  padding: 9px 14px;
-  font-size: 13px;
-  font-weight: 600;
-  color: #64748b;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.v-tab[aria-selected='true'] {
-  color: #2563eb;
-}
-.v-tab[aria-selected='true']::after {
-  content: '';
-  position: absolute;
-  inset: auto 6px 0;
-  border-block-end: 2.5px solid #2563eb;
 }
 .view-stage {
   min-height: 300px;

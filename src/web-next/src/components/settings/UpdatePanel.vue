@@ -13,6 +13,7 @@ import { apiGet, apiPost } from '../../bridge/electron-bridge'
 import { useAppStore } from '../../stores/app'
 import { APP_VERSION } from '../../utils/appMeta'
 import { createLogger } from '../../utils/logger'
+import { BioAlertBanner, BioDialog } from '../ui'
 import SpadesUpdateCard from './SpadesUpdateCard.vue'
 const logger = createLogger('UpdatePanel')
 
@@ -453,12 +454,18 @@ onMounted(() => {
     <!-- 3.5 SPAdes 拼接引擎跟踪升级卡片 -->
     <SpadesUpdateCard />
 
-    <!-- 4. 重启提示对话框 (Modal) -->
-    <div v-if="showRestartModal" class="modal-overlay">
-      <div class="modal-container">
-        <div class="modal-header">
+    <!-- 4. 重启提示对话框 -->
+    <BioDialog
+      :open="showRestartModal"
+      size="sm"
+      :close-on-backdrop="!isRelaunching"
+      :show-close-button="!isRelaunching"
+      @update:open="(v) => { if (!isRelaunching) showRestartModal = v }"
+    >
+      <template #header>
+        <div class="modal-header-inner">
           <div class="modal-icon-success">
-            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.5">
               <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
               <polyline points="22 4 12 14.01 9 11.01"></polyline>
             </svg>
@@ -468,27 +475,25 @@ onMounted(() => {
             <p>最新代码已写入本地。</p>
           </div>
         </div>
+      </template>
 
-        <div class="modal-body">
-          <p class="modal-p">
-            为加载最新的前端界面与后端代码，建议<strong>立即重启应用</strong>。
-          </p>
-          <div class="alert-box">
-            <span>应用将关闭后台进程并自动重启。</span>
-          </div>
-        </div>
-
-        <div class="modal-footer">
-          <button type="button" class="p-btn p-btn-outline" @click="showRestartModal = false" :disabled="isRelaunching">
-            稍后手动重启
-          </button>
-          <button type="button" class="p-btn p-btn-primary btn-relaunch" @click="handleRelaunchApp" :disabled="isRelaunching">
-            <span v-if="isRelaunching" class="spinner white"></span>
-            <span>{{ isRelaunching ? '正在关闭并唤醒...' : '立即重启应用' }}</span>
-          </button>
-        </div>
+      <div class="modal-body-stack">
+        <p class="modal-p">
+          为加载最新的前端界面与后端代码，建议<strong>立即重启应用</strong>。
+        </p>
+        <BioAlertBanner tone="info" compact message="应用将关闭后台进程并自动重启。" />
       </div>
-    </div>
+
+      <template #footer>
+        <button type="button" class="p-btn p-btn-outline" @click="showRestartModal = false" :disabled="isRelaunching">
+          稍后手动重启
+        </button>
+        <button type="button" class="p-btn p-btn-primary btn-relaunch" @click="handleRelaunchApp" :disabled="isRelaunching">
+          <span v-if="isRelaunching" class="spinner white"></span>
+          <span>{{ isRelaunching ? '正在关闭并唤醒...' : '立即重启应用' }}</span>
+        </button>
+      </template>
+    </BioDialog>
   </div>
 </template>
 

@@ -15,6 +15,7 @@ import { useAppStore } from '../../stores/app'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import SearchableSampleSelect from '../common/SearchableSampleSelect.vue'
 import type { SampleOption } from '../common/SearchableSampleSelect.vue'
+import { BioDialog, BioEmptyState } from '../ui'
 import {
   formatAnalysisModuleLabel,
   resolveRecordOriginalCode,
@@ -242,19 +243,16 @@ onMounted(() => {
 </script>
 
 <template>
-  <div v-if="open" class="wb-dialog-overlay" data-testid="batch-link-tasks-modal" @click.self="emit('close')">
-    <div class="wb-dialog-content batch-link-card">
-      <div class="wb-dialog-header">
-        <div>
-          <h3 class="modal-title">关联生信分析任务</h3>
-          <p class="modal-sub">
-            将已完成的全基因组注释、噬菌体结构、前噬菌体扫描或组装任务关联到菌毒种库样本；绑定注释/结构后自动刷新尾丝与防御特征。
-          </p>
-        </div>
-        <button type="button" class="close-x-btn" aria-label="关闭" @click="emit('close')">&times;</button>
-      </div>
-
-      <div class="wb-dialog-body batch-body">
+  <BioDialog
+    :open="open"
+    title="关联生信分析任务"
+    subtitle="将已完成的全基因组注释、噬菌体结构、前噬菌体扫描或组装任务关联到菌毒种库样本；绑定注释/结构后自动刷新尾丝与防御特征。"
+    size="xl"
+    surface-class="wb-dialog-content"
+    dialog-test-id="batch-link-tasks-modal"
+    @close="emit('close')"
+  >
+    <div class="batch-body">
         <!-- 1. 自动匹配推荐区 -->
         <section v-if="autoCandidates.length > 0" class="auto-box" data-testid="batch-auto-candidates">
           <div class="auto-head">
@@ -323,9 +321,12 @@ onMounted(() => {
         </div>
 
         <div v-if="loading" class="empty-state">正在读取已完成的生信分析任务...</div>
-        <div v-else-if="filteredTasks.length === 0" class="empty-state">
-          {{ linkStateFilter === 'unlinked' ? '所有已完成生信任务均已关联样本' : '暂无符合条件的已完成生信任务' }}
-        </div>
+        <BioEmptyState
+          v-else-if="filteredTasks.length === 0"
+          :title="linkStateFilter === 'unlinked' ? '所有已完成生信任务均已关联样本' : '暂无符合条件的已完成生信任务'"
+          :compact="true"
+          icon="inbox"
+        />
         <div v-else class="task-rows">
           <div v-for="task in filteredTasks" :key="tKey(task)" class="task-row" data-testid="batch-task-row">
             <div class="task-info">
@@ -369,7 +370,8 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="wb-dialog-footer batch-footer">
+    <template #footer>
+      <div class="batch-footer">
         <button
           type="button"
           class="wb-btn-outline"
@@ -381,8 +383,8 @@ onMounted(() => {
         </button>
         <button type="button" class="wb-btn-primary" @click="emit('close')">完成</button>
       </div>
-    </div>
-  </div>
+    </template>
+  </BioDialog>
 </template>
 
 <style scoped>

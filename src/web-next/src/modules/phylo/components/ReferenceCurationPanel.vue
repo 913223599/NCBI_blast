@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { BioAlertBanner, BioEmptyState } from '../../../components/ui'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { ReferenceCandidate } from '../types/phylo'
 
@@ -156,9 +157,12 @@ function onRoleChange(acc: string, ev: Event) {
       </template>
     </div>
 
-    <div v-if="outgroupCount === 0 && store.referenceCandidates.length > 0" class="warn-banner">
-      当前未指定外群，建议调大「自动外群数」重选，或在下方将至少 1 条同科不同属参考株标为 Outgroup。
-    </div>
+    <BioAlertBanner
+      v-if="outgroupCount === 0 && store.referenceCandidates.length > 0"
+      tone="warning"
+      compact
+      message="当前未指定外群，建议调大「自动外群数」重选，或在下方将至少 1 条同科不同属参考株标为 Outgroup。"
+    />
 
     <input
       v-model="filterText"
@@ -166,9 +170,13 @@ function onRoleChange(acc: string, ev: Event) {
       placeholder="筛选 登录号 / 名称 / 属 / 科 / 宿主..."
     />
 
-    <div v-if="filteredCandidates.length === 0" class="empty-box">
-      请先执行「ANI 近邻预筛」或点击右上角「自动生成推荐集」。
-    </div>
+    <BioEmptyState
+      v-if="filteredCandidates.length === 0"
+      title="暂无参考候选序列"
+      description="请先执行「ANI 近邻预筛」或点击右上角「自动生成推荐集」。"
+      compact
+      icon="search"
+    />
 
     <div v-else class="ref-list">
       <div
@@ -257,9 +265,7 @@ function onRoleChange(acc: string, ev: Event) {
 .btn-load-more { width: 100%; padding: 6px 8px; border: 1px dashed #cbd5e1; border-radius: 6px; background: #f8fafc; color: #2563eb; font-size: 11px; font-weight: 600; cursor: pointer; }
 .ref-desc { font-size: 10px; font-weight: 600; color: #334155; line-height: 1.3; }
 .og-warn { color: #dc2626; }
-.warn-banner { font-size: 11px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 6px 8px; }
 .neo-input { width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 8px; font-size: 12px; box-sizing: border-box; }
-.empty-box { text-align: center; padding: 18px 10px; font-size: 11px; color: #94a3b8; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; }
 .ref-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
 .ref-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 7px; padding: 7px 8px; display: flex; flex-direction: column; gap: 4px; }
 .ref-query { border-color: #fecaca; background: #fef2f2; }

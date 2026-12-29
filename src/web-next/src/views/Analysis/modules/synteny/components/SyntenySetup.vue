@@ -4,6 +4,7 @@
  * 复用公共组件 SearchableSampleSelect (displayMode="inline") 展示拼接/注释/菌毒种库历史卡片，严格防溢出。
  */
 import { computed, ref, watch } from 'vue'
+import { BioTabs, type BioTabItem } from '../../../../../components/ui'
 import SearchableSampleSelect, {
   type SampleOption,
   type SampleOptionTag,
@@ -37,8 +38,13 @@ const emit = defineEmits<{
 
 const { openNativeFileDialog, resolveBatchFilePaths } = useLocalFileTransfer()
 
-type SourceTab = 'assembly' | 'annotation' | 'biobank' | 'file'
-const activeTab = ref<SourceTab>('assembly')
+const activeTab = ref<string>('assembly')
+const sourceTabs = computed<BioTabItem[]>(() => [
+  { value: 'assembly', label: '拼接任务', count: props.sources.assemblies.length },
+  { value: 'annotation', label: '注释任务', count: props.sources.annotations.length },
+  { value: 'biobank', label: '菌毒种库', count: props.sources.biobank_samples.length },
+  { value: 'file', label: '本地文件' },
+])
 const localFileInputRef = ref<HTMLInputElement | null>(null)
 const draggingIdx = ref<number | null>(null)
 const showAdvanced = ref(false)
@@ -380,55 +386,18 @@ function handleNameKeydown(event: KeyboardEvent): void {
     <div class="setup-grid">
       <!-- 左栏：多源历史记录卡片选择池 -->
       <section class="panel-card pool-card">
-        <div class="panel-head">
-          <div class="tablist" role="tablist" aria-label="基因组数据来源">
+        <BioTabs v-model="activeTab" :items="sourceTabs" aria-label="基因组数据来源">
+          <template #extra>
             <button
               type="button"
-              role="tab"
-              class="tab-btn"
-              :aria-selected="activeTab === 'assembly'"
-              @click="activeTab = 'assembly'"
+              class="btn-ghost"
+              :disabled="isSourcesLoading"
+              @click="emit('refresh-sources')"
             >
-              拼接任务 ({{ sources.assemblies.length }})
+              刷新
             </button>
-            <button
-              type="button"
-              role="tab"
-              class="tab-btn"
-              :aria-selected="activeTab === 'annotation'"
-              @click="activeTab = 'annotation'"
-            >
-              注释任务 ({{ sources.annotations.length }})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="tab-btn"
-              :aria-selected="activeTab === 'biobank'"
-              @click="activeTab = 'biobank'"
-            >
-              菌毒种库 ({{ sources.biobank_samples.length }})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="tab-btn"
-              :aria-selected="activeTab === 'file'"
-              @click="activeTab = 'file'"
-            >
-              本地文件
-            </button>
-          </div>
-
-          <button
-            type="button"
-            class="btn-ghost"
-            :disabled="isSourcesLoading"
-            @click="emit('refresh-sources')"
-          >
-            刷新
-          </button>
-        </div>
+          </template>
+        </BioTabs>
 
         <SearchableSampleSelect
           v-if="activeTab === 'assembly'"

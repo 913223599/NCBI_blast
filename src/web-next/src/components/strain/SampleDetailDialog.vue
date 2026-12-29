@@ -1,13 +1,19 @@
 <template>
-  <div class="wb-dialog-overlay" @click.self="emit('close')">
-    <div class="wb-dialog-content detail-dialog">
-      <div class="wb-dialog-header">
+  <BioDialog
+    :open="true"
+    size="xl"
+    :show-close-button="false"
+    :body-padding="false"
+    @close="emit('close')"
+  >
+    <template #header>
+      <div class="detail-header-inner">
         <div class="header-left">
           <div class="icon-wrapper">
             <AppIcon :name="resolveSampleTypeIcon(record.sampleType)" :size="22" />
           </div>
           <div>
-            <h3 class="dialog-title">样本详情</h3>
+            <h1 class="dialog-title">样本详情</h1>
             <p class="dialog-subtitle">{{ record.name }}</p>
           </div>
         </div>
@@ -28,6 +34,7 @@
           </button>
         </div>
       </div>
+    </template>
 
       <!-- 顶部发起分析动作区 -->
       <div v-if="!isEditing" class="dispatch-bar" data-testid="detail-dispatch-bar">
@@ -629,17 +636,17 @@
         </div>
       </div>
 
-      <div class="wb-dialog-footer">
+      <template #footer>
         <button type="button" class="wb-btn-outline footer-btn" @click="emit('close')">关闭</button>
         <button v-if="isEditing" type="button" class="btn-save footer-btn" @click="handleSave">保存更改</button>
-      </div>
-    </div>
-  </div>
+      </template>
+  </BioDialog>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
+import { BioDialog } from '../ui'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { formatTiterScientific } from '../../utils/titerFormat'
@@ -786,6 +793,13 @@ const nonLyticLinkCount = computed(() => {
 </script>
 
 <style scoped>
+.detail-header-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
 .detail-dialog {
   width: 720px;
 }

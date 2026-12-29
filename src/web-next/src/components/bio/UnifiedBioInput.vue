@@ -601,13 +601,7 @@ defineExpose({
   border: 2px solid #93c5fd;
   border-top-color: #1d4ed8;
   border-radius: 50%;
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: bio-spin 0.9s linear infinite;
 }
 
 .single-contig-bar {
