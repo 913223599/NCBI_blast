@@ -6,6 +6,7 @@ AssemblyManager - 基因组组装管理器
 
 import asyncio
 import json
+import math
 import time
 import logging
 from pathlib import Path
@@ -35,6 +36,43 @@ class AssemblyManager:
         
         # 活跃任务追踪 (用于强制停止)
         self.active_steps: Dict[str, Any] = {}
+
+    @staticmethod
+    def _resolve_pipeline_duration(raw_elapsed: float, stats: Dict[str, Any]) -> float:
+        """计算流水线实际运行耗时；缓存跳过导致实测极短时复用 manifest 记录耗时。"""
+        safe_elapsed = max(0.0, float(raw_elapsed))
+        manifest_dur = stats.get("duration_seconds")
+        if (
+            safe_elapsed < 0.05
+            and not isinstance(manifest_dur, bool)
+            and isinstance(manifest_dur, (int, float))
+            and math.isfinite(float(manifest_dur))
+            and float(manifest_dur) > 0.0
+        ):
+            return round(float(manifest_dur), 2)
+        return round(safe_elapsed, 2) if safe_elapsed >= 0.01 else round(safe_elapsed, 4)
+
+    @staticmethod
+    def _build_persisted_results(stats: Dict[str, Any]) -> Dict[str, Any]:
+        """构建落盘至 assembly_tasks.results 的标准化指标摘要。"""
+        total_len = int(stats.get("total_length", 0) or 0)
+        n50_val = int(stats.get("n50", 0) or 0)
+        max_len = int(stats.get("max_contig_length", 0) or 0)
+        effective_max = max_len if max_len > 0 else (n50_val if n50_val > 0 else total_len)
+        persisted: Dict[str, Any] = {
+            "total_length": total_len,
+            "contigs": int(stats.get("contigs", 0) or 0),
+            "n50": n50_val,
+            "gc_percent": float(stats.get("gc_percent", 0.0) or 0.0),
+            "is_circular": bool(stats.get("is_circular", False)),
+            "avg_depth": float(stats.get("avg_depth", 0.0) or 0.0),
+            "max_contig_length": effective_max,
+        }
+        if stats.get("engine"):
+            persisted["engine"] = str(stats["engine"])
+        if stats.get("engine_version"):
+            persisted["engine_version"] = str(stats["engine_version"])
+        return persisted
 
     def stop_task(self, task_id: str) -> Optional[str]:
         """强制停止指定任务"""
@@ -108,7 +146,8 @@ class AssemblyManager:
             assembly_db.update_task_progress(task_id, "ERROR", 0, "failed", error=err_msg)
             return {"status": "error", "message": err_msg}
 
-        # 2. 初始化上下文
+        # 2. 初始化上下文与实际运行计时起点（不计排队等待时长）
+        pipeline_started_mono = time.monotonic()
         ctx = PipelineContext(task_id, task_dir, config)
         ctx.update("r1", r1_path)
         if r2_path and r2_path.exists():
@@ -264,16 +303,18 @@ class AssemblyManager:
                             self.logger.warning(f"任务 {task_id} CheckV 评估失败（不影响组装结果）: {cv_exc}")
 
                 is_finalized = True
-                assembly_db.update_task_progress(task_id, "COMPLETED", 100, "completed")
-                assembly_db.update_task_metrics(
+                duration_seconds = self._resolve_pipeline_duration(
+                    time.monotonic() - pipeline_started_mono,
+                    stats,
+                )
+                stats["duration_seconds"] = duration_seconds
+                persisted_results = self._build_persisted_results(stats)
+                assembly_db.finalize_task(
                     task_id,
-                    total_length=stats.get("total_length", 0),
-                    contig_count=stats.get("contigs", 0),
-                    n50=stats.get("n50", 0),
-                    gc_content=stats.get("gc_percent", 0.0),
-                    is_circular=stats.get("is_circular", False),
-                    avg_depth=stats.get("avg_depth", 0.0),
-                    max_contig_length=stats.get("max_contig_length", 0)
+                    "completed",
+                    results=persisted_results,
+                    duration_seconds=duration_seconds,
+                    last_step="COMPLETED",
                 )
 
                 # 广播成功事件
@@ -283,6 +324,7 @@ class AssemblyManager:
                     "progress": 100,
                     "status": "success",
                     "stats": stats,
+                    "duration_seconds": duration_seconds,
                     "fasta_path": str(asm_fasta) if asm_fasta else None
                 })
 
@@ -290,6 +332,7 @@ class AssemblyManager:
                     "status": "success",
                     "task_id": task_id,
                     "stats": stats,
+                    "duration_seconds": duration_seconds,
                     "fasta_path": str(asm_fasta) if asm_fasta else None
                 }
             else:

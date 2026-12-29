@@ -65,7 +65,7 @@ export interface AssemblyTaskItem {
   results?: AssemblyStats | null;
   created_at: number;
   updated_at: number;
-  duration_seconds?: number;
+  duration_seconds?: number | null;
   queue_position?: number;
 }
 
@@ -231,7 +231,7 @@ export interface AssemblyResultData {
   fasta_size_bytes?: number;
   created_at?: number;
   updated_at?: number;
-  duration_seconds?: number;
+  duration_seconds?: number | null;
 }
 
 export interface AssemblyQueueStatus {

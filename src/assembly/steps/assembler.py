@@ -655,6 +655,13 @@ class AssemblerStep(BaseAssemblyStep):
                     stats["max_contig_length"] = int(m_data.get("max_contig_length") or 0)
                     stats["gc_percent"] = float(m_data.get("gc_percent") or 0.0)
                     stats["is_circular"] = bool(m_data.get("is_circular", False))
+                    raw_dur = m_data.get("duration_seconds")
+                    if not isinstance(raw_dur, bool) and isinstance(raw_dur, (int, float)) and raw_dur > 0:
+                        stats["duration_seconds"] = round(float(raw_dur), 2)
+                    if m_data.get("engine"):
+                        stats["engine"] = str(m_data["engine"])
+                    if m_data.get("engine_version"):
+                        stats["engine_version"] = str(m_data["engine_version"])
                     if stats["n50"] > 0 and stats["gc_percent"] > 0.0 and stats["avg_depth"] > 0.0:
                         return True
             except Exception as e:

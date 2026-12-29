@@ -110,6 +110,42 @@ function formatKb(bp?: number): string {
   return `${bp} bp`;
 }
 
+const resolvedDurationSeconds = computed<number | null>(() => {
+  const candidates = [props.result?.duration_seconds, props.task?.duration_seconds];
+  for (const raw of candidates) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw;
+    }
+  }
+  return null;
+});
+
+function formatDuration(seconds: number | null): string {
+  if (seconds === null) return '--';
+  if (seconds < 0.1) return '< 0.1s';
+  if (seconds < 1) return `${seconds.toFixed(1)}s`;
+  const totalSec = Math.round(seconds);
+  if (totalSec < 60) return `${totalSec}s`;
+  if (totalSec < 3600) {
+    const mins = Math.floor(totalSec / 60);
+    const remSec = totalSec % 60;
+    return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  }
+  const hours = Math.floor(totalSec / 3600);
+  const remMins = Math.floor((totalSec % 3600) / 60);
+  const remSec = totalSec % 60;
+  if (remSec > 0) return `${hours}h ${remMins}m ${remSec}s`;
+  if (remMins > 0) return `${hours}h ${remMins}m`;
+  return `${hours}h`;
+}
+
+const formattedDuration = computed<string>(() => formatDuration(resolvedDurationSeconds.value));
+
+const durationTooltip = computed<string>(() => {
+  const sec = resolvedDurationSeconds.value;
+  return sec !== null ? `${sec.toFixed(1)}s` : '';
+});
+
 async function copyFastaPath() {
   const p = props.result?.fasta_path;
   if (p) {
@@ -403,7 +439,7 @@ const canSendAssemblyFasta = computed(() =>
             <span class="dot">·</span>
             <span>{{ t('assembly.results.type') }}: <b>{{ task.sample_type || 'BACTERIA' }}</b></span>
             <span class="dot">·</span>
-            <span>{{ t('assembly.results.duration') }}: <b>{{ task.duration_seconds ? `${Math.round(task.duration_seconds)}s` : t('assembly.results.done') }}</b></span>
+            <span :title="durationTooltip">{{ t('assembly.results.duration') }}: <b data-testid="assembly-duration-value">{{ formattedDuration }}</b></span>
           </div>
         </div>
       </div>

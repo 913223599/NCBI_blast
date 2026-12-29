@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import closing
 import json
 import logging
+import math
 from pathlib import Path
 import sqlite3
 import time
@@ -175,6 +176,21 @@ class AssemblyDB(BaseTaskDB):
                 )
             conn.commit()
 
+    def update_task_duration(self, task_id: str, duration_seconds: float) -> None:
+        """回填任务耗时（秒），不修改 updated_at，避免污染历史任务时间戳。"""
+        if isinstance(duration_seconds, bool) or not isinstance(duration_seconds, (int, float)):
+            return
+        val = float(duration_seconds)
+        if not math.isfinite(val) or val <= 0.0:
+            return
+        rounded = round(val, 2) if val >= 0.01 else round(val, 4)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE assembly_tasks SET duration_seconds = ? WHERE id = ?",
+                (rounded, task_id),
+            )
+            conn.commit()
+
     def update_task_metrics(
         self,
         task_id: str,
@@ -185,6 +201,7 @@ class AssemblyDB(BaseTaskDB):
         is_circular: bool = False,
         avg_depth: float = 0.0,
         max_contig_length: int = 0,
+        duration_seconds: Optional[float] = None,
     ) -> None:
         """记录组装产物的统计指标"""
         now = float(self._now_value())
@@ -199,11 +216,28 @@ class AssemblyDB(BaseTaskDB):
             "max_contig_length": effective_max,
         }
         results_str = json.dumps(results_obj, cls=BioJsonEncoder)
+        valid_duration: Optional[float] = None
+        if (
+            duration_seconds is not None
+            and not isinstance(duration_seconds, bool)
+            and isinstance(duration_seconds, (int, float))
+            and math.isfinite(float(duration_seconds))
+            and float(duration_seconds) > 0.0
+        ):
+            raw_d = float(duration_seconds)
+            valid_duration = round(raw_d, 2) if raw_d >= 0.01 else round(raw_d, 4)
+
         with closing(self._connect()) as conn:
-            conn.execute(
-                "UPDATE assembly_tasks SET results = ?, updated_at = ? WHERE id = ?",
-                (results_str, now, task_id),
-            )
+            if valid_duration is not None:
+                conn.execute(
+                    "UPDATE assembly_tasks SET results = ?, duration_seconds = ?, updated_at = ? WHERE id = ?",
+                    (results_str, valid_duration, now, task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE assembly_tasks SET results = ?, updated_at = ? WHERE id = ?",
+                    (results_str, now, task_id),
+                )
             conn.commit()
 
     def finalize_task(
@@ -211,25 +245,50 @@ class AssemblyDB(BaseTaskDB):
         task_id: str,
         status: str,
         results: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """标记任务结束并存储结果摘要，补全耗时统计"""
+        duration_seconds: Optional[float] = None,
+        last_step: Optional[str] = None,
+    ) -> float:
+        """标记任务结束并存储结果摘要，持久化精确耗时统计。"""
         now = float(self._now_value())
-        duration = 0.0
-        task = self.get_task(task_id)
-        if task and task.get("created_at"):
-            duration = now - float(task["created_at"])
+        if (
+            duration_seconds is not None
+            and not isinstance(duration_seconds, bool)
+            and isinstance(duration_seconds, (int, float))
+            and math.isfinite(float(duration_seconds))
+            and float(duration_seconds) >= 0.0
+        ):
+            raw_dur = float(duration_seconds)
+            duration = round(raw_dur, 2) if raw_dur >= 0.01 else round(raw_dur, 4)
+        else:
+            duration = 0.0
+            task = self.get_task(task_id)
+            if task and task.get("created_at"):
+                raw_dur = max(0.0, now - float(task["created_at"]))
+                duration = round(raw_dur, 2) if raw_dur >= 0.01 else round(raw_dur, 4)
 
+        progress_val = 100.0 if status == "completed" else 0.0
         results_str = json.dumps(results, cls=BioJsonEncoder) if results else None
         with closing(self._connect()) as conn:
-            conn.execute(
-                (
-                    "UPDATE assembly_tasks "
-                    "SET status = ?, results = ?, updated_at = ?, progress = 100.0, duration_seconds = ? "
-                    "WHERE id = ?"
-                ),
-                (status, results_str, now, duration, task_id),
-            )
+            if last_step is not None:
+                conn.execute(
+                    (
+                        "UPDATE assembly_tasks "
+                        "SET status = ?, last_step = ?, results = ?, updated_at = ?, progress = ?, duration_seconds = ? "
+                        "WHERE id = ?"
+                    ),
+                    (status, last_step, results_str, now, progress_val, duration, task_id),
+                )
+            else:
+                conn.execute(
+                    (
+                        "UPDATE assembly_tasks "
+                        "SET status = ?, results = ?, updated_at = ?, progress = ?, duration_seconds = ? "
+                        "WHERE id = ?"
+                    ),
+                    (status, results_str, now, progress_val, duration, task_id),
+                )
             conn.commit()
+        return duration
 
     def get_history(self, limit: int = 50) -> List[Dict[str, Any]]:
         """获取任务历史列表"""

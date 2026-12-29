@@ -19,6 +19,10 @@ function toErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+function resolvePositiveDuration(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+}
+
 interface AssemblyQueueEventPayload {
   queue?: Array<{ id: string; status?: string; position?: number; name?: string; sample_type?: string }>
   running_task?: AssemblyQueueStatus['running_task']
@@ -39,6 +43,7 @@ interface AssemblyProgressEventPayload {
   progress?: number
   status?: string
   stats?: AssemblyTaskItem['results']
+  duration_seconds?: number | null
 }
 
 interface AssemblyRunApiResponse {
@@ -109,6 +114,10 @@ export function useAssembly() {
         task.last_step = matched.last_step || task.last_step
         if (matched.results) {
           task.results = { ...(task.results || {}), ...matched.results }
+        }
+        const healedDur = resolvePositiveDuration(matched.duration_seconds)
+        if (healedDur !== null) {
+          task.duration_seconds = healedDur
         }
       }
     },
@@ -183,14 +192,16 @@ export function useAssembly() {
       }
 
       if (type === 'assembly_progress' && rawData) {
-        const { task_id, step, progress, status, stats } = rawData as AssemblyProgressEventPayload
+        const { task_id, step, progress, status, stats, duration_seconds } = rawData as AssemblyProgressEventPayload
         if (!task_id) return
+        const validDur = resolvePositiveDuration(duration_seconds)
         const matched = ctx.historyTasks.value.find((t) => t.id === task_id)
         if (matched && !ctx.isTerminal(matched.status)) {
           matched.progress = progress !== undefined ? Math.max(matched.progress || 0, progress) : matched.progress
           matched.last_step = step || matched.last_step
           matched.status = (status as AssemblyTaskItem['status']) || matched.status
           if (stats) matched.results = stats
+          if (validDur !== null) matched.duration_seconds = validDur
         }
 
         if (ctx.activeTaskId.value === task_id || (!ctx.activeTaskId.value && ctx.currentTask.value?.id === task_id)) {
@@ -200,6 +211,7 @@ export function useAssembly() {
             ctx.currentTask.value.last_step = step || ctx.currentTask.value.last_step
             ctx.currentTask.value.status = (status as AssemblyTaskItem['status']) || ctx.currentTask.value.status
             if (stats) ctx.currentTask.value.results = stats
+            if (validDur !== null) ctx.currentTask.value.duration_seconds = validDur
           }
           if (step && lastLoggedStepByTask.get(task_id) !== step) {
             lastLoggedStepByTask.set(task_id, step)
@@ -387,14 +399,17 @@ export function useAssembly() {
       if (data && (data.task_id || data.stats || data.status)) {
         resultData.value = data
         const finalStats = data.stats || currentTask.value?.results
+        const validDur = resolvePositiveDuration(data.duration_seconds)
         if (currentTask.value) {
           currentTask.value.status = (data.status as AssemblyTaskItem['status']) || currentTask.value.status
           currentTask.value.results = finalStats ?? null
+          if (validDur !== null) currentTask.value.duration_seconds = validDur
         }
         const matched = historyTasks.value.find((t) => t.id === taskId)
         if (matched) {
           matched.status = (data.status as AssemblyTaskItem['status']) || matched.status
           if (finalStats) matched.results = { ...(matched.results || {}), ...finalStats }
+          if (validDur !== null) matched.duration_seconds = validDur
         }
       }
     } catch (e: unknown) {

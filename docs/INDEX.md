@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 108 份文档，含发布清单与 107 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 109 份文档，含发布清单与 108 份分类子文档）。
 
 ## 目录结构
 
@@ -146,6 +146,7 @@ docs/
 - [troubleshooting/matching_tencent_docs_sync_fix_record.md](troubleshooting/matching_tencent_docs_sync_fix_record.md) — 腾讯文档配型谱推送核验、拉取截断与双机差异诊断修复记录
 - [troubleshooting/studio_large_png_compositor_fix_record.md](troubleshooting/studio_large_png_compositor_fix_record.md) — 科研绘图工坊超大图渲染异常与合成层崩溃修复记录
 - [troubleshooting/ci_114_regression_fixes_record.md](troubleshooting/ci_114_regression_fixes_record.md) — CI #114 前后端回归测试失败排查与修复记录
+- [troubleshooting/assembly_duration_display_fix_record.md](troubleshooting/assembly_duration_display_fix_record.md) — 基因组拼接耗时显示异常（仅显示“完成”）全链路排查、历史自愈与格式化修复记录（v2.7.166）
 
 ## 5. 历史专项归档 (`archive/`)
 

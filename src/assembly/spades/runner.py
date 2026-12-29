@@ -586,6 +586,7 @@ async def run_spades_assembly(
             "gc_percent": float(manifest["gc_percent"]),
             "avg_depth": float(manifest["avg_depth"]),
             "is_circular": bool(manifest["is_circular"]),
+            "duration_seconds": round(float(duration_sec), 2),
             "engine": "SPAdes",
             "engine_version": spades_version,
         }

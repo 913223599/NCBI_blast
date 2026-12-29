@@ -9,6 +9,7 @@
 import asyncio
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -175,6 +176,76 @@ def parse_assembly_fasta_metrics(
     return stats, contigs
 
 
+def _coerce_positive_duration(value: Any) -> Optional[float]:
+    """安全校验正数耗时（秒），无效或非正值返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return round(val, 2) if val >= 0.01 else round(val, 4)
+
+
+def _resolve_manifest_duration(
+    task_id: str,
+    task_dir: Path,
+    manifest_data: Optional[Dict[str, Any]] = None,
+) -> Optional[float]:
+    """从 manifest/stats 产物提取真实执行耗时（秒），缺失时返回 None。"""
+    if isinstance(manifest_data, dict):
+        from_loaded = _coerce_positive_duration(manifest_data.get("duration_seconds"))
+        if from_loaded is not None:
+            return from_loaded
+
+    search_dirs = [
+        task_dir / "assemblerstep" / "assembly_run",
+        task_dir / "assemblerstep",
+        task_dir / "assembly_run",
+        task_dir,
+        *get_candidate_safe_work_dirs(task_id),
+    ]
+    for s_dir in search_dirs:
+        for fname in ("assembly_manifest.json", "hybrid_assembly_manifest.json", "assembly_stats.json"):
+            cand = s_dir / fname
+            if not (cand.exists() and cand.stat().st_size > 0):
+                continue
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.debug("读取 %s 耗时失败 (%s): %s", fname, cand, exc)
+                continue
+            if isinstance(data, dict):
+                dur = _coerce_positive_duration(data.get("duration_seconds"))
+                if dur is not None:
+                    return dur
+    return None
+
+
+def _heal_task_duration(
+    task_row: Dict[str, Any],
+    task_id: str,
+    task_dir: Path,
+    assembly_db_obj: Any,
+) -> None:
+    """对缺失耗时的已完成历史任务，从磁盘 manifest 自动回填 duration_seconds。"""
+    existing_dur = _coerce_positive_duration(task_row.get("duration_seconds"))
+    if existing_dur is not None:
+        task_row["duration_seconds"] = existing_dur
+        return
+
+    task_row["duration_seconds"] = None
+    if task_row.get("status") != "completed":
+        return
+
+    mf_dur = _resolve_manifest_duration(task_id, task_dir)
+    if mf_dur is None:
+        return
+
+    task_row["duration_seconds"] = mf_dur
+    if hasattr(assembly_db_obj, "update_task_duration"):
+        assembly_db_obj.update_task_duration(task_id, mf_dur)
+
+
 def heal_assembly_history_items(
     history: List[Dict[str, Any]],
     *,
@@ -255,6 +326,8 @@ def heal_assembly_history_items(
                 t["fasta_path"] = resolved_fa
                 t["assembly_fasta"] = resolved_fa
                 t["contigs_path"] = resolved_fa
+
+        _heal_task_duration(t, task_id, task_dir, assembly_db_obj)
     return history
 
 
@@ -569,6 +642,12 @@ async def build_assembly_result_payload(
     std_fasta_path = task_dir / "assembly_phage_standardized.fasta"
     std_fasta_exists = std_fasta_path.is_file() and std_fasta_path.stat().st_size > 0
 
+    resolved_duration = _coerce_positive_duration(task.get("duration_seconds"))
+    if resolved_duration is None:
+        resolved_duration = _resolve_manifest_duration(task_id, task_dir, manifest_data)
+        if resolved_duration is not None and hasattr(assembly_db_obj, "update_task_duration"):
+            assembly_db_obj.update_task_duration(task_id, resolved_duration)
+
     return {
         "task_id": task_id,
         "name": task.get("name"),
@@ -584,7 +663,7 @@ async def build_assembly_result_payload(
         "fasta_size_bytes": fasta_size_bytes,
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
-        "duration_seconds": task.get("duration_seconds", 0),
+        "duration_seconds": resolved_duration,
     }
 
 
