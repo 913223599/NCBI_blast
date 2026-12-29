@@ -384,33 +384,34 @@ def test_sequencing_failed_excluded_and_sanitized_in_external_report(tmp_path) -
     ).encode("utf-8-sig")
     p = IMP.build_project_from_table(csv_bytes, "seq_fail_ext.csv")
     stats = PS.compute_stats(p)
+    # 做了多少写多少：普通样本测序失败默认纳入报告
+    assert stats["included"] == 3
+    assert stats["hits"] == 1
+    assert stats["controls"] == 1
+
     html_doc = HR.render_report_html(p, final=False, editing=False, stats_data=stats, storage_root=tmp_path)
     assert "维氏气单胞菌" in html_doc
-    # 默认排除普通样本测序失败行，且绝不泄露内部沟通语
-    for secret in ("浓度低", "已测序2次", "建议重新送样", "重新反应"):
-        assert secret not in html_doc
-    # 质控在 3.4 中使用专业表述
-    assert "序列质量未达标" in html_doc
+    # 如实保留记录，但绝不出现生工内部沟通语
+    for jargon in ("浓度低", "已测序2次", "建议重新送样", "重新反应", "测序失败"):
+        assert jargon not in html_doc
     assert "未获得有效序列" in html_doc
-    assert "测序失败" not in html_doc
+    assert "未获有效序列" in html_doc
+    assert "模板浓度偏低，未获得有效测序信号" in html_doc
+    assert "未获得有效可读序列" in html_doc
 
-    # 即使人工强行切回 include，对外报告也不泄露内部原因
-    p["groups"]["-5"]["scope"] = "include"
-    row_5 = next(r for r in p["rows"] if r["id"] == "-5")
-    row_5["included"] = True
-    stats_forced = PS.compute_stats(p)
-    blocks = CT.build(p, False, stats_forced)
+    blocks = CT.build(p, False, stats)
     flat_text = str(blocks)
-    assert "浓度低" not in flat_text
-    assert "未获得有效序列" in flat_text
-    assert "未获有效序列" in flat_text
-    html_forced = HR.render_report_html(p, final=False, editing=False, stats_data=stats_forced, storage_root=tmp_path)
-    assert "浓度低" not in html_forced
-    docx_bytes = DR.make_docx(p, final=False, stats_data=stats_forced, storage_root=tmp_path)
+    assert "已测序2次" not in flat_text
+    assert "重新送样" not in flat_text
+    assert "模板浓度偏低，未获得有效测序信号" in flat_text
+
+    docx_bytes = DR.make_docx(p, final=False, stats_data=stats, storage_root=tmp_path)
     with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
         doc_xml = zf.read("word/document.xml").decode("utf-8")
-        assert "浓度低" not in doc_xml
+        assert "已测序2次" not in doc_xml
+        assert "重新送样" not in doc_xml
         assert "未获得有效序列" in doc_xml
+        assert "模板浓度偏低，未获得有效测序信号" in doc_xml
 
     # original_code 保留真实原值，未填为空串
     by_id = {r["id"]: r for r in p["rows"]}

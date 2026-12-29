@@ -145,24 +145,32 @@ def extract_sequencing_fail_reason(row: Dict[str, Any]) -> str:
     return cleaned
 
 
+def format_sequencing_fail_note(raw_reason: str, is_control: bool = False) -> str:
+    """将生工原始失败文本转为客观、专业且不含内部重测话术的报告说明。"""
+    if is_control:
+        return "质控样本未获得有效可读序列，暂不能作为有效阴性对照"
+    text = str(raw_reason or "").strip()
+    if re.search(r"浓度(?:偏)?低|模板量|信号弱|无信号", text):
+        return "模板浓度偏低，未获得有效测序信号"
+    if re.search(r"双峰|套峰|杂峰", text):
+        return "测序峰图存在杂峰或套峰，未获得有效可读序列"
+    return "未获得有效可读序列"
+
+
 def prefill_no_hit_row(row: Dict[str, Any], is_control: bool) -> None:
-    """对测序失败或未匹配记录自动预填标签与说明备注（不覆盖人工备注）。"""
+    """对测序失败或未匹配记录自动预填标签与客观说明备注（不覆盖人工备注）。"""
     if is_sequencing_failed(row):
         reason = extract_sequencing_fail_reason(row)
         row["tag"] = "测序失败"
         row["tag_source"] = "auto"
         if not str(row.get("note") or "").strip():
-            prefix = "质控测序失败，不能作为有效阴性对照，建议核查或复测" if is_control else "测序失败"
-            if reason:
-                row["note"] = f"{prefix}（{reason}）" if not is_control else f"{prefix}：{reason}"
-            else:
-                row["note"] = prefix if is_control else "测序失败，建议核查原始峰图或重测"
+            row["note"] = format_sequencing_fail_note(reason, is_control=is_control)
         return
     if is_no_hit(row):
         row["tag"] = "未匹配"
         row["tag_source"] = "auto"
         if not str(row.get("note") or "").strip():
-            row["note"] = "质控无匹配序列，符合阴性预期" if is_control else "序列未匹配到库内物种，建议核查原始序列质量"
+            row["note"] = "质控未检出匹配序列，符合阴性预期" if is_control else "未比对到库内参考序列"
 
 
 def is_no_hit(row: Dict[str, Any]) -> bool:

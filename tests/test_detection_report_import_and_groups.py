@@ -222,16 +222,19 @@ def test_control_auto_detection_and_sequencing_failed_prefill() -> None:
     by_id = {r["id"]: r for r in project["rows"]}
     # 质控下测序失败
     assert by_id["质控"]["tag"] == "测序失败"
-    assert "质控" in by_id["质控"]["note"] and "浓度低" in by_id["质控"]["note"]
-    # 普通样本下测序失败：工作台内部保留标签与原因备注，默认不入对外报告
+    assert "质控" in by_id["质控"]["note"] and "未获得有效可读序列" in by_id["质控"]["note"]
+    assert "重新送样" not in by_id["质控"]["note"] and "重测" not in by_id["质控"]["note"]
+    # 普通样本下测序失败：不自动排除，使用客观专业文案（不含重新送样/重新反应/已测序2次）
     assert by_id["-5"]["tag"] == "测序失败"
-    assert "浓度低" in by_id["-5"]["note"]
-    assert by_id["-5"]["included"] is False
-    assert project["groups"]["-5"]["scope"] == "exclude"
+    assert by_id["-5"]["included"] is True
+    assert project["groups"]["-5"]["scope"] == "include"
+    assert "模板浓度偏低" in by_id["-5"]["note"]
+    assert "重新送样" not in by_id["-5"]["note"] and "重新反应" not in by_id["-5"]["note"]
     assert by_id["-7"]["tag"] == "测序失败"
-    assert "已测序2次" in by_id["-7"]["note"]
-    assert by_id["-7"]["included"] is False
-    assert project["groups"]["-7"]["scope"] == "exclude"
+    assert by_id["-7"]["included"] is True
+    assert project["groups"]["-7"]["scope"] == "include"
+    assert by_id["-7"]["note"] == "未获得有效可读序列"
+    assert "已测序2次" not in by_id["-7"]["note"] and "重新送样" not in by_id["-7"]["note"]
     # 质控组测序失败仍保留 scope=control
     assert project["groups"]["质控"]["scope"] == "control"
     # 普通样本 No Hits
@@ -304,14 +307,14 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
             "-5": {
                 "id": "-5",
                 "name": "",
-                "category": "待分类",
+                "category": "未获有效序列",
                 "pond": "",
-                "phase": "待确认",
-                "phase_source": "",
+                "phase": "不适用",
+                "phase_source": "auto",
                 "label": "",
-                "scope": "include",
+                "scope": "exclude",
                 "confirmed": False,
-                "reason": "",
+                "reason": "未获得有效可读序列",
             },
         },
         "rows": [
@@ -370,6 +373,25 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
                 "tag_source": "auto",
                 "note": "测序失败（浓度低）",
                 "reviewed": False,
+                "included": False,
+                "exclude_reason": "未获得有效可读序列",
+                "flags": ["测序失败", "未匹配"],
+            },
+            {
+                "id": "-7",
+                "group": "手工组",
+                "species": "测序失败 已测序2次，建议重新送样 重新反应",
+                "latin": "测序失败",
+                "distribution": "-",
+                "identity": None,
+                "evalue": "",
+                "accession": "",
+                "title": "",
+                "query": "-7",
+                "tag": "测序失败",
+                "tag_source": "auto",
+                "note": "测序失败（已测序2次，建议重新送样 重新反应）",
+                "reviewed": False,
                 "included": True,
                 "exclude_reason": "",
                 "flags": ["测序失败", "未匹配"],
@@ -410,23 +432,26 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
     # 已确认的手工组保持不变
     assert loaded["groups"]["手工组"]["category"] == "肝脏"
     assert loaded["groups"]["手工组"]["scope"] == "include"
-    # 测序失败行自动预填标签和备注
+    # 测序失败行自动刷新为专业客观备注（不含内部沟通语）
     qc_row = next(r for r in loaded["rows"] if r["id"] == "质控")
     assert qc_row["tag"] == "测序失败"
-    assert "浓度低" in qc_row["note"]
+    assert "质控样本未获得有效可读序列" in qc_row["note"]
     assert "测序失败" in qc_row["flags"]
     # 旧标签自动归一，人工备注不被覆盖，original_code 自动补齐
     s1_row = next(r for r in loaded["rows"] if r["id"] == "S1")
     assert s1_row["tag"] == "致病相关"
     assert s1_row["note"] == "人工保留备注"
     assert s1_row["original_code"] == "2801-1"
-    # 普通样本测序失败组自动自愈为 exclude（不暴露内部失败详情）
-    assert loaded["groups"]["-5"]["scope"] == "exclude"
-    assert loaded["groups"]["-5"]["category"] == "未获有效序列"
+    # 上一版被自动排除的未确认测序失败组自动恢复纳入，且备注升级为专业文案
+    assert loaded["groups"]["-5"]["scope"] == "include"
     fail_row = next(r for r in loaded["rows"] if r["id"] == "-5")
-    assert fail_row["included"] is False
-    assert fail_row["exclude_reason"] == "未获得有效可读序列"
+    assert fail_row["included"] is True
+    assert fail_row["exclude_reason"] == ""
+    assert fail_row["note"] == "模板浓度偏低，未获得有效测序信号"
     assert fail_row["original_code"] == ""
+    fail_row_7 = next(r for r in loaded["rows"] if r["id"] == "-7")
+    assert fail_row_7["note"] == "未获得有效可读序列"
+    assert "重新送样" not in fail_row_7["note"]
     # 写回磁盘后再读保持自愈结果
     persisted = json.loads(json_path.read_text(encoding="utf-8"))
     assert persisted["groups"]["质控"]["scope"] == "control"

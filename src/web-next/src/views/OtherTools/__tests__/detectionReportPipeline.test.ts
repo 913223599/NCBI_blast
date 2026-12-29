@@ -555,10 +555,10 @@ describe('Automation Pipelines & Detection Report Integration', () => {
           title: '',
           query: '-2',
           tag: '测序失败',
-          note: '测序失败（浓度低）',
+          note: '模板浓度偏低，未获得有效测序信号',
           reviewed: false,
-          included: false,
-          exclude_reason: '未获得有效可读序列',
+          included: true,
+          exclude_reason: '',
           flags: ['测序失败', '未匹配'],
         },
       ]
@@ -571,11 +571,11 @@ describe('Automation Pipelines & Detection Report Integration', () => {
       },
     })
 
-    // 原始编号与序列号均可见，测序失败行标注不入对外报告
+    // 原始编号与序列号均可见，测序失败行默认纳入报告
     const ocodeInput0 = wrapper.find('[data-testid="row-original-code-0"]')
     expect((ocodeInput0.element as HTMLInputElement).value).toBe('YB-01')
     expect(wrapper.text()).toContain('-1')
-    expect(wrapper.text()).toContain('不入对外报告')
+    expect(wrapper.text()).not.toContain('不入对外报告')
 
     // 范围确认 1-2
     await wrapper.find('[data-testid="group-confirm-start"]').setValue(1)

@@ -760,7 +760,6 @@ const pendingTaxonNames = computed(() =>
               <td>
                 <div style="display: flex; flex-wrap: wrap; gap: 4px">
                   <span v-for="f in row.flags" :key="f" class="dr-chip warn">{{ f }}</span>
-                  <span v-if="row.flags.includes('测序失败') && !row.included" class="dr-chip muted">不入对外报告</span>
                   <span v-if="row.flags.length === 0" class="dr-chip ok">正常</span>
                 </div>
               </td>

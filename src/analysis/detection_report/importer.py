@@ -26,7 +26,6 @@ from .constants import (
     infer_control_category,
     is_control_name,
     is_no_hit,
-    is_sequencing_failed,
     normalize_tag,
     now_iso,
     prefill_no_hit_row,
@@ -415,9 +414,6 @@ def _normalize_records(
         row_obj["flags"] = compute_flags(row_obj)
         if no_hit:
             prefill_no_hit_row(row_obj, is_ctrl)
-        if not is_ctrl and is_sequencing_failed(row_obj):
-            row_obj["included"] = False
-            row_obj["exclude_reason"] = "未获得有效可读序列"
         rows.append(row_obj)
 
         if gid not in groups:
@@ -439,18 +435,6 @@ def _normalize_records(
             groups[gid]["category"] = infer_control_category(f"{gid} {source_sid} {query_val}")
             groups[gid]["phase"] = "不适用"
             groups[gid]["phase_source"] = "auto"
-
-    # 若非质控组内全部记录均为测序失败，默认排除，避免对外报告出现未做出的样本
-    for gid, grp in groups.items():
-        if grp.get("scope") != "include":
-            continue
-        grp_rows = [r for r in rows if r["group"] == gid]
-        if grp_rows and all(is_sequencing_failed(r) for r in grp_rows):
-            grp["scope"] = "exclude"
-            grp["category"] = "未获有效序列"
-            grp["phase"] = "不适用"
-            grp["phase_source"] = "auto"
-            grp["reason"] = "未获得有效可读序列"
 
     return rows, groups, generated_ids
 

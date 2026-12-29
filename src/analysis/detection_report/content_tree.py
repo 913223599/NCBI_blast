@@ -9,7 +9,12 @@ from typing import Any, Dict, List, Sequence
 from . import knowledge_contract as KC
 from . import pathogen_kb as PK
 from . import photos as PH
-from .constants import is_no_hit, is_sequencing_failed
+from .constants import (
+    extract_sequencing_fail_reason,
+    format_sequencing_fail_note,
+    is_no_hit,
+    is_sequencing_failed,
+)
 from .importer import identity_text
 from .taxonomy import catalog, genus_name, species_map, species_name
 
@@ -69,16 +74,19 @@ def _public_tag(row: Dict[str, Any]) -> str:
     return str(row.get("tag", "待判断") or "待判断")
 
 
-def _public_note(row: Dict[str, Any]) -> str:
-    """对外报告备注：过滤自动预填的内部失败沟通语（如浓度低、重测次数）。"""
+def _public_note(row: Dict[str, Any], is_control: bool = False) -> str:
+    """对外报告备注：测序失败统一转为客观专业说明，不含内部重测/沟通语。"""
     note = str(row.get("note") or "").strip()
-    if not note:
-        return "—"
-    if is_sequencing_failed(row) and (
-        row.get("tag_source") == "auto" or note.startswith(("测序失败", "质控测序失败"))
-    ):
-        return "—"
-    return note
+    if is_sequencing_failed(row):
+        has_internal_words = any(
+            kw in note
+            for kw in ("重新送样", "重新反应", "已测序", "重测", "核查原始峰图", "测序失败", "浓度低")
+        )
+        if not note or row.get("tag_source") == "auto" or has_internal_words:
+            raw_hint = f"{note} {extract_sequencing_fail_reason(row)}".strip()
+            return format_sequencing_fail_note(raw_hint, is_control=is_control)
+        return note
+    return note or "—"
 
 
 def _record_label(project: Dict[str, Any], row: Dict[str, Any], named: bool = False) -> str:
@@ -221,7 +229,7 @@ def _append_results_section(
                 _record_label(project, r, True),
                 _public_species_name(project, r, sp_map),
                 "—" if is_no_hit(r) else identity_text(r["identity"]),
-                "序列质量未达标" if is_sequencing_failed(r) else "未匹配" if is_no_hit(r) else "有匹配结果",
+                "未获有效序列" if is_sequencing_failed(r) else "未匹配" if is_no_hit(r) else "有匹配结果",
             ]
             for r in controls
         ]

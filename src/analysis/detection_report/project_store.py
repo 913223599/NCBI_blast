@@ -24,6 +24,8 @@ from . import pathogen_kb as PK
 from . import photos as PH
 from .constants import (
     SCHEMA_VERSION,
+    extract_sequencing_fail_reason,
+    format_sequencing_fail_note,
     has_chinese,
     infer_control_category,
     is_control_name,
@@ -352,110 +354,139 @@ def validate_project(project: Dict[str, Any], storage_root: Optional[Path] = Non
     return project
 
 
+def _heal_meta(meta: Dict[str, Any]) -> bool:
+    changed = False
+    cfg = load_report_config()
+    method_val = str(meta.get("method") or "")
+    if not method_val.strip() or "上游实验流程待核实" in method_val:
+        new_method = str(cfg.get("default_method") or "").strip()
+        if new_method and new_method != method_val:
+            meta["method"] = new_method
+            changed = True
+    db_val = str(meta.get("database") or "")
+    if not db_val.strip() or "数据库版本待核实" in db_val:
+        new_db = str(cfg.get("default_database") or "").strip()
+        if new_db and new_db != db_val:
+            meta["database"] = new_db
+            changed = True
+    return changed
+
+
+def _heal_groups(groups: Dict[str, Any], rows: Optional[List[Any]]) -> bool:
+    changed = False
+    for gid, g in groups.items():
+        if not isinstance(g, dict) or g.get("confirmed"):
+            continue
+        if (
+            is_control_name(gid)
+            and g.get("scope") == "include"
+            and str(g.get("category") or "") in ("", "待分类")
+        ):
+            g["scope"] = "control"
+            g["category"] = infer_control_category(gid)
+            g["phase"] = "不适用"
+            g["phase_source"] = "auto"
+            changed = True
+        # 恢复上一版误自动排除且未人工确认的测序失败分组（如实写入报告，改用专业文案）
+        elif (
+            g.get("scope") == "exclude"
+            and g.get("category") == "未获有效序列"
+            and g.get("reason") == "未获得有效可读序列"
+        ):
+            g["scope"] = "include"
+            g["category"] = "待分类"
+            g["phase"] = "待确认"
+            g["phase_source"] = ""
+            g["reason"] = ""
+            changed = True
+            if isinstance(rows, list):
+                for r in rows:
+                    if (
+                        isinstance(r, dict)
+                        and r.get("group") == gid
+                        and not r.get("reviewed")
+                        and not r.get("included", True)
+                        and r.get("exclude_reason") == "未获得有效可读序列"
+                    ):
+                        r["included"] = True
+                        r["exclude_reason"] = ""
+                        changed = True
+    return changed
+
+
+def _heal_row(r: Dict[str, Any], groups: Dict[str, Any]) -> bool:
+    changed = False
+    old_tag = r.get("tag")
+    norm_tag = normalize_tag(old_tag)
+    if old_tag != norm_tag:
+        r["tag"] = norm_tag
+        changed = True
+
+    grp = groups.get(str(r.get("group") or ""), {})
+    is_ctrl = isinstance(grp, dict) and grp.get("scope") == "control"
+    if is_sequencing_failed(r) and r.get("tag_source") not in ("人工标注", "标注表"):
+        if r.get("tag") != "测序失败":
+            r["tag"] = "测序失败"
+            r["tag_source"] = "auto"
+            changed = True
+        cur_note = str(r.get("note") or "").strip()
+        legacy_note = any(
+            kw in cur_note
+            for kw in ("测序失败（", "质控测序失败", "重新送样", "重新反应", "已测序", "建议核查原始峰图")
+        )
+        if not cur_note or legacy_note:
+            new_note = format_sequencing_fail_note(extract_sequencing_fail_reason(r), is_control=is_ctrl)
+            if r.get("note") != new_note:
+                r["note"] = new_note
+                changed = True
+    elif (
+        is_no_hit(r)
+        and not str(r.get("note") or "").strip()
+        and r.get("tag") in ("待判断", "未匹配", "测序失败")
+        and r.get("tag_source") not in ("人工标注", "标注表")
+    ):
+        before = (r.get("tag"), r.get("note"), r.get("tag_source"))
+        prefill_no_hit_row(r, is_control=is_ctrl)
+        if (r.get("tag"), r.get("note"), r.get("tag_source")) != before:
+            changed = True
+
+    if "original_code" not in r:
+        raw_obj = r.get("raw")
+        raw_ocode = str(raw_obj.get("原始编号") or "").strip() if isinstance(raw_obj, dict) else ""
+        if raw_ocode:
+            r["original_code"] = raw_ocode
+        else:
+            src_sid = str(r.get("source_sample_id") or "").strip()
+            qval = str(r.get("query") or "").strip()
+            rid = str(r.get("id") or "").strip()
+            r["original_code"] = (
+                src_sid
+                if src_sid and src_sid != qval and src_sid != rid and not re.fullmatch(r"R\d{6}", src_sid)
+                else ""
+            )
+        changed = True
+
+    new_flags = FS.compute_flags(r)
+    if r.get("flags") != new_flags:
+        r["flags"] = new_flags
+        changed = True
+    return changed
+
+
 def heal_project_defaults(project: Dict[str, Any]) -> bool:
     """加载旧项目时自动自愈占位默认值、未识别质控组、旧标签与测序失败预填（不覆盖人工改动）。"""
     changed = False
     meta = project.get("meta")
     if isinstance(meta, dict):
-        cfg = load_report_config()
-        method_val = str(meta.get("method") or "")
-        if not method_val.strip() or "上游实验流程待核实" in method_val:
-            new_method = str(cfg.get("default_method") or "").strip()
-            if new_method and new_method != method_val:
-                meta["method"] = new_method
-                changed = True
-        db_val = str(meta.get("database") or "")
-        if not db_val.strip() or "数据库版本待核实" in db_val:
-            new_db = str(cfg.get("default_database") or "").strip()
-            if new_db and new_db != db_val:
-                meta["database"] = new_db
-                changed = True
-
+        changed = _heal_meta(meta) or changed
     groups = project.get("groups")
-    if isinstance(groups, dict):
-        for gid, g in groups.items():
-            if not isinstance(g, dict):
-                continue
-            if (
-                is_control_name(gid)
-                and not g.get("confirmed")
-                and g.get("scope") == "include"
-                and str(g.get("category") or "") in ("", "待分类")
-            ):
-                g["scope"] = "control"
-                g["category"] = infer_control_category(gid)
-                g["phase"] = "不适用"
-                g["phase_source"] = "auto"
-                changed = True
-
     rows = project.get("rows")
+    if isinstance(groups, dict):
+        changed = _heal_groups(groups, rows if isinstance(rows, list) else None) or changed
     if isinstance(rows, list) and isinstance(groups, dict):
         for r in rows:
-            if not isinstance(r, dict):
-                continue
-            old_tag = r.get("tag")
-            norm_tag = normalize_tag(old_tag)
-            if old_tag != norm_tag:
-                r["tag"] = norm_tag
-                changed = True
-
-            if (
-                is_no_hit(r)
-                and not str(r.get("note") or "").strip()
-                and r.get("tag") in ("待判断", "未匹配", "测序失败")
-                and r.get("tag_source") not in ("人工标注", "标注表")
-            ):
-                grp = groups.get(r.get("group"), {})
-                is_ctrl = isinstance(grp, dict) and grp.get("scope") == "control"
-                before_tag = r.get("tag")
-                before_note = r.get("note")
-                before_src = r.get("tag_source")
-                prefill_no_hit_row(r, is_control=is_ctrl)
-                if (
-                    r.get("tag") != before_tag
-                    or r.get("note") != before_note
-                    or r.get("tag_source") != before_src
-                ):
-                    changed = True
-
-            if "original_code" not in r:
-                raw_obj = r.get("raw")
-                raw_ocode = str(raw_obj.get("原始编号") or "").strip() if isinstance(raw_obj, dict) else ""
-                if raw_ocode:
-                    r["original_code"] = raw_ocode
-                else:
-                    src_sid = str(r.get("source_sample_id") or "").strip()
-                    qval = str(r.get("query") or "").strip()
-                    rid = str(r.get("id") or "").strip()
-                    r["original_code"] = (
-                        src_sid
-                        if src_sid and src_sid != qval and src_sid != rid and not re.fullmatch(r"R\d{6}", src_sid)
-                        else ""
-                    )
-                changed = True
-
-            new_flags = FS.compute_flags(r)
-            if r.get("flags") != new_flags:
-                r["flags"] = new_flags
-                changed = True
-
-        # 旧项目中未确认且全部测序失败的非质控组自动排除，避免对外报告出现未做出的样本
-        for gid, g in groups.items():
-            if not isinstance(g, dict) or g.get("confirmed") or g.get("scope") != "include":
-                continue
-            grp_rows = [r for r in rows if isinstance(r, dict) and r.get("group") == gid]
-            if grp_rows and all(is_sequencing_failed(r) for r in grp_rows):
-                g["scope"] = "exclude"
-                g["category"] = "未获有效序列"
-                g["phase"] = "不适用"
-                g["phase_source"] = "auto"
-                g["reason"] = "未获得有效可读序列"
-                changed = True
-                for r in grp_rows:
-                    if not r.get("reviewed") and r.get("included", True):
-                        r["included"] = False
-                        r["exclude_reason"] = "未获得有效可读序列"
-                        changed = True
+            if isinstance(r, dict):
+                changed = _heal_row(r, groups) or changed
     return changed
 
 
