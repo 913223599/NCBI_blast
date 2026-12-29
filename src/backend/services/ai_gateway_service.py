@@ -13,6 +13,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.analysis.detection_report.paths import load_report_config
 from src.backend.db_paths import resolve_storage_subdir
 from src.core.ai_gateway import (
     GatewayOrchestrator,
@@ -22,6 +23,7 @@ from src.core.ai_gateway import (
     ProviderRegistry,
     TaskCreate,
 )
+from src.core.llm_config import resolve_system_llm_config
 
 logger = logging.getLogger("backend.ai_gateway")
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -34,18 +36,6 @@ def _get_gateway_resource_dir() -> Path:
         if candidate.is_dir():
             return candidate
     return PROJECT_ROOT / "src" / "resources" / "ai_gateway"
-
-
-def _read_main_config() -> Dict[str, Any]:
-    cfg_path = PROJECT_ROOT / "config.json"
-    if not cfg_path.is_file():
-        return {}
-    try:
-        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {}
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("读取 config.json 获取默认 LLM 通道失败: %s", exc)
-        return {}
 
 
 class AiGatewayService:
@@ -65,6 +55,7 @@ class AiGatewayService:
         self.providers = ProviderRegistry(
             http_providers=self._load_http_providers(),
             secret_resolver=self._resolve_secret,
+            dynamic_spec_resolver=self._resolve_http_spec,
         )
         self.orchestrator = GatewayOrchestrator(self.store, lambda **kw: TaskCreate(**kw), self.providers)
         self.scheduler = GatewayScheduler(self.store, self.providers, self.orchestrator)
@@ -91,25 +82,27 @@ class AiGatewayService:
 
     def _resolve_secret(self, provider_id: str) -> str:
         if provider_id in ("openai", "http_default"):
-            cfg = _read_main_config()
-            return str(
-                cfg.get("llm_api_key")
-                or cfg.get("openai_api_key")
-                or cfg.get("qwen_api_key")
-                or cfg.get("dashscope_api_key")
-                or ""
-            ).strip()
+            resolved = resolve_system_llm_config(extra_cfg=load_report_config())
+            return str(resolved["api_key"] or "")
         return ""
+
+    def _resolve_http_spec(self, provider_id: str) -> Optional[Dict[str, Any]]:
+        if provider_id == "http_default":
+            resolved = resolve_system_llm_config(extra_cfg=load_report_config())
+            return {
+                "base_url": str(resolved["base_url"]),
+                "model": str(resolved["model"]),
+                "api_key_env": None,
+            }
+        return None
 
     def _load_http_providers(self) -> Dict[str, Dict[str, Any]]:
         result: Dict[str, Dict[str, Any]] = {}
-        main_cfg = _read_main_config()
-        default_base = str(main_cfg.get("llm_base_url") or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip()
-        default_model = str(main_cfg.get("llm_model") or main_cfg.get("qwen_model") or "").strip()
+        resolved = resolve_system_llm_config(extra_cfg=load_report_config())
         result["http_default"] = {
-            "base_url": default_base,
+            "base_url": str(resolved["base_url"]),
             "api_key_env": None,
-            "model": default_model,
+            "model": str(resolved["model"]),
         }
         if self.providers_path.is_file():
             try:

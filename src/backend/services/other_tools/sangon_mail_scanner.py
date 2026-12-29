@@ -674,3 +674,84 @@ def scan_sangon_mails(
             except Exception as _exc:
                 logger.debug("生工邮件扫描关闭 IMAP 连接 logout 失败: %s", _exc)
 
+
+def backfill_sangon_order_links(
+    root_dir: Path,
+    cfg: Any,
+    order_nos: Iterable[str],
+    *,
+    conn_factory: Optional[Callable[[], Any]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """按订单号全量扫描生工邮件头，定向提取缺失的 cxOrderID 与下载链接并持久化至索引。"""
+    index = SangonMailIndex(root_dir)
+    index.load()
+    missing_set: set[str] = set()
+    for raw_no in order_nos:
+        ono = str(raw_no or "").strip()
+        if not ono:
+            continue
+        cached = index.get_order(ono)
+        if cached.get("download_url") or cached.get("cx_order_id"):
+            continue
+        missing_set.add(ono)
+
+    if not missing_set:
+        return {}
+
+    existing_map = _scan_existing_orders(root_dir) if root_dir.exists() else {}
+    fetcher = MailFetcher(cfg, conn_factory=conn_factory)
+    conn = None
+    filled: Dict[str, Dict[str, str]] = {}
+    try:
+        conn = fetcher._connect()
+        typ, _ = conn.select("INBOX")
+        if typ != "OK":
+            raise RuntimeError(f"选择收件箱失败: {typ}")
+
+        typ, data = conn.search(None, "FROM", SANGON_SENDER)
+        if typ != "OK":
+            typ, data = conn.search(None, "ALL")
+        if typ != "OK":
+            raise RuntimeError(f"搜索邮件失败: {typ}")
+
+        seq_ids = data[0].split() if (data and data[0]) else []
+        if not seq_ids:
+            return {}
+
+        headers_by_seq = _fetch_sangon_headers(conn, fetcher, seq_ids, getattr(cfg, "batch_size", 200))
+        ordered_items, _ = _dedup_sangon_headers(headers_by_seq, True)
+        for item in ordered_items:
+            ono = str(item.get("order_no") or "").strip()
+            if not ono or ono not in missing_set or ono in filled:
+                continue
+            full = fetcher._fetch_full(conn, item["seq"])
+            if full is None:
+                continue
+            details = _extract_body_details(full)
+            cx_id = str(details.get("cx_order_id") or "").strip()
+            dl_url = str(details.get("download_url") or "").strip()
+            if not cx_id and not dl_url:
+                continue
+            dir_name = existing_map.get(ono) or ""
+            index.record(
+                order_no=ono,
+                message_id=str(item.get("message_id") or ""),
+                dir_name=dir_name,
+                subject=str(item.get("subject") or ""),
+                date_text=str(item.get("date") or ""),
+                cx_order_id=cx_id,
+                download_url=dl_url,
+                cleaned=False,
+            )
+            filled[ono] = {"cx_order_id": cx_id, "download_url": dl_url}
+
+        if filled:
+            index.save()
+        return filled
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception as _exc:
+                logger.debug("回填生工订单链接关闭 IMAP 连接失败: %s", _exc)
+

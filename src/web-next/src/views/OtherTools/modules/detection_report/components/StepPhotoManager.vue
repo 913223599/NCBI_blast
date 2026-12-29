@@ -14,6 +14,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'upload', file: File, kind: string, caption: string, sampleIds: string[]): void
+  (e: 'upload-batch', files: File[], kind: string, caption: string, sampleIds: string[]): void
+  (e: 'rotate', photoId: string, angle: 90 | -90 | 180 | 270): void
   (
     e: 'update',
     payload: {
@@ -21,6 +23,7 @@ const emit = defineEmits<{
       caption?: string
       kind?: string
       included?: boolean
+      sample_ids?: string[]
       crop?: PhotoCropRect
       width_cm?: number
       height_cm?: number
@@ -34,13 +37,58 @@ const fileRef = ref<HTMLInputElement | null>(null)
 const kind = ref('plate')
 const caption = ref('')
 const selectedGroupIds = ref<string[]>([])
-const editingPhoto = ref<ReportPhoto | null>(null)
+const editingPhotoId = ref<string | null>(null)
 
 const totalBytes = computed(() =>
   (props.snapshot.project?.photos || []).reduce((acc, p) => acc + (p.size_bytes || 0), 0)
 )
 const totalMb = computed(() => (totalBytes.value / (1024 * 1024)).toFixed(2))
 const groupList = computed(() => Object.values(props.snapshot.project?.groups || {}))
+const editingPhoto = computed<ReportPhoto | null>(() => {
+  if (!editingPhotoId.value) return null
+  return props.snapshot.project?.photos.find((p) => p.id === editingPhotoId.value) || null
+})
+
+const rowGroupMap = computed(() => {
+  const map = new Map<string, string>()
+  for (const row of props.snapshot.project?.rows || []) {
+    map.set(row.id, row.group)
+  }
+  return map
+})
+
+function photoSampleIds(photo: ReportPhoto): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const rid of photo.record_ids || []) {
+    const gid = rowGroupMap.value.get(rid)
+    if (gid && !seen.has(gid)) {
+      seen.add(gid)
+      result.push(gid)
+    }
+  }
+  return result
+}
+
+function togglePhotoSample(photo: ReportPhoto, gid: string): void {
+  const current = photoSampleIds(photo)
+  const next = current.includes(gid) ? current.filter((id) => id !== gid) : [...current, gid]
+  emit('update', { photo_id: photo.id, sample_ids: next })
+}
+
+function clearPhotoSamples(photo: ReportPhoto): void {
+  emit('update', { photo_id: photo.id, sample_ids: [] })
+}
+
+function copyPrevPhotoSamples(pIdx: number, photo: ReportPhoto): void {
+  const prev = props.snapshot.project?.photos[pIdx - 1]
+  if (!prev) return
+  emit('update', { photo_id: photo.id, sample_ids: photoSampleIds(prev) })
+}
+
+function groupTooltip(gid: string, name: string): string {
+  return name ? `${gid}（${name}）` : gid
+}
 
 function photoSizeCm(photo: ReportPhoto): { w: number; h: number } {
   return {
@@ -52,7 +100,8 @@ function photoSizeCm(photo: ReportPhoto): { w: number; h: number } {
 function photoRev(photo: ReportPhoto): string {
   const c = photo.crop
   const size = photoSizeCm(photo)
-  return c ? `${c.x}-${c.y}-${c.w}-${c.h}-${size.w}-${size.h}` : `${size.w}-${size.h}`
+  const sha = (photo.sha256 || '').slice(0, 8)
+  return c ? `${sha}-${c.x}-${c.y}-${c.w}-${c.h}-${size.w}-${size.h}` : `${sha}-${size.w}-${size.h}`
 }
 
 function previewAspectStyle(photo: ReportPhoto): Record<string, string> {
@@ -63,8 +112,8 @@ function previewAspectStyle(photo: ReportPhoto): Record<string, string> {
 function onFileChange(ev: Event): void {
   const input = ev.target as HTMLInputElement
   const files = Array.from(input.files || [])
-  for (const file of files) {
-    emit('upload', file, kind.value, caption.value, [...selectedGroupIds.value])
+  if (files.length > 0) {
+    emit('upload-batch', files, kind.value, caption.value, [...selectedGroupIds.value])
   }
   caption.value = ''
   input.value = ''
@@ -78,7 +127,11 @@ function toggleGroup(gid: string): void {
 
 function onSaveCrop(payload: { photo_id: string; crop: PhotoCropRect; width_cm: number; height_cm: number }): void {
   emit('update', payload)
-  editingPhoto.value = null
+  editingPhotoId.value = null
+}
+
+function onRotatePhoto(photoId: string, angle: 90 | -90): void {
+  emit('rotate', photoId, angle)
 }
 
 async function confirmRemove(photoId: string, filename: string): Promise<void> {
@@ -122,7 +175,7 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
       </div>
 
       <div class="dr-field">
-        <label>关联样本组（留空表示本批整体样本）</label>
+        <label>上传默认关联样本（可留空，批量导入后可在每张图片下方逐一选择）</label>
         <div class="dr-pill-group">
           <button
             v-for="g in groupList"
@@ -171,10 +224,57 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
         <div class="dr-photo-body">
           <strong style="font-size: 12.5px; word-break: break-all">{{ p.filename }}</strong>
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap">
-            <span style="font-size: 11.5px; color: #64748b">{{ photoKinds[p.kind] || p.kind }} · {{ p.width }} × {{ p.height }}</span>
+            <select
+              class="dr-input compact"
+              style="width: auto; min-width: 108px; flex: 1"
+              :value="p.kind"
+              aria-label="图片类型"
+              @change="emit('update', { photo_id: p.id, kind: ($event.target as HTMLSelectElement).value })"
+            >
+              <option v-for="(label, k) in photoKinds" :key="k" :value="k">{{ label }}</option>
+            </select>
+            <span style="font-size: 11px; color: #64748b; white-space: nowrap">{{ p.width }} × {{ p.height }}</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap">
             <span class="dr-chip info" data-testid="photo-size-badge">
               {{ photoSizeCm(p).w.toFixed(1) }} × {{ photoSizeCm(p).h.toFixed(1) }} cm · {{ photoSizeCm(p).w <= 7.8 ? '双栏' : '单栏' }}
             </span>
+          </div>
+          <div class="dr-photo-sample-box" data-testid="photo-sample-selector">
+            <div class="dr-photo-sample-head">
+              <span>关联样本</span>
+              <CopyAboveButton
+                v-if="pIdx > 0"
+                title="沿用上一张附图的关联样本"
+                data-testid="photo-sample-copy-above-btn"
+                @click="copyPrevPhotoSamples(pIdx, p)"
+              />
+            </div>
+            <div class="dr-photo-sample-pills">
+              <button
+                type="button"
+                class="dr-pill-btn xs"
+                :class="{ active: photoSampleIds(p).length === 0 }"
+                :aria-pressed="photoSampleIds(p).length === 0"
+                data-testid="photo-sample-pill-all"
+                @click="clearPhotoSamples(p)"
+              >
+                本批整体
+              </button>
+              <button
+                v-for="g in groupList"
+                :key="`${p.id}-${g.id}`"
+                type="button"
+                class="dr-pill-btn xs"
+                :class="{ active: photoSampleIds(p).includes(g.id) }"
+                :aria-pressed="photoSampleIds(p).includes(g.id)"
+                :title="groupTooltip(g.id, g.name)"
+                :data-testid="`photo-sample-pill-${g.id}`"
+                @click="togglePhotoSample(p, g.id)"
+              >
+                {{ g.id }}
+              </button>
+            </div>
           </div>
           <div class="dr-inline-copy">
             <input
@@ -200,20 +300,42 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
               />
               纳入报告
             </label>
-            <div class="dr-bar-right" style="gap: 6px">
+            <div class="dr-bar-right" style="gap: 4px">
               <button
                 type="button"
                 class="dr-btn sm"
                 :disabled="busy"
-                data-testid="open-photo-crop-btn"
-                @click="editingPhoto = p"
+                title="逆时针旋转 90°"
+                data-testid="rotate-photo-left-btn"
+                @click="onRotatePhoto(p.id, -90)"
               >
-                裁切与尺寸
+                左转
               </button>
-              <button type="button" class="dr-btn sm danger-outline" :disabled="busy" @click="confirmRemove(p.id, p.filename)">
-                删除
+              <button
+                type="button"
+                class="dr-btn sm"
+                :disabled="busy"
+                title="顺时针旋转 90°"
+                data-testid="rotate-photo-right-btn"
+                @click="onRotatePhoto(p.id, 90)"
+              >
+                右转
               </button>
             </div>
+          </div>
+          <div class="dr-bar-right" style="justify-content: flex-end; gap: 6px">
+            <button
+              type="button"
+              class="dr-btn sm"
+              :disabled="busy"
+              data-testid="open-photo-crop-btn"
+              @click="editingPhotoId = p.id"
+            >
+              裁切与尺寸
+            </button>
+            <button type="button" class="dr-btn sm danger-outline" :disabled="busy" @click="confirmRemove(p.id, p.filename)">
+              删除
+            </button>
           </div>
         </div>
       </article>
@@ -224,7 +346,8 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
       :photo="editingPhoto"
       :busy="busy"
       @save="onSaveCrop"
-      @close="editingPhoto = null"
+      @rotate="onRotatePhoto"
+      @close="editingPhotoId = null"
     />
   </section>
 </template>

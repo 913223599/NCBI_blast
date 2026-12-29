@@ -11,6 +11,7 @@ import type {
   GatewayCollabRun,
   GatewayProviderItem,
   GatewayWorkerState,
+  LlmStatusInfo,
   ReportKnowledge,
 } from '../detectionReportTypes'
 
@@ -25,12 +26,14 @@ const props = withDefaults(
     probeState: AiProbeState | null
     promptText: string
     animalKb: AnimalKbState
+    llmStatus?: LlmStatusInfo | null
     gatewayProviders?: GatewayProviderItem[]
     workerStates?: GatewayWorkerState[]
     collabRun?: GatewayCollabRun | null
     collabBusy?: boolean
   }>(),
   {
+    llmStatus: null,
     gatewayProviders: () => [],
     workerStates: () => [],
     collabRun: null,
@@ -45,6 +48,7 @@ const emit = defineEmits<{
   (e: 'parse-manual', rawText: string): void
   (e: 'approve', knowledge: Record<string, unknown>, approve: boolean): void
   (e: 'pair-bridge'): void
+  (e: 'electron-open-login', providerId: string): void
   (e: 'electron-run', providerId: string): void
   (e: 'electron-probe', providerId: string): void
   (e: 'use-reply', itemId: string, allowUnlinked: boolean): void
@@ -60,17 +64,17 @@ const emit = defineEmits<{
 }>()
 
 const channels: Array<{ key: AiChannelKey; label: string }> = [
-  { key: 'llm_api', label: 'Bio-Station LLM API 直连' },
   { key: 'electron_window', label: 'Electron 内置 AI 窗口' },
   { key: 'browser_extension', label: '浏览器扩展回传' },
+  { key: 'llm_api', label: 'Bio-Station LLM API 直连' },
   { key: 'manual', label: '提示词与手动粘贴解析' },
 ]
 
 const selectedProviderId = ref(props.providers[0]?.id || 'deepseek')
 const rawPaste = ref('')
 const showGatewayPanel = ref(true)
-const draftProvider = ref('http_default')
-const reviewProvider = ref('web_deepseek')
+const draftProvider = ref('web_deepseek')
+const reviewProvider = ref('web_qianwen')
 const ackUncertain = ref(false)
 
 const GATEWAY_PROVIDER_LABELS: Record<string, string> = {
@@ -78,7 +82,7 @@ const GATEWAY_PROVIDER_LABELS: Record<string, string> = {
   web_deepseek: 'DeepSeek 网页端',
   web_chatgpt: 'ChatGPT 网页端',
   web_gemini: 'Gemini 网页端',
-  web_qwen: '千问网页端',
+  web_qianwen: '千问网页端',
   web_kimi: 'Kimi 网页端',
   web_doubao: '豆包网页端',
   web_yuanbao: '腾讯元宝网页端',
@@ -99,7 +103,7 @@ const selectableGatewayProviders = computed(() => {
     { id: 'web_deepseek', kind: 'web' },
     { id: 'web_chatgpt', kind: 'web' },
     { id: 'web_gemini', kind: 'web' },
-    { id: 'web_qwen', kind: 'web' },
+    { id: 'web_qianwen', kind: 'web' },
     { id: 'web_kimi', kind: 'web' },
     { id: 'web_doubao', kind: 'web' },
     { id: 'web_yuanbao', kind: 'web' },
@@ -237,9 +241,19 @@ function submitApprove(approve: boolean): void {
         </button>
       </div>
 
-      <div v-if="aiChannel === 'llm_api'" class="dr-banner info">
+      <div v-if="aiChannel === 'llm_api'" class="dr-banner" :class="llmStatus && !llmStatus.configured ? 'warn' : 'info'">
         <div class="dr-bar-between">
-          <span>复用 Bio-Station 系统设置中的 LLM API Key（经安全校验）直接生成结构化草稿。</span>
+          <div style="display: flex; flex-direction: column; gap: 3px">
+            <span>复用 Bio-Station 系统设置中的 API Key（DashScope OpenAI 兼容协议）直接生成结构化草稿。</span>
+            <span v-if="llmStatus" style="font-size: 12px" data-testid="llm-status-hint">
+              <template v-if="llmStatus.configured">
+                当前模型：<code>{{ llmStatus.model }}</code> · API Key 已就绪
+              </template>
+              <template v-else>
+                当前模型：<code>{{ llmStatus.model }}</code> · 尚未检测到系统 API Key，请先前往「系统设置 → AI 翻译配置」填写 DashScope API Key
+              </template>
+            </span>
+          </div>
           <button type="button" class="dr-btn primary" :disabled="busy" @click="emit('llm-generate')">
             一键生成三节九段草稿
           </button>
@@ -247,17 +261,31 @@ function submitApprove(approve: boolean): void {
       </div>
 
       <div v-else-if="aiChannel === 'electron_window'" class="dr-banner info">
-        <div class="dr-bar-left" style="flex-wrap: wrap">
-          <select v-model="selectedProviderId" class="dr-input" style="max-width: 220px" aria-label="选择 AI 平台">
-            <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
-          </select>
-          <button type="button" class="dr-btn" :disabled="busy" @click="emit('electron-probe', selectedProviderId)">
-            通信探针自检
-          </button>
-          <button type="button" class="dr-btn primary" :disabled="busy" @click="emit('electron-run', selectedProviderId)">
-            在内置窗口生成并回传
-          </button>
-          <span v-if="probeState" style="font-size: 12px">{{ probeState.message }}</span>
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <div class="dr-bar-left" style="flex-wrap: wrap">
+            <select v-model="selectedProviderId" class="dr-input" style="max-width: 220px" aria-label="选择 AI 平台">
+              <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+            <button
+              type="button"
+              class="dr-btn"
+              :disabled="busy"
+              data-testid="electron-open-login-btn"
+              @click="emit('electron-open-login', selectedProviderId)"
+            >
+              打开登录窗口
+            </button>
+            <button type="button" class="dr-btn" :disabled="busy" @click="emit('electron-probe', selectedProviderId)">
+              通信探针自检
+            </button>
+            <button type="button" class="dr-btn primary" :disabled="busy" @click="emit('electron-run', selectedProviderId)">
+              在内置窗口生成并回传
+            </button>
+            <span v-if="probeState" style="font-size: 12px">{{ probeState.message }}</span>
+          </div>
+          <span style="font-size: 12px; color: #334155">
+            首次使用先点击「打开登录窗口」登录对应官网；登录态按平台独立保留并与下方协同执行器共享。发送后自动等待回复稳定并回传草稿。
+          </span>
         </div>
       </div>
 

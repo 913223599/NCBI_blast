@@ -395,11 +395,15 @@ async def sync_sangon_manifests_endpoint(req: Optional[SangonSyncManifestsReques
     if not root_path.exists():
         raise HTTPException(status_code=400, detail=f"生工 16S 目录不存在: {root_path}")
 
-    targets = collect_manifest_sync_targets(root_path, order_names=params.order_names or None)
+    targets = collect_manifest_sync_targets(
+        root_path,
+        order_names=params.order_names or None,
+        include_missing_url=True,
+    )
     if not targets:
         raise HTTPException(
             status_code=400,
-            detail="未找到具备生工订单链接的目录（请先执行一次「检查新订单」补齐下载页链接）",
+            detail="未找到可同步的订单目录（请确认所选目录存在且未在忽略名单中）",
         )
 
     account, password = resolve_sangon_credentials()
@@ -417,7 +421,9 @@ async def sync_sangon_manifests_endpoint(req: Optional[SangonSyncManifestsReques
     )
     asyncio.get_running_loop().run_in_executor(
         None,
-        lambda: run_sangon_sync_manifests_bg(ot, targets, account=account, password=password),
+        lambda: run_sangon_sync_manifests_bg(
+            ot, targets, account=account, password=password, root_path=root_path
+        ),
     )
     return {"status": "started", "runtime": ot._snapshot_sangon_runtime()}
 

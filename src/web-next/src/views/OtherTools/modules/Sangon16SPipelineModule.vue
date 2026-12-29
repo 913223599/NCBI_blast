@@ -347,10 +347,15 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
               <button
                 type="button"
                 class="menu-item"
+                data-testid="sangon-bulk-sync-manifest-btn"
                 :disabled="busy || runtime.running"
-                @click="close(); handleSyncOrderManifests([])"
+                @click="close(); handleSyncOrderManifests(checkedOrderNames.length ? [...checkedOrderNames] : [])"
               >
-                同步生工订单明细（核实失败样本）
+                {{
+                  checkedOrderNames.length
+                    ? `同步所选订单明细 (${checkedOrderNames.length})`
+                    : '同步全部订单明细（核实失败样本）'
+                }}
               </button>
               <button
                 type="button"
@@ -667,7 +672,6 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
                       </button>
                       <button
                         type="button"
-                        v-if="ord.download_url || ord.cx_order_id"
                         class="menu-item"
                         :disabled="busy || runtime.running"
                         @click="close(); handleSyncOrderManifests([ord.dir_name])"
@@ -921,7 +925,6 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
           </div>
         </div>
         <button
-          v-if="selectedOrder.download_url || selectedOrder.cx_order_id"
           type="button"
           class="btn-mini primary"
           data-testid="sangon-sync-manifest-btn"

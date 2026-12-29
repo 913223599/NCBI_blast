@@ -344,4 +344,184 @@ describe('生工 16S 失败与缺失样本展示与明细同步契约', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('无本地链接的缺号订单仍显示同步明细入口，顶部菜单严格遵循勾选订单列表', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: { template: '<div />' } }],
+    })
+
+    const syncCalls: Array<Record<string, unknown>> = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input)
+      if (url.includes('/sangon_16s/sync_manifests')) {
+        syncCalls.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'started',
+              runtime: { running: false, progress: 100, current_stage: 'completed', last_message: '已同步', logs: [] },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+      }
+      if (url.includes('/order/') && url.includes('/results')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              headers: ['原始编号', '查询序列', '鉴定物种(中文翻译)', '原始鉴定物种(拉丁文)', '访问号'],
+              rows: [
+                { 原始编号: '', 查询序列: '-2', '鉴定物种(中文翻译)': '维氏气单胞菌', '原始鉴定物种(拉丁文)': 'Aeromonas veronii', 访问号: 'NR_1' },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+      }
+      if (url.includes('/sangon_16s/overview')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sangon_root: 'D:/sangon',
+              downloads_dir: 'D:/downloads',
+              root_exists: true,
+              db_16s_ready: true,
+              sangon_auth: {
+                account: 'tester',
+                password_ready: true,
+                password_masked: 't***r',
+                password_file: '.sangon_auth',
+                auto_confirm_fee: true,
+              },
+              orders: [
+                {
+                  dir_name: '20261030_2140616649',
+                  order_date: '20261030',
+                  order_no: '2140616649',
+                  order_path: 'D:/sangon/20261030_2140616649',
+                  status: 'completed',
+                  zip_count: 1,
+                  zip_files: [],
+                  raw_file_count: 53,
+                  consensus_fasta_count: 53,
+                  ab1_count: 53,
+                  blast_task_id: '20261030_2140616649_16s',
+                  blast_report_count: 53,
+                  has_result_csv: true,
+                  result_csv_path: 'D:/sangon/20261030_2140616649/BLAST结果/16S鉴定结果.csv',
+                  result_mtime: '2026-11-12 11:20:02',
+                  total_samples: 53,
+                  with_hits: 52,
+                  no_hits: 1,
+                  download_url: '',
+                  cx_order_id: '',
+                  sample_manifest_source: 'inferred_gap',
+                  submitted_total: 0,
+                  succeeded_count: 53,
+                  failed_count: 0,
+                  pending_count: 0,
+                  missing_count: 16,
+                  missing_sample_nos: ['-1', '-4'],
+                  failed_samples: [],
+                  expected_sample_span: 69,
+                },
+                {
+                  dir_name: '20261031_2140616642',
+                  order_date: '20261031',
+                  order_no: '2140616642',
+                  order_path: 'D:/sangon/20261031_2140616642',
+                  status: 'completed',
+                  zip_count: 1,
+                  zip_files: [],
+                  raw_file_count: 63,
+                  consensus_fasta_count: 63,
+                  ab1_count: 63,
+                  blast_task_id: '20261031_2140616642_16s',
+                  blast_report_count: 63,
+                  has_result_csv: true,
+                  result_csv_path: 'D:/sangon/20261031_2140616642/BLAST结果/16S鉴定结果.csv',
+                  result_mtime: '2026-11-12 11:19:50',
+                  total_samples: 63,
+                  with_hits: 56,
+                  no_hits: 7,
+                  download_url: '',
+                  cx_order_id: '',
+                  sample_manifest_source: 'inferred_gap',
+                  submitted_total: 0,
+                  succeeded_count: 63,
+                  failed_count: 0,
+                  pending_count: 0,
+                  missing_count: 7,
+                  missing_sample_nos: ['-1'],
+                  failed_samples: [],
+                  expected_sample_span: 70,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+      }
+      return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    })
+
+    try {
+      const wrapper = mount(Sangon16SPipelineModule, {
+        attachTo: document.body,
+        global: { plugins: [router] },
+      })
+      await flushPromises()
+
+      // 缺号但无本地链接时，横幅仍应渲染“同步生工明细”按钮
+      const bannerSyncBtn = wrapper.find('[data-testid="sangon-sync-manifest-btn"]')
+      expect(bannerSyncBtn.exists()).toBe(true)
+      await bannerSyncBtn.trigger('click')
+      await flushPromises()
+      expect(syncCalls[0]?.order_names).toEqual(['20261030_2140616649'])
+
+      // 行尾“更多”菜单无本地链接也应显示“同步订单样本明细”
+      const row0 = wrapper.findAll('.data-table tbody tr')[0]!
+      const rowMoreBtn = row0.findAll('button').find((b) => b.text().includes('更多'))!
+      await rowMoreBtn.trigger('click')
+      await flushPromises()
+      const rowSyncItem = Array.from(document.body.querySelectorAll('.pm-panel .menu-item')).find((b) =>
+        (b.textContent || '').includes('同步订单样本明细'),
+      )
+      expect(rowSyncItem).toBeTruthy()
+      await rowMoreBtn.trigger('click')
+      await flushPromises()
+
+      // 勾选第 2 个订单后，顶部“更多与设置”应只同步所选 1 个订单
+      const row1Checkbox = wrapper.findAll('.data-table tbody tr')[1]!.find('input[type="checkbox"]')
+      await row1Checkbox.setValue(true)
+      await flushPromises()
+
+      const topMoreBtn = wrapper.findAll('button').find((b) => b.text().includes('更多与设置'))!
+      await topMoreBtn.trigger('click')
+      await flushPromises()
+      const bulkBtn = document.body.querySelector('[data-testid="sangon-bulk-sync-manifest-btn"]') as HTMLButtonElement | null
+      expect(bulkBtn).toBeTruthy()
+      expect(bulkBtn!.textContent).toContain('同步所选订单明细 (1)')
+      bulkBtn!.click()
+      await flushPromises()
+      expect(syncCalls[1]?.order_names).toEqual(['20261031_2140616642'])
+
+      // 取消勾选后应显示“同步全部订单明细（核实失败样本）”并传空数组
+      await row1Checkbox.setValue(false)
+      await flushPromises()
+      await topMoreBtn.trigger('click')
+      await flushPromises()
+      const bulkAllBtn = document.body.querySelector('[data-testid="sangon-bulk-sync-manifest-btn"]') as HTMLButtonElement | null
+      expect(bulkAllBtn).toBeTruthy()
+      expect(bulkAllBtn!.textContent).toContain('同步全部订单明细（核实失败样本）')
+      bulkAllBtn!.click()
+      await flushPromises()
+      expect(syncCalls[2]?.order_names).toEqual([])
+
+      wrapper.unmount()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })

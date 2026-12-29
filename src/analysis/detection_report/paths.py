@@ -136,7 +136,7 @@ def load_report_config() -> Dict[str, Any]:
         "footer_copyright": "未经许可，部分复制本报告内容无效。",
         "default_method": DEFAULT_METHOD_TEXT,
         "default_database": actual_db,
-        "ai_channel": "llm_api",
+        "ai_channel": "electron_window",
         "llm_model": "",
         "llm_base_url": "",
         "custom_ai_platforms": [],

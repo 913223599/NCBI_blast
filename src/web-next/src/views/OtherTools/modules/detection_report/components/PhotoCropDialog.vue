@@ -15,6 +15,7 @@ const emit = defineEmits<{
     e: 'save',
     payload: { photo_id: string; crop: PhotoCropRect; width_cm: number; height_cm: number }
   ): void
+  (e: 'rotate', photoId: string, angle: 90 | -90): void
   (e: 'close'): void
 }>()
 
@@ -324,13 +325,14 @@ function onDialogClose(): void {
 }
 
 watch(
-  () => props.photo,
-  (next) => {
+  () => [props.photo?.id, props.photo?.sha256] as const,
+  ([nextId, _nextSha]) => {
     const dlg = dialogRef.value
     if (!dlg) return
-    if (next) {
+    const next = props.photo
+    if (next && nextId) {
       initFromPhoto(next)
-      safeShowModal(dlg)
+      if (!dlg.open) safeShowModal(dlg)
     } else if (dlg.open) {
       safeCloseDialog(dlg)
     }
@@ -402,7 +404,27 @@ const cropBoxStyle = computed(() => ({
             自由比例
           </button>
         </div>
-        <button type="button" class="dr-btn sm" @click="resetToFullImage">恢复全图</button>
+        <div class="dr-bar-right" style="gap: 6px">
+          <button
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy"
+            data-testid="crop-rotate-left-btn"
+            @click="emit('rotate', photo.id, -90)"
+          >
+            左转 90°
+          </button>
+          <button
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy"
+            data-testid="crop-rotate-right-btn"
+            @click="emit('rotate', photo.id, 90)"
+          >
+            右转 90°
+          </button>
+          <button type="button" class="dr-btn sm" @click="resetToFullImage">恢复全图</button>
+        </div>
       </div>
 
       <div class="dr-crop-stage-wrap">

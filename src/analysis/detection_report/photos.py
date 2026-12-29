@@ -249,6 +249,77 @@ def render_cropped_photo_bytes(
         return out.getvalue()
 
 
+def _rotate_crop(crop: Dict[str, float], norm_angle: int) -> Dict[str, float]:
+    """按顺时针角度同步旋转归一化裁切框。"""
+    x, y, w, h = crop["x"], crop["y"], crop["w"], crop["h"]
+    if norm_angle == 90:
+        return {"x": 1.0 - (y + h), "y": x, "w": h, "h": w}
+    if norm_angle == 270:
+        return {"x": y, "y": 1.0 - (x + w), "w": h, "h": w}
+    if norm_angle == 180:
+        return {"x": 1.0 - (x + w), "y": 1.0 - (y + h), "w": w, "h": h}
+    return dict(crop)
+
+
+def rotate_photo(
+    project: Dict[str, Any],
+    photo_id: str,
+    angle: int,
+    storage_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """将指定附图按顺时针 90° / 180° / 270°（含 -90°）无损方向旋转并同步更新裁切框。"""
+    from PIL import Image
+
+    if isinstance(angle, bool) or not isinstance(angle, int):
+        raise ValueError("旋转角度须为整数（90、-90、180 或 270）")
+    norm_angle = angle % 360
+    if norm_angle not in (90, 180, 270):
+        raise ValueError("仅支持 90°、-90°、180° 或 270° 旋转角度")
+
+    photo = next((p for p in project.get("photos", []) if p.get("id") == photo_id), None)
+    if photo is None:
+        raise ValueError("附图不存在")
+
+    raw = read_photo_bytes(project["project_id"], photo, storage_root=storage_root)
+    transpose_map = {
+        90: Image.Transpose.ROTATE_270,
+        180: Image.Transpose.ROTATE_180,
+        270: Image.Transpose.ROTATE_90,
+    }
+    with Image.open(io.BytesIO(raw)) as im:
+        im.load()
+        rgb = im.convert("RGB")
+        rotated = rgb.transpose(transpose_map[norm_angle])
+        out = io.BytesIO()
+        rotated.save(out, format="JPEG", quality=90, optimize=True)
+        new_bytes = out.getvalue()
+        new_w, new_h = rotated.width, rotated.height
+
+    other_total = sum(
+        int(x.get("size_bytes") or len(str(x.get("data") or "")))
+        for x in project.get("photos", [])
+        if x.get("id") != photo_id
+    )
+    if other_total + len(new_bytes) > MAX_PHOTO_TOTAL_BYTES:
+        raise ValueError("本项目附图总量超过 16MB，请减少图片数量")
+
+    if isinstance(photo.get("data"), str) and photo.get("data"):
+        photo["data"] = base64.b64encode(new_bytes).decode("ascii")
+    else:
+        target = photo_file_path(project["project_id"], photo_id, storage_root=storage_root)
+        atomic_write_bytes(target, new_bytes)
+
+    old_w = int(photo.get("width") or 1)
+    old_h = int(photo.get("height") or 1)
+    old_crop = normalize_crop(photo.get("crop"), old_w, old_h)
+    photo["width"] = new_w
+    photo["height"] = new_h
+    photo["size_bytes"] = len(new_bytes)
+    photo["sha256"] = hashlib.sha256(new_bytes).hexdigest()
+    photo["crop"] = normalize_crop(_rotate_crop(old_crop, norm_angle), new_w, new_h)
+    return photo
+
+
 def delete_photo(
     project: Dict[str, Any],
     photo_id: str,

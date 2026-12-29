@@ -10,7 +10,7 @@ async function request(path,body){
  const cfg=await chrome.storage.local.get('pairingCode');
  if(!cfg.pairingCode)throw Error('请先输入工作台绑定码');
  const r=await fetch(BASE+path,{method:'POST',headers:{'Content-Type':'application/json','X-Qingchi-Token':cfg.pairingCode},body:JSON.stringify(body)});
- const j=await r.json();if(!r.ok)throw Error(j.error||'工作台接收失败');return j;
+ const j=await r.json();if(!r.ok)throw Error(j.detail||j.error||'工作台接收失败');return j;
 }
 async function flush(){
  if(flushing)return;flushing=true;

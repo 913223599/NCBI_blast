@@ -417,3 +417,101 @@ def test_sequencing_failed_excluded_and_sanitized_in_external_report(tmp_path) -
     by_id = {r["id"]: r for r in p["rows"]}
     assert by_id["A-01"]["original_code"] == "A-01"
     assert by_id["-5"]["original_code"] == ""
+
+
+def test_photo_rotate_and_update_sample_ids(tmp_path) -> None:
+    import asyncio
+    from unittest.mock import patch
+
+    Image = pytest.importorskip("PIL.Image")
+    from src.analysis.detection_report import photos as PH
+    from src.analysis.detection_report import project_store as PS
+    from src.backend.routes.other_tools_modules import detection_report_routes as routes
+    from src.backend.services.other_tools.detection_report_schemas import (
+        DetectionReportPhotoMetaUpdateRequest,
+        DetectionReportPhotoRotateRequest,
+    )
+
+    p = _complete_project()
+    # 构造 300x150 非对称测试图：左上红、其余蓝，用于校验顺时针/逆时针像素方向
+    img = Image.new("RGB", (300, 150), (0, 60, 200))
+    for x in range(100):
+        for y in range(60):
+            img.putpixel((x, y), (240, 20, 20))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+
+    photo = PH.add_photo_bytes(
+        p,
+        raw=buf.getvalue(),
+        filename="asym.jpg",
+        sample_ids=[],
+        kind="plate",
+        caption="菌落方向测试",
+        storage_root=tmp_path,
+    )
+    assert photo["width"] == 300
+    assert photo["height"] == 150
+    assert photo["crop"] == {"x": 0.25, "y": 0.0, "w": 0.5, "h": 1.0}
+    orig_sha = photo["sha256"]
+
+    # 顺时针旋转 90 度：300x150 -> 150x300，左上红块应转至右上
+    rotated = PH.rotate_photo(p, photo["id"], 90, storage_root=tmp_path)
+    assert rotated["width"] == 150
+    assert rotated["height"] == 300
+    assert rotated["sha256"] != orig_sha
+    assert rotated["crop"] == {"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5}
+    PH.validate_photos(p, storage_root=tmp_path)
+
+    with Image.open(io.BytesIO(PH.read_photo_bytes(p["project_id"], rotated, storage_root=tmp_path))) as im_cw:
+        # 顺时针 90 度后，原 (20, 20) 红像素应位于 (150 - 20, 20) 附近
+        r_px, _, b_px = im_cw.getpixel((130, 20))
+        assert r_px > 180 and b_px < 80
+
+    # 逆时针旋转 90 度：恢复 300x150 与原裁切框
+    restored = PH.rotate_photo(p, photo["id"], -90, storage_root=tmp_path)
+    assert restored["width"] == 300
+    assert restored["height"] == 150
+    assert restored["crop"] == {"x": 0.25, "y": 0.0, "w": 0.5, "h": 1.0}
+
+    # 非法角度抛出 ValueError
+    with pytest.raises(ValueError, match="角度"):
+        PH.rotate_photo(p, photo["id"], 45, storage_root=tmp_path)
+
+    # 通过路由验证旋转与批量上传后逐卡修改关联样本 sample_ids
+    store = PS.ProjectStore(tmp_path)
+    store.save(p)
+    with patch.object(routes, "get_storage_root", return_value=tmp_path):
+        snap_rot = asyncio.run(
+            routes.rotate_photo(
+                DetectionReportPhotoRotateRequest(project_id=p["project_id"], photo_id=photo["id"], angle=90)
+            )
+        )
+        assert snap_rot["project"]["photos"][0]["width"] == 150
+        assert snap_rot["project"]["photos"][0]["height"] == 300
+
+        snap_assign = asyncio.run(
+            routes.update_photo_meta(
+                DetectionReportPhotoMetaUpdateRequest(
+                    project_id=p["project_id"],
+                    photo_id=photo["id"],
+                    sample_ids=["2801"],
+                )
+            )
+        )
+        updated_photo = snap_assign["project"]["photos"][0]
+        assert PH.sample_ids(snap_assign["project"], updated_photo) == ["2801"]
+        assert "2801" in PH.caption_text(snap_assign["project"], updated_photo, 1)
+
+        snap_clear = asyncio.run(
+            routes.update_photo_meta(
+                DetectionReportPhotoMetaUpdateRequest(
+                    project_id=p["project_id"],
+                    photo_id=photo["id"],
+                    sample_ids=[],
+                )
+            )
+        )
+        cleared_photo = snap_clear["project"]["photos"][0]
+        assert cleared_photo["record_ids"] == []
+        assert "本批整体样本" in PH.caption_text(snap_clear["project"], cleared_photo, 1)

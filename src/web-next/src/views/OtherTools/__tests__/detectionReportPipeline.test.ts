@@ -602,4 +602,179 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(wrapper.find('[data-testid="group-confirmed-count"]').text()).toContain('3 / 4')
     wrapper.unmount()
   })
+
+  it('supports photo rotation, per-card sample assignment after batch upload, and LLM status display', async () => {
+    const snap = makeSnapshot()
+    if (snap.project) {
+      snap.project.groups = {
+        S1: { id: 'S1', name: '鱼水样', category: '鱼体表水', pond: 'A1', phase: '处理前', label: '', scope: 'include', confirmed: true, reason: '' },
+        S2: { id: 'S2', name: '鳃丝样', category: '鱼鳃', pond: 'A1', phase: '处理前', label: '', scope: 'include', confirmed: true, reason: '' },
+      }
+      snap.project.rows = [
+        {
+          id: 'r1', group: 'S1', species: '维氏气单胞菌', latin: 'Aeromonas veronii',
+          distribution: '维氏气单胞菌(100%)', identity: 99.5, evalue: '0', accession: 'NR_1',
+          title: '', query: '-1', tag: '重点关注', note: '', reviewed: true, included: true, exclude_reason: '', flags: [],
+        },
+        {
+          id: 'r2', group: 'S2', species: '大肠杆菌', latin: 'Escherichia coli',
+          distribution: '大肠杆菌(100%)', identity: 99.1, evalue: '0', accession: 'NR_2',
+          title: '', query: '-2', tag: '待判断', note: '', reviewed: true, included: true, exclude_reason: '', flags: [],
+        },
+      ]
+      snap.project.photos = [
+        {
+          id: 'd'.repeat(32),
+          filename: 'batch1.jpg',
+          mime: 'image/jpeg',
+          size_bytes: 10000,
+          width: 400,
+          height: 300,
+          sha256: '1'.repeat(64),
+          record_ids: ['r1'],
+          kind: 'plate',
+          caption: '平板1',
+          included: true,
+          crop: { x: 0.125, y: 0, w: 0.75, h: 1 },
+          width_cm: 6.0,
+          height_cm: 6.0,
+        },
+        {
+          id: 'e'.repeat(32),
+          filename: 'batch2.jpg',
+          mime: 'image/jpeg',
+          size_bytes: 12000,
+          width: 300,
+          height: 400,
+          sha256: '2'.repeat(64),
+          record_ids: [],
+          kind: 'plate',
+          caption: '平板2',
+          included: true,
+          crop: { x: 0, y: 0.125, w: 1, h: 0.75 },
+          width_cm: 6.0,
+          height_cm: 6.0,
+        },
+      ]
+    }
+
+    const photoWrap = mount(StepPhotoManager, {
+      props: {
+        snapshot: snap,
+        photoKinds: { receipt: '收样照片', plate: '分离平板照片', other: '其他附图' },
+        busy: false,
+      },
+    })
+
+    // 卡片级旋转按钮
+    await photoWrap.findAll('[data-testid="rotate-photo-left-btn"]')[0]!.trigger('click')
+    await photoWrap.findAll('[data-testid="rotate-photo-right-btn"]')[0]!.trigger('click')
+    const rotateEvents = photoWrap.emitted('rotate')
+    expect(rotateEvents?.[0]).toEqual(['d'.repeat(32), -90])
+    expect(rotateEvents?.[1]).toEqual(['d'.repeat(32), 90])
+
+    // 批量导入后卡片下直接选择所属样本
+    const selectors = photoWrap.findAll('[data-testid="photo-sample-selector"]')
+    expect(selectors.length).toBe(2)
+    await selectors[1]!.find('[data-testid="photo-sample-pill-S2"]').trigger('click')
+    const updateEvents = photoWrap.emitted('update')
+    expect(updateEvents?.[0]?.[0]).toEqual({ photo_id: 'e'.repeat(32), sample_ids: ['S2'] })
+
+    // 第二张图支持一键「同上」沿用上一张图的关联样本
+    await selectors[1]!.find('[data-testid="photo-sample-copy-above-btn"]').trigger('click')
+    expect(updateEvents?.[1]?.[0]).toEqual({ photo_id: 'e'.repeat(32), sample_ids: ['S1'] })
+
+    // 打开裁切弹窗后包含旋转按钮
+    await photoWrap.findAll('[data-testid="open-photo-crop-btn"]')[0]!.trigger('click')
+    expect(photoWrap.find('[data-testid="crop-rotate-left-btn"]').exists()).toBe(true)
+    expect(photoWrap.find('[data-testid="crop-rotate-right-btn"]').exists()).toBe(true)
+    await photoWrap.find('[data-testid="crop-rotate-right-btn"]').trigger('click')
+    expect(photoWrap.emitted('rotate')?.[2]).toEqual(['d'.repeat(32), 90])
+    photoWrap.unmount()
+
+    // AI 面板展示系统 LLM 状态（未配置 vs 已就绪）
+    const unconfWrap = mount(StepAiKnowledgeReview, {
+      props: {
+        snapshot: snap,
+        providers: [{ id: 'deepseek', name: 'DeepSeek', url: 'https://chat.deepseek.com/' }],
+        aiChannel: 'llm_api',
+        busy: false,
+        inboxItems: [],
+        pairingCode: '',
+        probeState: null,
+        promptText: '',
+        animalKb: { records: [], memories: [], categories: ['淡水水产'], hosts: ['鳜鱼'], tags: ['重点关注'] },
+        llmStatus: {
+          configured: false,
+          model: 'deepseek-v4-flash',
+          base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          key_source: '',
+          model_source: 'advanced_settings.ai_model',
+        },
+      },
+    })
+    expect(unconfWrap.find('[data-testid="llm-status-hint"]').text()).toContain('尚未检测到')
+    unconfWrap.unmount()
+
+    const okWrap = mount(StepAiKnowledgeReview, {
+      props: {
+        snapshot: snap,
+        providers: [{ id: 'deepseek', name: 'DeepSeek', url: 'https://chat.deepseek.com/' }],
+        aiChannel: 'llm_api',
+        busy: false,
+        inboxItems: [],
+        pairingCode: '',
+        probeState: null,
+        promptText: '',
+        animalKb: { records: [], memories: [], categories: ['淡水水产'], hosts: ['鳜鱼'], tags: ['重点关注'] },
+        llmStatus: {
+          configured: true,
+          model: 'qwen-plus',
+          base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          key_source: 'api_keys.dashscope',
+          model_source: 'advanced_settings.ai_model',
+        },
+      },
+    })
+    expect(okWrap.find('[data-testid="llm-status-hint"]').text()).toContain('qwen-plus')
+    expect(okWrap.find('[data-testid="llm-status-hint"]').text()).toContain('已就绪')
+    okWrap.unmount()
+  })
+
+  it('shows electron login button and uses web_qianwen defaults in collaborative review', async () => {
+    const snap = makeSnapshot()
+    const wrapper = mount(StepAiKnowledgeReview, {
+      props: {
+        snapshot: snap,
+        providers: [
+          { id: 'deepseek', name: 'DeepSeek', url: 'https://chat.deepseek.com/' },
+          { id: 'qianwen', name: '通义千问', url: 'https://www.qianwen.com/' },
+        ],
+        aiChannel: 'electron_window',
+        busy: false,
+        inboxItems: [],
+        pairingCode: '',
+        probeState: null,
+        promptText: '',
+        animalKb: { records: [], memories: [], categories: ['淡水水产'], hosts: ['鳜鱼'], tags: ['重点关注'] },
+      },
+    })
+
+    const loginBtn = wrapper.find('[data-testid="electron-open-login-btn"]')
+    expect(loginBtn.exists()).toBe(true)
+    await loginBtn.trigger('click')
+    expect(wrapper.emitted('electron-open-login')?.[0]).toEqual(['deepseek'])
+
+    const draftSelect = wrapper.find('#dr-collab-draft')
+    const reviewSelect = wrapper.find('#dr-collab-review')
+    const draftHtml = draftSelect.html()
+    expect(draftHtml).toContain('web_qianwen')
+    expect(draftHtml).not.toContain('web_qwen')
+    expect((draftSelect.element as HTMLSelectElement).value).toBe('web_deepseek')
+    expect((reviewSelect.element as HTMLSelectElement).value).toBe('web_qianwen')
+
+    await wrapper.find('[data-testid="start-collab-btn"]').trigger('click')
+    expect(wrapper.emitted('start-collab')?.[0]).toEqual(['web_deepseek', 'web_qianwen'])
+    wrapper.unmount()
+  })
 })

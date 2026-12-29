@@ -163,6 +163,18 @@ export function updatePhotoMeta(payload: {
   })
 }
 
+export function rotatePhoto(
+  projectId: string,
+  photoId: string,
+  angle: 90 | -90 | 180 | 270
+): Promise<DetectionReportSnapshot> {
+  return requestJson('/photos/rotate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project_id: projectId, photo_id: photoId, angle }),
+  })
+}
+
 export function deletePhoto(projectId: string, photoId: string): Promise<DetectionReportSnapshot> {
   return requestJson(`/photos/${encodeURIComponent(projectId)}/${encodeURIComponent(photoId)}`, {
     method: 'DELETE',
@@ -371,6 +383,12 @@ export function gatewayGenerate(payload: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   })
+}
+
+export function fetchGatewayTask(
+  taskId: string
+): Promise<{ ok: boolean; task: { id: string; status: string; result?: string; error?: string }; parsed: AiInboxItem['recognition'] | null }> {
+  return requestJson(`/ai/gateway-task/${encodeURIComponent(taskId)}`)
 }
 
 export function startCollabReview(payload: {

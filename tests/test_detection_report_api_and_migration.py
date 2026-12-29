@@ -174,3 +174,142 @@ def test_detection_report_routes_overview_and_demo(tmp_path) -> None:
         demo = asyncio.run(routes.load_demo_project())
         assert demo["project"]["rows"]
         assert Path(tmp_path / "projects" / f"{demo['project']['project_id']}.json").is_file()
+
+
+def test_llm_config_reads_biostation_config_manager_schema(tmp_path, monkeypatch) -> None:
+    import sys
+    import types
+
+    from src.analysis.detection_report import ai_bridge as AB
+    from src.analysis.detection_report import ai_llm_client as ALC
+    from src.core import llm_config as LC
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "api_keys": {"dashscope": "sk-dashscope-from-cfg"},
+                "advanced_settings": {"ai_model": "deepseek-v4-flash"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BIOSTATION_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+
+    # 1. 读取 Bio-Station 标准 config.json 结构（api_keys.dashscope + advanced_settings.ai_model）
+    resolved = LC.resolve_system_llm_config(config_path=cfg_path)
+    assert resolved["api_key"] == "sk-dashscope-from-cfg"
+    assert resolved["model"] == "deepseek-v4-flash"
+    assert resolved["base_url"] == LC.DEFAULT_LLM_BASE_URL
+    assert resolved["configured"] is True
+    assert resolved["key_source"] == "api_keys.dashscope"
+
+    # 2. 报告级配置可覆盖 model 与 base_url
+    resolved_override = LC.resolve_system_llm_config(
+        config_path=cfg_path,
+        extra_cfg={"llm_model": "qwen-max", "llm_base_url": "https://api.example.com/v1"},
+    )
+    assert resolved_override["model"] == "qwen-max"
+    assert resolved_override["base_url"] == "https://api.example.com/v1"
+
+    # 3. 环境变量兜底
+    empty_cfg = tmp_path / "empty_config.json"
+    empty_cfg.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-from-env")
+    resolved_env = LC.resolve_system_llm_config(config_path=empty_cfg)
+    assert resolved_env["api_key"] == "sk-from-env"
+    assert resolved_env["key_source"] == "env.DASHSCOPE_API_KEY"
+
+    # 4. get_llm_status 不得泄露 api_key
+    with patch.object(LC, "read_main_config", return_value={"api_keys": {"dashscope": "sk-secret-value"}, "advanced_settings": {"ai_model": "qwen-plus"}}):
+        status = ALC.get_llm_status()
+    assert status["configured"] is True
+    assert "api_key" not in status
+    assert "sk-secret-value" not in json.dumps(status)
+
+    # 5. strip_think_tags 与 ai_bridge.recognize 剥离推理模型思考段（含干扰花括号）
+    raw_with_think = (
+        '<think>先分析一下 {"noise": 1} 再输出</think>\n'
+        + json.dumps(
+            {
+                "schema_version": "QCHI-KNOWLEDGE-1.1",
+                "task_id": "QCHI-" + "b" * 24,
+                "interpretation": [
+                    {"topic": "重点检出解读", "text": "检出维氏气单胞菌相关序列。"},
+                    {"topic": "常见风险与影响", "text": ""},
+                    {"topic": "样本情况说明", "text": ""},
+                ],
+                "limitations": [
+                    {"topic": "16S 鉴定局限", "text": "仅作候选线索。"},
+                    {"topic": "数量与对比说明", "text": ""},
+                    {"topic": "质控情况说明", "text": ""},
+                ],
+                "recommendations": [
+                    {"topic": "建议优先核查", "text": "建议复核样本。"},
+                    {"topic": "建议补充检查", "text": ""},
+                    {"topic": "结果参考提醒", "text": ""},
+                ],
+                "references": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    assert LC.strip_think_tags("<think>abc</think>hello") == "hello"
+    rec = AB.recognize(raw_with_think, task_id="QCHI-" + "b" * 24)
+    assert rec["complete"] is True
+    assert "维氏气单胞菌" in rec["content"]["interpretation"]
+
+    # 6. 错误格式化：401 / 欠费 / 404
+    err_401 = LC.format_llm_http_error(401, '{"error":{"message":"Incorrect API key"}}', "qwen-plus")
+    assert "API Key" in err_401
+    err_arr = LC.format_llm_http_error(400, '{"error":{"message":"Arrearage overdue-payment"}}', "qwen-plus")
+    assert "欠费" in err_arr
+    err_404 = LC.format_llm_http_error(404, '{"error":{"message":"model_not_found"}}', "bad-model")
+    assert "bad-model" in err_404
+
+    # 7. 缺少 openai SDK 时走 httpx 兼容回退，且错误转为清晰中文 ValueError
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str, data: dict) -> None:
+            self.status_code = status_code
+            self.text = text
+            self._data = data
+
+        def json(self) -> dict:
+            return self._data
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            self.kwargs = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            return _FakeResp(401, '{"error":{"message":"invalid key"}}', {})
+
+    fake_httpx = types.SimpleNamespace(
+        Client=_FakeClient,
+        TimeoutException=TimeoutError,
+        HTTPError=OSError,
+    )
+    with patch.dict(sys.modules, {"openai": None, "httpx": fake_httpx}):
+        with pytest.raises(ValueError, match="API Key"):
+            ALC._call_openai_compatible("test", "sk-bad", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+
+
+def test_default_ai_channel_is_electron_window_and_extension_reads_detail(tmp_path, monkeypatch) -> None:
+    from src.analysis.detection_report import paths as P
+
+    monkeypatch.setenv("BIOSTATION_DATA_DIR", str(tmp_path))
+    cfg = P.load_report_config()
+    assert cfg["ai_channel"] == "electron_window"
+
+    ext_bg = Path("src/resources/detection_report/browser_extension/background.js").read_text(encoding="utf-8")
+    assert "j.detail||j.error" in ext_bg or "j.detail || j.error" in ext_bg

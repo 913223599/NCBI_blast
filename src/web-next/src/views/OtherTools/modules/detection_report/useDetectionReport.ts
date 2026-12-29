@@ -14,6 +14,7 @@ import {
   fetchAnimalKb,
   fetchCollabRun,
   fetchGatewayProviders,
+  fetchGatewayTask,
   fetchInbox,
   fetchLiterature,
   fetchOverview,
@@ -26,6 +27,7 @@ import {
   parseAiReply,
   previewHtmlUrl,
   resumeCollabRun,
+  rotatePhoto,
   saveAnimalKbRecord,
   saveConfig,
   saveProject,
@@ -54,6 +56,7 @@ import type {
   GatewayWorkerState,
   HostDefinition,
   LiteratureState,
+  LlmStatusInfo,
   PhotoCropRect,
   ReportProject,
   ReportProjectListItem,
@@ -76,7 +79,7 @@ export function useDetectionReport() {
     footer_copyright: '未经许可，部分复制本报告内容无效。',
     default_method: '',
     default_database: '',
-    ai_channel: 'llm_api',
+    ai_channel: 'electron_window',
     llm_model: '',
     llm_base_url: '',
     custom_ai_platforms: [],
@@ -86,12 +89,13 @@ export function useDetectionReport() {
   const hosts = ref<HostDefinition[]>([])
   const photoKinds = ref<Record<string, string>>({})
   const providers = ref<AiProviderItem[]>([])
+  const llmStatus = ref<LlmStatusInfo | null>(null)
   const storageRoot = ref('')
 
   const pendingFile = ref<File | null>(null)
   const sheetChoices = ref<SheetOption[]>([])
 
-  const aiChannel = ref<AiChannelKey>('llm_api')
+  const aiChannel = ref<AiChannelKey>('electron_window')
   const promptText = ref('')
   const inboxItems = ref<AiInboxItem[]>([])
   const pairingCode = ref('')
@@ -106,6 +110,7 @@ export function useDetectionReport() {
 
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let collabTimer: ReturnType<typeof setInterval> | null = null
+  let gatewayTaskTimer: ReturnType<typeof setInterval> | null = null
 
   function clearNotice(): void {
     errorMessage.value = ''
@@ -143,12 +148,13 @@ export function useDetectionReport() {
         data.projects
       )
       config.value = data.config
-      aiChannel.value = data.config.ai_channel || 'llm_api'
+      aiChannel.value = data.config.ai_channel || 'electron_window'
       tags.value = data.tags
       categories.value = data.categories
       hosts.value = data.hosts || []
       photoKinds.value = data.photo_kinds
       providers.value = data.providers
+      llmStatus.value = data.llm_status || null
       storageRoot.value = data.storage_root
       if (data.project) {
         await refreshAuxData(data.project.project_id)
@@ -297,14 +303,42 @@ export function useDetectionReport() {
   }
 
   async function handleUploadPhoto(file: File, kind: string, caption: string, sampleIds: string[]): Promise<void> {
+    await handleUploadPhotos([file], kind, caption, sampleIds)
+  }
+
+  async function handleUploadPhotos(files: File[], kind: string, caption: string, sampleIds: string[]): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid || files.length === 0) return
+    busy.value = true
+    clearNotice()
+    let uploaded = 0
+    try {
+      for (const file of files) {
+        const res = await uploadPhoto(file, pid, kind, caption, sampleIds)
+        applySnapshot(res)
+        uploaded += 1
+      }
+      setInfo(
+        uploaded === 1
+          ? `已上传附图 ${files[0]!.name}`
+          : `已批量上传 ${uploaded} 张附图，可在每张图片卡片下单独指定所属样本`
+      )
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleRotatePhoto(photoId: string, angle: 90 | -90 | 180 | 270): Promise<void> {
     const pid = snapshot.value.project?.project_id
     if (!pid) return
     busy.value = true
     clearNotice()
     try {
-      const res = await uploadPhoto(file, pid, kind, caption, sampleIds)
+      const res = await rotatePhoto(pid, photoId, angle)
       applySnapshot(res)
-      setInfo(`已上传附图 ${file.name}`)
+      setInfo(angle < 0 ? '已逆时针旋转 90°' : '已顺时针旋转 90°')
     } catch (err) {
       setError(err)
     } finally {
@@ -355,6 +389,7 @@ export function useDetectionReport() {
     try {
       const res = await saveConfig(patch)
       config.value = res.config
+      await refreshOverview(snapshot.value.project?.project_id)
       setInfo('已保存报告模板抬头与 AI 配置')
       return true
     } catch (err) {
@@ -454,6 +489,21 @@ export function useDetectionReport() {
     }
   }
 
+  async function handleElectronOpenLogin(providerId: string): Promise<void> {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider) return
+    if (!window.electronAPI?.aiHelper) {
+      setError(new Error('当前运行在浏览器模式，内置 AI 窗口仅在桌面端 Electron 中可用'))
+      return
+    }
+    try {
+      await window.electronAPI.aiHelper.open({ platformId: provider.id, url: provider.url })
+      setInfo(`已打开 ${provider.name} 登录窗口，登录完成后关闭或直接点击「在内置窗口生成并回传」`)
+    } catch (err) {
+      setError(err)
+    }
+  }
+
   async function handleElectronRunTask(providerId: string): Promise<void> {
     const pid = snapshot.value.project?.project_id
     const provider = providers.value.find((p) => p.id === providerId)
@@ -476,8 +526,22 @@ export function useDetectionReport() {
         token: pair.pairing_code,
       })
       if (res.ok) {
-        setInfo('内置 AI 窗口已回传结果，请在收件箱中审阅填入')
         await refreshAuxData(pid)
+        const payload = res.result as { id?: string } | undefined
+        if (payload && typeof payload.id === 'string' && payload.id) {
+          try {
+            const updated = await useInboxReply(pid, payload.id, false)
+            applySnapshot(updated)
+            setInfo(`已通过 ${provider.name} 网页端生成并自动填入草稿，请审校后锁定`)
+          } catch (applyErr) {
+            logger.debug('自动填入草稿未通过校验，保留在收件箱', applyErr)
+            setInfo('内置 AI 窗口已回传结果，请在收件箱中审阅填入')
+          }
+        } else {
+          setInfo('内置 AI 窗口已回传结果，请在收件箱中审阅填入')
+        }
+      } else if (res.needsLogin) {
+        setError(new Error(res.message || `请先在弹出的 ${provider.name} 窗口完成登录或验证`))
       } else {
         setError(new Error(res.message || '内置 AI 窗口任务未完成'))
       }
@@ -638,6 +702,38 @@ export function useDetectionReport() {
     }
   }
 
+  function stopGatewayTaskPolling(): void {
+    if (gatewayTaskTimer) {
+      clearInterval(gatewayTaskTimer)
+      gatewayTaskTimer = null
+    }
+  }
+
+  async function ensureGatewayWebWorkersRunning(targetProviders: string[]): Promise<void> {
+    if (!window.electronAPI?.aiGateway) return
+    const uniqueWeb = [...new Set(targetProviders.filter((p) => p.startsWith('web_')))]
+    if (uniqueWeb.length === 0) return
+    const statusRes = await window.electronAPI.aiGateway.status().catch(() => null)
+    const currentMap = new Map<string, boolean>()
+    if (statusRes?.ok) {
+      workerStates.value = statusRes.workers
+      for (const w of statusRes.workers) currentMap.set(w.provider, w.running)
+    }
+    let startedAny = false
+    for (const provider of uniqueWeb) {
+      const normalized = provider === 'web_qwen' ? 'web_qianwen' : provider
+      if (!currentMap.get(normalized)) {
+        await window.electronAPI.aiGateway.startWorker({ provider: normalized }).catch((err) => {
+          logger.debug('自动启动网页执行器失败', normalized, err)
+        })
+        startedAny = true
+      }
+    }
+    if (startedAny) {
+      await refreshGatewayStatus()
+    }
+  }
+
   async function refreshGatewayStatus(): Promise<void> {
     try {
       gatewayProviders.value = await fetchGatewayProviders()
@@ -687,14 +783,58 @@ export function useDetectionReport() {
     }
   }
 
+  function startGatewayTaskPolling(taskId: string, provider: string): void {
+    stopGatewayTaskPolling()
+    const deadline = Date.now() + 5 * 60 * 1000
+    gatewayTaskTimer = setInterval(() => {
+      if (Date.now() >= deadline) {
+        stopGatewayTaskPolling()
+        busy.value = false
+        setError(new Error(`等待 ${provider} 回复超时，请检查执行器窗口登录状态`))
+        return
+      }
+      void fetchGatewayTask(taskId)
+        .then((res) => {
+          const st = res.task.status
+          if (st === 'succeeded') {
+            stopGatewayTaskPolling()
+            busy.value = false
+            if (res.parsed && snapshot.value.project) {
+              snapshot.value.project.knowledge = {
+                ...snapshot.value.project.knowledge,
+                ...res.parsed.content,
+                source_mode: 'ai_gateway',
+                origin: `统一网关 (${provider})`,
+                approved: false,
+                basis: '',
+              }
+              setInfo(
+                res.parsed.complete
+                  ? `已通过 ${provider} 生成草稿，请审校确认`
+                  : `已收到 ${provider} 回复，存在格式提示：${res.parsed.warnings.join('；')}`
+              )
+            } else {
+              setInfo(`任务已完成，但未识别为三节九段结构，请核对返回结果`)
+            }
+          } else if (st === 'failed' || st === 'cancelled') {
+            stopGatewayTaskPolling()
+            busy.value = false
+            setError(new Error(res.task.error || `网关任务${st === 'cancelled' ? '已取消' : '执行失败'}`))
+          }
+        })
+        .catch(() => { /* 忽略轮询瞬时错误 */ })
+    }, 2000)
+  }
+
   async function handleGatewayGenerate(provider: string): Promise<void> {
     const pid = snapshot.value.project?.project_id
     if (!pid) return
     busy.value = true
     clearNotice()
     try {
+      await ensureGatewayWebWorkersRunning([provider])
       const res = await gatewayGenerate({ project_id: pid, provider })
-      if (res.parsed && snapshot.value.project) {
+      if (res.task.status === 'succeeded' && res.parsed && snapshot.value.project) {
         snapshot.value.project.knowledge = {
           ...snapshot.value.project.knowledge,
           ...res.parsed.content,
@@ -704,21 +844,28 @@ export function useDetectionReport() {
           basis: '',
         }
         setInfo(`已通过 ${provider} 生成草稿，请审校确认`)
-      } else if (res.task.status === 'failed') {
+        busy.value = false
+      } else if (res.task.status === 'failed' || res.task.status === 'cancelled') {
         setError(new Error(res.task.error || '网关任务执行失败'))
+        busy.value = false
       } else {
-        setInfo(`网关任务状态：${res.task.status}（任务 ID: ${res.task.id.slice(0, 8)}）`)
+        setInfo(`已提交 ${provider} 任务（${res.task.id.slice(0, 8)}），正在等待网页端生成并回传...`)
+        startGatewayTaskPolling(res.task.id, provider)
       }
     } catch (err) {
-      setError(err)
-    } finally {
       busy.value = false
+      setError(err)
     }
   }
 
   function startCollabPolling(runId: string): void {
     stopCollabPolling()
     collabTimer = setInterval(() => {
+      if (window.electronAPI?.aiGateway) {
+        void window.electronAPI.aiGateway.status()
+          .then((res) => { if (res.ok) workerStates.value = res.workers })
+          .catch(() => { /* 忽略执行器状态轮询瞬时错误 */ })
+      }
       void fetchCollabRun(runId)
         .then((latest) => {
           collabRun.value = latest
@@ -740,6 +887,7 @@ export function useDetectionReport() {
     collabBusy.value = true
     clearNotice()
     try {
+      await ensureGatewayWebWorkersRunning([draftProvider, reviewProvider])
       const run = await startCollabReview({
         project_id: pid,
         draft_provider: draftProvider,
@@ -795,21 +943,22 @@ export function useDetectionReport() {
   onUnmounted(() => {
     stopInboxPolling()
     stopCollabPolling()
+    stopGatewayTaskPolling()
   })
 
   return {
     activeStep, busy, message, errorMessage, snapshot, projects, config,
-    tags, categories, hosts, photoKinds, providers, storageRoot, pendingFile, sheetChoices,
+    tags, categories, hosts, photoKinds, providers, llmStatus, storageRoot, pendingFile, sheetChoices,
     aiChannel, promptText, inboxItems, pairingCode, probeState, animalKb, literature, kbPrefill,
     previewUrl, gatewayProviders, workerStates, collabRun, collabBusy,
     refreshOverview, refreshAuxData, refreshLiterature, refreshGatewayStatus, handleLoadDemo, handleSelectProject,
     handleSaveProject, handleDeleteProject, handleImportFile, handleImportAnnotations,
-    handleApplyGroups, handleUploadPhoto, handleUpdatePhoto, handleDeletePhoto,
+    handleApplyGroups, handleUploadPhoto, handleUploadPhotos, handleRotatePhoto, handleUpdatePhoto, handleDeletePhoto,
     handleSaveConfig, handleRefreshPrompt, handleLlmGenerate,
     handleGatewayGenerate, handleGatewayOpenLogin, handleGatewayToggleWorker,
     handleStartCollabReview, handleResumeCollabRun, handleApplyCollabDraft,
     handleParseManualReply, handleApproveKnowledge, handlePairBridge,
-    handleElectronRunTask, handleElectronProbe, handleUseInboxReply,
+    handleElectronOpenLogin, handleElectronRunTask, handleElectronProbe, handleUseInboxReply,
     handleSaveKbRecord, handleArchiveKbRecord, handleUpdateKbMemory, handleSeedKbMemories,
     openPathogenLibrary, handleSaveSummaryManual,
     startInboxPolling, stopInboxPolling, setInfo, setError, clearNotice,

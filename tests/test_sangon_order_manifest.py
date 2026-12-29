@@ -530,3 +530,223 @@ def test_export_and_merge_csv_include_failed_rows_without_skewing_stats():
         assert merged_rows[0]["原始编号"] == "S001"
         assert merged_rows[1]["原始编号"] == "S005"
         assert merged_rows[2]["原始编号"] == "S006"
+
+
+def test_backfill_order_links_and_sync_selected_orders_beyond_20(monkeypatch):
+    """验证勾选超 20 条/缺链接订单不被静默丢弃，且同步前自动从邮箱全量回填订单链接。"""
+    from email.message import EmailMessage
+
+    import src.backend.services.other_tools.sangon_pipeline_runner as runner
+    from src.backend.services.other_tools.sangon_downloader import (
+        collect_manifest_sync_targets,
+        sync_sangon_order_manifests,
+    )
+    from src.backend.services.other_tools.sangon_mail_scanner import (
+        SangonMailIndex,
+        backfill_sangon_order_links,
+    )
+    from src.mail_download.config import MailConfig
+
+    def _make_raw_mail(order_no: str, cx_id: str) -> bytes:
+        msg = EmailMessage()
+        msg["From"] = "info1@sangon.com"
+        msg["Subject"] = f"测序结果通知 {order_no}"
+        msg["Date"] = "Mon, 29 Dec 2026 10:00:00 +0800"
+        msg["Message-ID"] = f"<{order_no}@sangon.com>"
+        msg.set_content(
+            f'<a href="http://store.sangon.com/cxOrderDetail?cxOrderDetail.cxOrderID={cx_id}">dl</a>',
+            subtype="html",
+        )
+        return msg.as_bytes()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "sangon"
+        root.mkdir(parents=True)
+        idx = SangonMailIndex(root)
+        all_dirs: list[str] = []
+        all_mails: dict[str, bytes] = {}
+        for i in range(1, 26):
+            ono = f"21406000{i:02d}"
+            dname = f"20261201_{ono}"
+            (root / dname).mkdir()
+            all_dirs.append(dname)
+            if i <= 20:
+                idx.record(
+                    order_no=ono,
+                    message_id=f"<{ono}@sangon.com>",
+                    dir_name=dname,
+                    subject=f"测序结果通知 {ono}",
+                    date_text="",
+                    cx_order_id=f"CX{i:02d}",
+                    download_url=f"http://store.sangon.com/cxOrderDetail?cxOrderDetail.cxOrderID=CX{i:02d}",
+                )
+            elif i <= 24:
+                # 21..24 在邮箱中存在，但本地索引缺失链接
+                all_mails[str(i)] = _make_raw_mail(ono, f"CX{i:02d}")
+            # 第 25 个在邮箱中也找不到，应明确记入 skipped_count
+        idx.save()
+
+        # 1. collect_manifest_sync_targets(include_missing_url=True) 按传入顺序完整保留 21..25
+        selected = all_dirs[20:]
+        targets = collect_manifest_sync_targets(
+            root,
+            order_names=selected,
+            ignored_orders=[],
+            include_missing_url=True,
+        )
+        assert [t["dir_name"] for t in targets] == selected
+        assert all(not t["download_url"] for t in targets)
+
+        # 2. backfill_sangon_order_links 全量扫描邮件头并定向补齐 21..24，持久化到索引
+        class _FakeImap:
+            def select(self, _box="INBOX"):
+                return ("OK", [b"1"])
+
+            def search(self, _charset, *_criteria):
+                return ("OK", [" ".join(all_mails.keys()).encode("ascii")])
+
+            def fetch(self, msg_set, spec):
+                s = msg_set.decode() if isinstance(msg_set, bytes) else str(msg_set)
+                spec_str = spec.decode() if isinstance(spec, bytes) else str(spec)
+                ids: list[str] = []
+                for token in s.replace(",", " ").split():
+                    if ":" in token:
+                        a, b = token.split(":")
+                        ids.extend(str(n) for n in range(int(a), int(b) + 1))
+                    elif token.isdigit():
+                        ids.append(token)
+                items = []
+                for k in ids:
+                    if k not in all_mails:
+                        continue
+                    raw = all_mails[k]
+                    if "HEADER.FIELDS" in spec_str:
+                        msg_obj = __import__("email").message_from_bytes(raw)
+                        hdr = (
+                            f"From: {msg_obj.get('From', '')}\r\n"
+                            f"Subject: {msg_obj.get('Subject', '')}\r\n"
+                            f"Date: {msg_obj.get('Date', '')}\r\n"
+                            f"Message-ID: {msg_obj.get('Message-ID', '')}\r\n\r\n"
+                        ).encode("utf-8")
+                        items.append((f"{k} (UID {k})".encode("ascii"), hdr))
+                    else:
+                        items.append((f"{k} (UID {k})".encode("ascii"), raw))
+                return ("OK", items)
+
+            def logout(self):
+                return ("OK", [b"bye"])
+
+        cfg = MailConfig(account="u@qq.com", auth_code_env="TEST_BACKFILL_AUTH")
+        monkeypatch.setenv("TEST_BACKFILL_AUTH", "dummy-auth")
+        filled = backfill_sangon_order_links(
+            root,
+            cfg,
+            [t["order_no"] for t in targets],
+            conn_factory=_FakeImap,
+        )
+        assert set(filled.keys()) == {"2140600021", "2140600022", "2140600023", "2140600024"}
+        assert "2140600025" not in filled
+
+        idx_reloaded = SangonMailIndex(root)
+        assert idx_reloaded.get_order("2140600023")["cx_order_id"] == "CX23"
+
+        # 3. run_sangon_sync_manifests_bg 自动回填并同步，25 明确计入 skipped_count，不静默丢弃
+        synced_seen: list[str] = []
+
+        class _FakeSession:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def fetch_order_manifest(self, target, log_cb=None):
+                synced_seen.append(target["order_no"])
+                return {
+                    "order_no": target["order_no"],
+                    "dir_name": target["dir_name"],
+                    "status": "synced",
+                    "submitted_total": 1,
+                    "succeeded_count": 1,
+                    "failed_count": 0,
+                    "pending_count": 0,
+                    "message": "ok",
+                }
+
+        # 重置 21..24 本地 targets 为无链接以验证 bg 内部自动回填
+        fresh_targets = [
+            {
+                "order_no": t["order_no"],
+                "dir_name": t["dir_name"],
+                "order_path": t["order_path"],
+                "cx_order_id": "",
+                "download_url": "",
+            }
+            for t in targets
+        ]
+        # 验证 sync_sangon_order_manifests 直接跳过无链接目标且不空启浏览器
+        no_url_only = sync_sangon_order_manifests(
+            [fresh_targets[-1]],
+            account="tester",
+            password="secret",
+            session_factory=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不应启动浏览器")),
+        )
+        assert no_url_only["skipped_count"] == 1
+        assert no_url_only["items"][0]["status"] == "skipped_no_url"
+
+        logs: list[str] = []
+
+        class _FakeOt:
+            MAIL_CONFIG_PATH = root / "mail_config.json"
+            PROJECT_ROOT = root
+            CONFIG_JSON_PATH = root / "config.json"
+            _sangon_pipeline_lock = __import__("threading").Lock()
+            _sangon_pipeline_state = {
+                "running": True,
+                "current_order": None,
+                "current_stage": "syncing_manifests",
+                "progress": 0,
+                "finished_at": None,
+                "summary": {},
+            }
+
+            @staticmethod
+            def load_config(*args, **kwargs):
+                return cfg
+
+            @staticmethod
+            def inspect_headless_browser(**kwargs):
+                return {"ready": True}
+
+            @staticmethod
+            def _append_sangon_log(msg, level="info"):
+                logs.append(str(msg))
+
+        monkeypatch.setattr(
+            runner,
+            "backfill_sangon_order_links",
+            lambda r_dir, c, nos: filled,
+        )
+        monkeypatch.setattr(
+            runner,
+            "sync_sangon_order_manifests",
+            lambda tgts, **kw: sync_sangon_order_manifests(tgts, session_factory=_FakeSession, **kw),
+        )
+        runner.run_sangon_sync_manifests_bg(
+            _FakeOt(),
+            fresh_targets,
+            account="tester",
+            password="secret",
+            root_path=root,
+        )
+        assert synced_seen == ["2140600021", "2140600022", "2140600023", "2140600024"]
+        assert _FakeOt._sangon_pipeline_state["summary"] == {
+            "total": 5,
+            "processed": 4,
+            "skipped_missing": 1,
+            "failed": 0,
+        }
+

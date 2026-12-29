@@ -24,8 +24,9 @@ from .mail_composer import (
     resolve_safe_send_target,
     send_mail_compat,
 )
-from .sangon_downloader import download_sangon_orders, sync_sangon_order_manifests
+from .sangon_downloader import build_sangon_order_url, download_sangon_orders, sync_sangon_order_manifests
 from .sangon_ignore_rules import list_ignored_orders, normalize_order_key
+from .sangon_mail_scanner import backfill_sangon_order_links
 from .sangon_order_annotator import annotate_sangon_orders
 from .sangon_order_inspector import normalize_sangon_csv_table
 from .sangon_settings import get_sangon_auth_status, load_sangon_settings
@@ -490,19 +491,58 @@ def run_sangon_sync_manifests_bg(
     *,
     account: str,
     password: str,
+    root_path: Optional[Path] = None,
 ) -> None:
-    """后台线程执行生工订单详情页样本明细批量同步。"""
+    """后台线程执行生工订单详情页样本明细批量同步（缺链接时自动从邮箱全量回填）。"""
     total_cnt = len(targets)
     synced_cnt = 0
     skipped_cnt = 0
     failed_cnt = 0
     try:
+        missing_nos = [
+            str(t.get("order_no") or "").strip()
+            for t in targets
+            if not build_sangon_order_url(
+                str(t.get("cx_order_id") or ""),
+                str(t.get("download_url") or ""),
+            )
+        ]
+        if missing_nos and root_path is not None:
+            try:
+                cfg = ot.load_config(str(ot.MAIL_CONFIG_PATH), require_imap_auth=False)
+                if getattr(cfg, "account", "") and getattr(cfg, "auth_code", None):
+                    ot._append_sangon_log(
+                        f"检测到 {len(missing_nos)} 个订单缺少本地链接，正在从邮箱全量检索补齐..."
+                    )
+                    filled = backfill_sangon_order_links(root_path, cfg, missing_nos)
+                    if filled:
+                        for t in targets:
+                            ono = str(t.get("order_no") or "").strip()
+                            if ono in filled:
+                                t["cx_order_id"] = filled[ono].get("cx_order_id", "")
+                                t["download_url"] = filled[ono].get("download_url", "")
+                    ot._append_sangon_log(f"邮箱回填完成：补齐 {len(filled)} / {len(missing_nos)} 个订单链接")
+                else:
+                    ot._append_sangon_log(
+                        "邮箱账号或授权码未配置，跳过缺失订单链接自动回填", level="warning"
+                    )
+            except Exception as bf_exc:
+                ot._append_sangon_log(
+                    f"从邮箱回填缺失订单链接失败，将继续处理已有链接订单: {bf_exc}", level="warning"
+                )
+
+        has_runnable = any(
+            build_sangon_order_url(str(t.get("cx_order_id") or ""), str(t.get("download_url") or ""))
+            for t in targets
+        )
+        if has_runnable:
+            _ensure_browser_ready_for_sangon(ot)
+
         def _on_prog(idx: int, total: int, dname: str) -> None:
             ot._sangon_pipeline_state["current_order"] = dname
             ot._sangon_pipeline_state["current_stage"] = "syncing_manifests"
             ot._sangon_pipeline_state["progress"] = int(((idx - 1) / max(1, total)) * 100)
 
-        _ensure_browser_ready_for_sangon(ot)
         res = sync_sangon_order_manifests(
             targets,
             account=account,

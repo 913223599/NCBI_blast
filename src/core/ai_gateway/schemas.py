@@ -23,7 +23,11 @@ WEB_PROVIDERS: Dict[str, str] = {
     "web_gemini": "https://gemini.google.com/",
     "web_chatgpt": "https://chatgpt.com/",
 }
-LEGACY_NAMES: Dict[str, str] = {k.removeprefix("web_"): k for k in WEB_PROVIDERS}
+LEGACY_NAMES: Dict[str, str] = {
+    **{k.removeprefix("web_"): k for k in WEB_PROVIDERS},
+    "qwen": "web_qianwen",
+    "web_qwen": "web_qianwen",
+}
 
 
 def normalize_provider(name: str) -> str:

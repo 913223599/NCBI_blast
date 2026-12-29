@@ -56,6 +56,7 @@ from src.backend.services.other_tools.detection_report_schemas import (
     DetectionReportGroupPlanRequest,
     DetectionReportLoadRequest,
     DetectionReportPhotoMetaUpdateRequest,
+    DetectionReportPhotoRotateRequest,
     DetectionReportSaveRequest,
 )
 from src.backend.services.other_tools.sangon_settings import get_sangon_root
@@ -124,6 +125,7 @@ async def get_overview(project_id: Optional[str] = Query(default=None)) -> Dict[
         "categories": PK.CATEGORIES,
         "hosts": HOSTS,
         "providers": _providers(),
+        "llm_status": ALC.get_llm_status(),
         "bridge": bridge.state(),
         "storage_root": str(get_storage_root()),
     }
@@ -362,6 +364,18 @@ async def update_photo_meta(req: DetectionReportPhotoMetaUpdateRequest) -> Dict[
         raise _http_err(exc) from exc
 
 
+@detection_report_router.post("/photos/rotate")
+async def rotate_photo(req: DetectionReportPhotoRotateRequest) -> Dict[str, Any]:
+    try:
+        store = _store()
+        current = store.load(req.project_id)
+        PH.rotate_photo(current, req.photo_id, req.angle, storage_root=get_storage_root())
+        saved = store.save(current)
+        return store.build_snapshot(saved, bridge=_bridge())
+    except ValueError as exc:
+        raise _http_err(exc) from exc
+
+
 @detection_report_router.delete("/photos/{project_id}/{photo_id}")
 async def remove_photo(project_id: str, photo_id: str) -> Dict[str, Any]:
     try:
@@ -477,6 +491,8 @@ async def parse_ai_reply(req: DetectionReportAiParseRequest) -> Dict[str, Any]:
 
 @detection_report_router.post("/ai/llm-generate")
 async def llm_generate(req: DetectionReportAiLlmRequest) -> Dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+
     try:
         store = _store()
         bridge = _bridge()
@@ -489,7 +505,8 @@ async def llm_generate(req: DetectionReportAiLlmRequest) -> Dict[str, Any]:
             prompt=prompt,
             expected_contract=KC.contract(),
         )
-        result = ALC.generate_knowledge_via_llm(
+        result = await run_in_threadpool(
+            ALC.generate_knowledge_via_llm,
             prompt=prompt,
             task_id=task["task_id"],
             model=req.model,
@@ -535,10 +552,10 @@ async def gateway_generate(req: DetectionReportGatewayGenerateRequest) -> Dict[s
             )
         )
         svc.scheduler.notify()
-        wait_limit = min(max(float(req.timeout_seconds), 0.0), 55.0)
+        wait_limit = min(max(float(req.timeout_seconds), 0.0), 0.5)
         deadline = time.monotonic() + wait_limit
         while task["status"] not in TERMINAL_STATUSES and time.monotonic() < deadline:
-            await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
             svc.store.expire()
             latest = svc.store.get(task["id"])
             if latest is not None:
@@ -546,12 +563,28 @@ async def gateway_generate(req: DetectionReportGatewayGenerateRequest) -> Dict[s
         parsed: Optional[Dict[str, Any]] = None
         if task.get("status") == "succeeded" and task.get("result"):
             try:
-                parsed = AB.recognize(str(task["result"]), expected_contract=KC.contract(), task_id=task["id"])
+                parsed = AB.recognize(str(task["result"]), expected_contract=KC.contract(), task_id=None)
             except ValueError as parse_exc:
                 logger.warning("网关回复解析失败: %s", parse_exc)
         return {"ok": task.get("status") in ("succeeded", "queued", "running"), "task": task, "parsed": parsed}
     except ValueError as exc:
         raise _http_err(exc) from exc
+
+
+@detection_report_router.get("/ai/gateway-task/{task_id}")
+async def get_gateway_task(task_id: str) -> Dict[str, Any]:
+    svc = get_ai_gateway_service()
+    svc.store.expire()
+    task = svc.store.get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="网关任务不存在")
+    parsed: Optional[Dict[str, Any]] = None
+    if task.get("status") == "succeeded" and task.get("result"):
+        try:
+            parsed = AB.recognize(str(task["result"]), expected_contract=KC.contract(), task_id=None)
+        except ValueError as parse_exc:
+            logger.warning("网关回复解析失败: %s", parse_exc)
+    return {"ok": task.get("status") in ("succeeded", "queued", "running"), "task": task, "parsed": parsed}
 
 
 @detection_report_router.post("/ai/collaborative-review")
@@ -621,7 +654,7 @@ async def get_collaborative_review(run_id: str) -> Dict[str, Any]:
     if run.get("status") == "succeeded" and output:
         raw_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
         try:
-            parsed = AB.recognize(raw_text, expected_contract=KC.contract(), task_id=run_id)
+            parsed = AB.recognize(raw_text, expected_contract=KC.contract(), task_id=None)
         except ValueError as exc:
             logger.debug("协同审校输出未按三节九段解析: %s", exc)
     return {"run_id": run["id"], "status": run["status"], "run": run, "parsed": parsed}

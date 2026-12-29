@@ -1,16 +1,26 @@
 # -*- coding: utf-8 -*-
-"""检测报告 LLM API 直连通道（复用 Bio-Station 现有配置与 http_guard）。"""
+"""检测报告 LLM API 直连通道（复用 Bio-Station 系统配置与 http_guard）。"""
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict, Optional
 
+from src.core.llm_config import (
+    format_llm_http_error,
+    resolve_system_llm_config,
+    strip_think_tags,
+)
+
 from . import ai_bridge as AB
 from . import knowledge_contract as KC
-from .paths import PROJECT_ROOT, load_report_config
+from .paths import load_report_config
 
 logger = logging.getLogger(__name__)
+
+
+def _is_reasoning_model(model: str) -> bool:
+    low = model.lower()
+    return any(tag in low for tag in ("deepseek-r1", "qwq", "o1-", "o3-"))
 
 
 def _resolve_llm_credentials(
@@ -18,61 +28,98 @@ def _resolve_llm_credentials(
     base_url_override: str = "",
 ) -> tuple[str, str, str]:
     """按优先级解析 LLM API Key、模型名与 Base URL。"""
-    rpt_cfg = load_report_config()
-    api_key = ""
-    model = model_override.strip() or str(rpt_cfg.get("llm_model") or "").strip()
-    base_url = base_url_override.strip() or str(rpt_cfg.get("llm_base_url") or "").strip()
+    resolved = resolve_system_llm_config(
+        extra_cfg=load_report_config(),
+        model_override=model_override,
+        base_url_override=base_url_override,
+    )
+    return str(resolved["api_key"]), str(resolved["model"]), str(resolved["base_url"])
 
-    main_cfg_path = PROJECT_ROOT / "config.json"
-    if main_cfg_path.is_file():
-        try:
-            main_cfg = json.loads(main_cfg_path.read_text(encoding="utf-8"))
-            if isinstance(main_cfg, dict):
-                api_key = str(
-                    main_cfg.get("llm_api_key")
-                    or main_cfg.get("openai_api_key")
-                    or main_cfg.get("qwen_api_key")
-                    or main_cfg.get("dashscope_api_key")
-                    or ""
-                ).strip()
-                if not model:
-                    model = str(main_cfg.get("llm_model") or main_cfg.get("qwen_model") or "qwen-plus").strip()
-                if not base_url:
-                    base_url = str(
-                        main_cfg.get("llm_base_url")
-                        or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-                    ).strip()
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("读取 config.json 获取 LLM 凭据失败: %s", exc)
 
-    if not model:
-        model = "qwen-plus"
-    if not base_url:
-        base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    return api_key, model, base_url
+def get_llm_status() -> Dict[str, Any]:
+    """返回当前生效的 LLM 配置脱敏状态（不含 API Key）。"""
+    resolved = resolve_system_llm_config(extra_cfg=load_report_config())
+    return {
+        "configured": bool(resolved["configured"]),
+        "model": str(resolved["model"]),
+        "base_url": str(resolved["base_url"]),
+        "key_source": str(resolved["key_source"]),
+        "model_source": str(resolved["model_source"]),
+    }
+
+
+def _call_via_httpx(endpoint: str, api_key: str, model: str, messages: list[dict[str, str]]) -> str:
+    import httpx
+
+    payload: Dict[str, Any] = {"model": model, "messages": messages}
+    if not _is_reasoning_model(model):
+        payload["temperature"] = 0.2
+    try:
+        with httpx.Client(timeout=120.0, follow_redirects=False) as client:
+            resp = client.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+    except httpx.TimeoutException as exc:
+        raise ValueError("请求模型服务超时，请稍后重试或切换其他 AI 通道") from exc
+    except httpx.HTTPError as exc:
+        raise ValueError(f"无法连接模型服务：{exc}") from exc
+
+    if resp.status_code >= 300:
+        raise ValueError(format_llm_http_error(resp.status_code, resp.text, model))
+    try:
+        raw_content = str(resp.json()["choices"][0]["message"]["content"] or "")
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError("上游模型响应格式异常，缺少有效文本内容") from exc
+    cleaned = strip_think_tags(raw_content)
+    if not cleaned:
+        raise ValueError("模型未返回有效文本，请重试或切换模型")
+    return cleaned
 
 
 def _call_openai_compatible(prompt: str, api_key: str, model: str, base_url: str) -> str:
-    """经 http_guard 校验 URL 后使用 OpenAI 兼容协议请求模型。"""
+    """经 http_guard 校验 URL 后使用 OpenAI 兼容协议请求模型（缺 openai SDK 时回退 httpx）。"""
     from src.core.http_guard import validate_http_url
 
     clean_base = base_url.rstrip("/")
-    validate_http_url(f"{clean_base}/chat/completions")
+    endpoint = f"{clean_base}/chat/completions"
+    validate_http_url(endpoint)
+    messages = [
+        {"role": "system", "content": "仅输出符合 QCHI-KNOWLEDGE-1.1 规范的 JSON 对象，不要包含代码围栏或额外说明。"},
+        {"role": "user", "content": prompt},
+    ]
     try:
-        from openai import OpenAI
+        import openai
+    except ImportError:
+        logger.debug("当前环境未安装 openai SDK，改用 httpx 请求兼容端点")
+        return _call_via_httpx(endpoint, api_key, model, messages)
 
-        client = OpenAI(api_key=api_key, base_url=clean_base, timeout=120.0)
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": "仅输出符合 QCHI-KNOWLEDGE-1.1 规范的 JSON 对象，不要包含代码围栏或额外说明。"},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.2,
-        )
-        return str(resp.choices[0].message.content or "")
-    except ImportError as exc:
-        raise ValueError("当前环境未安装 openai SDK，请安装 requirements.txt 或切换其他 AI 通道") from exc
+    try:
+        client = openai.OpenAI(api_key=api_key, base_url=clean_base, timeout=120.0, max_retries=2)
+        kwargs: Dict[str, Any] = {"model": model, "messages": messages}
+        if not _is_reasoning_model(model):
+            kwargs["temperature"] = 0.2
+        resp = client.chat.completions.create(**kwargs)
+        raw_content = str(resp.choices[0].message.content or "")
+    except openai.APIStatusError as exc:
+        body = ""
+        try:
+            body = exc.response.text
+        except Exception as read_exc:
+            logger.debug("读取上游错误响应体失败: %s", read_exc)
+        raise ValueError(format_llm_http_error(exc.status_code, body or str(exc), model)) from exc
+    except openai.APITimeoutError as exc:
+        raise ValueError("请求模型服务超时，请稍后重试或切换其他 AI 通道") from exc
+    except openai.APIConnectionError as exc:
+        raise ValueError(f"无法连接模型服务（{clean_base}），请检查网络或代理设置") from exc
+    except Exception as exc:
+        raise ValueError(f"调用模型服务失败：{exc}") from exc
+
+    cleaned = strip_think_tags(raw_content)
+    if not cleaned:
+        raise ValueError("模型未返回有效文本，请重试或切换模型")
+    return cleaned
 
 
 def generate_knowledge_via_llm(
@@ -92,7 +139,7 @@ def generate_knowledge_via_llm(
     final_key = (api_key if api_key is not None else resolved_key).strip()
     validate_http_url(f"{resolved_base.rstrip('/')}/chat/completions")
     if not final_key:
-        raise ValueError("未配置 LLM API Key，请先在系统设置中填写，或改用 Electron 内置窗口 / 浏览器扩展")
+        raise ValueError("未配置 LLM API Key，请先在「系统设置 → AI 翻译配置」中填写 DashScope API Key，或改用其他 AI 通道")
 
     full_prompt = f'{prompt}\n本次报告任务编号：{task_id}。将输出JSON中的task_id填写为"{task_id}"。'
     raw_reply = _call_openai_compatible(full_prompt, final_key, resolved_model, resolved_base)

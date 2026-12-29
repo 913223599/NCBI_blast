@@ -964,8 +964,9 @@ def collect_manifest_sync_targets(
     *,
     order_names: Optional[List[str]] = None,
     ignored_orders: Optional[Iterable[str]] = None,
+    include_missing_url: bool = False,
 ) -> List[Dict[str, Any]]:
-    """收集具备订单页链接且未忽略的订单目标，供同步样本明细使用。"""
+    """收集未忽略的订单目标，供同步样本明细使用（可选保留缺链接订单待回填）。"""
     resolved_ignored = (
         {normalize_order_key(k) for k in ignored_orders if normalize_order_key(k)}
         if ignored_orders is not None
@@ -975,9 +976,14 @@ def collect_manifest_sync_targets(
     index.load()
 
     candidate_dirs: List[Path] = []
+    seen_names: set[str] = set()
     if order_names:
         for name in order_names:
-            p = root_dir / name
+            clean = str(name or "").strip()
+            if not clean or clean in seen_names:
+                continue
+            seen_names.add(clean)
+            p = root_dir / clean
             if p.exists() and p.is_dir():
                 candidate_dirs.append(p)
     elif root_dir.exists():
@@ -993,7 +999,7 @@ def collect_manifest_sync_targets(
         meta = index.get_order(order_no)
         cx_order_id = str(meta.get("cx_order_id") or "").strip()
         download_url = str(meta.get("download_url") or "").strip()
-        if not build_sangon_order_url(cx_order_id, download_url):
+        if not include_missing_url and not build_sangon_order_url(cx_order_id, download_url):
             continue
         targets.append({
             "order_no": order_no,
@@ -1026,6 +1032,51 @@ def sync_sangon_order_manifests(
             "captcha_blocked": False,
             "items": [],
         }
+
+    items: List[Dict[str, Any]] = []
+    runnable_targets: List[Dict[str, Any]] = []
+    missing_url_targets: List[Dict[str, Any]] = []
+    for target in targets:
+        if build_sangon_order_url(
+            str(target.get("cx_order_id") or ""),
+            str(target.get("download_url") or ""),
+        ):
+            runnable_targets.append(target)
+        else:
+            missing_url_targets.append(target)
+
+    synced_count = 0
+    skipped_count = 0
+    failed_count = 0
+    captcha_blocked = False
+    total_cnt = len(targets)
+    done_idx = 0
+
+    for target in missing_url_targets:
+        done_idx += 1
+        if progress_cb:
+            progress_cb(done_idx, total_cnt, target["dir_name"])
+        msg = "缺少生工订单链接（邮箱未找到对应通知或未配置邮箱）"
+        items.append({
+            "order_no": target["order_no"],
+            "dir_name": target["dir_name"],
+            "status": "skipped_no_url",
+            "message": msg,
+        })
+        skipped_count += 1
+        if log_cb:
+            log_cb(f"[跳过] {target['dir_name']}: {msg}")
+
+    if not runnable_targets:
+        return {
+            "total": total_cnt,
+            "synced_count": synced_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+            "captcha_blocked": captcha_blocked,
+            "items": items,
+        }
+
     if not (account or "").strip() or not (password or ""):
         raise SangonLoginError("需要登录生工官网同步明细，请先配置生工账号或密码")
 
@@ -1034,17 +1085,11 @@ def sync_sangon_order_manifests(
     eff_headless = bool(launch_cfg.get("headless", True)) if headless is None else headless
     eff_timeout = int(launch_cfg.get("timeout_ms", 90000)) if timeout_ms is None else timeout_ms
 
-    items: List[Dict[str, Any]] = []
-    synced_count = 0
-    skipped_count = 0
-    failed_count = 0
-    captcha_blocked = False
-    total_cnt = len(targets)
-
     with factory(account, password, headless=eff_headless, timeout_ms=eff_timeout) as session:
-        for idx, target in enumerate(targets, start=1):
+        for target in runnable_targets:
+            done_idx += 1
             if progress_cb:
-                progress_cb(idx, total_cnt, target["dir_name"])
+                progress_cb(done_idx, total_cnt, target["dir_name"])
             try:
                 res = session.fetch_order_manifest(target, log_cb=log_cb)
                 items.append(res)
@@ -1054,7 +1099,7 @@ def sync_sangon_order_manifests(
                 else:
                     skipped_count += 1
                 if log_cb:
-                    log_cb(f"({idx}/{total_cnt}) {target['dir_name']}: {res.get('message', st)}")
+                    log_cb(f"({done_idx}/{total_cnt}) {target['dir_name']}: {res.get('message', st)}")
             except SangonCaptchaError as exc:
                 captcha_blocked = True
                 failed_count += 1

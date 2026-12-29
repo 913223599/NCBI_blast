@@ -452,6 +452,14 @@ export interface GatewayCollabRun {
   parsed?: AiInboxItem['recognition'] | null
 }
 
+export interface LlmStatusInfo {
+  configured: boolean
+  model: string
+  base_url: string
+  key_source: string
+  model_source: string
+}
+
 export interface OverviewResponse extends DetectionReportSnapshot {
   projects: ReportProjectListItem[]
   config: DetectionReportConfig
@@ -460,6 +468,7 @@ export interface OverviewResponse extends DetectionReportSnapshot {
   categories: string[]
   hosts?: HostDefinition[]
   providers: AiProviderItem[]
+  llm_status?: LlmStatusInfo
   bridge: { last_seen: string; paired: boolean; pairing_ready: boolean; inbox_count: number }
   storage_root: string
 }

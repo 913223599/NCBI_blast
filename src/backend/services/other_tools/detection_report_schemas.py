@@ -49,6 +49,12 @@ class DetectionReportPhotoMetaUpdateRequest(BaseModel):
     height_cm: Optional[float] = None
 
 
+class DetectionReportPhotoRotateRequest(BaseModel):
+    project_id: Optional[str] = None
+    photo_id: str
+    angle: int
+
+
 class DetectionReportEditsRequest(BaseModel):
     project_id: Optional[str] = None
     edits: Dict[str, Dict[str, str]] = Field(default_factory=dict)

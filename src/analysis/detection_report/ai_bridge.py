@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
+from src.core.llm_config import strip_think_tags
+
 from . import ai_probe as AP
 from . import knowledge_contract as KC
 from .constants import DEFAULT_AI_PLATFORMS, TASK_ID_RE, now_iso
@@ -109,7 +111,9 @@ def recognize(
         raise ValueError("回复为空")
     if len(raw) > 300_000:
         raise ValueError("回复过长，请保留报告所需正文")
-    text = raw.strip()
+    text = strip_think_tags(raw)
+    if not text:
+        raise ValueError("回复在去除思考过程后为空")
     data = _extract_json_payload(text)
     result: Dict[str, Any] = {k: "" for k in _FIELDS if k != "references"}
     result["references"] = []
