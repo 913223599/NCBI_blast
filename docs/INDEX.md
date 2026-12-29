@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 113 份文档，含发布清单与 112 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 115 份文档，含发布清单与 114 份分类子文档）。
 
 ## 目录结构
 
@@ -31,6 +31,7 @@ docs/
 - [specs/biobank_matching_experiment_plate_spec.md](specs/biobank_matching_experiment_plate_spec.md) — 配型谱「实验-板-点位」录入模型、方皿/圆皿布局算法与整板读数提交规范
 - [specs/cloud_database_schema_and_indexes.md](specs/cloud_database_schema_and_indexes.md) — TiDB Cloud 单集群双库（`biobank`：细菌/病毒）表结构、同步协议 v2.1 与验收门禁规范
 - [specs/detection_report_pipeline_spec.md](specs/detection_report_pipeline_spec.md) — 16S 检测报告流水线数据契约、模板脱敏、11 项门禁与三通道 AI 架构规范
+- [specs/frontend_component_library_spec.md](specs/frontend_component_library_spec.md) — 前端内部基础组件库 (BioUI) 四层体系、公共组件注册清单、防溢出与无障碍准入规范
 - [specs/project_structure.md](specs/project_structure.md) — 工程全目录结构与模块职责基线快照
 - [specs/category_terms_deep_audit_report.md](specs/category_terms_deep_audit_report.md) — 全数据库功能分类术语深度审计报告
 
@@ -128,6 +129,7 @@ docs/
 - [records/engineering/ngcs_wave17_vntr_contracted_graph_and_brush_report.md](records/engineering/ngcs_wave17_vntr_contracted_graph_and_brush_report.md) — NGCS Wave 17 串联自环连通性解耦、收缩图含短环复合重复与封闭单进单出含环集群最大似然解离、环体喉道多拷贝判定、M/D/∞ 高 k 净收益门控及短毛刺阻塞根治验收报告（105/105 C++ 单测绿灯，`aer_1` 桌面端质控与原始版严格 0-N 均达 `N50 986.2k` / `max 1.82M` 反超 SPAdes 含 N 支架，`aer_6` `N50 263.8k->335.8k`，`ecoli_k12_pe100` `Contigs 197->187` / `NGA50 40.2k->44.5k`）
 - [records/engineering/ngcs_wave18_low_cov_1x_graph_and_ec_report.md](records/engineering/ngcs_wave18_low_cov_1x_graph_and_ec_report.md) — NGCS Wave 18 低深度首阶 `k=21` 泊松门控保留 `1x` 全图与拓扑净化、图引导低深度读段纠错（含折叠多拷贝重复屏蔽、三窗口唯一位点校验与质量感知合并池同步刷新）、多端口含短环复合重复 1-圈有界重访与低峰单跳分叉接缝保护验收报告（108/108 C++ 单测绿灯，`ecoli_k12_pe100` 严格 0-N 达 `Contigs 187->134` / `N50 45.9k->63.9k` / `NGA50 44.5k->62.5k` / `GF 98.024%` / `Mis=1`，5 份高深度真实样本 100% 零回退）
 - [records/engineering/ngcs_wave19_exspander_and_phasing_deadend_closure_report.md](records/engineering/ngcs_wave19_exspander_and_phasing_deadend_closure_report.md) — NGCS Wave 19 合并长读段 L1 节点倒排索引、2-节点串联环对称 `m=0` 与防坍塌守卫、无环复合重复部分端口解耦与克隆节点原始边界 `sub3`/`subN` 继承、及 PE 锁死链特异失相容错死端 5'-优先 Pileup 共识闭合验收报告（113/113 C++ 单测绿灯，`ecoli_k12_pe100` 严格 0-N 达 `Contigs 134->115` / `N50 63.9k->106.7k` / `NGA50 62.5k->95.4k` / `GF 98.024%` / `Mis=1` 全面反超 SPAdes v4.3.0，高深度 5 份真实样本 100% 零回退且 `aer_1` 重复解离升至 `38/53`）
+- [records/engineering/frontend_component_library_refactor_record.md](records/engineering/frontend_component_library_refactor_record.md) — 前端基础组件库 (BioUI) 四层体系建设与全站队列/进度/历史侧栏/KPI/Tabs/原生弹窗全局复用重构留档
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 
