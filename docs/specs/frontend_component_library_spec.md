@@ -25,18 +25,19 @@
 
 ### 第 1 层：基础 UI 原语层 (`src/web-next/src/components/ui/`)
 
-统一出口：`src/web-next/src/components/ui/index.ts`（8 大核心原语）
+统一出口：`src/web-next/src/components/ui/index.ts`（9 大核心原语）
 
 | 组件 | 核心职责与适用场景 | 强制规范与关键特性 |
 | :--- | :--- | :--- |
-| **`BioDialog.vue`** | 全站统一模态弹窗底座（`sm`/`md`/`lg`/`xl`/`full`） | 基于原生 `<dialog>` + `safeShowModal()`；**禁加** `role="dialog"` / `aria-modal`；支持 `teleport`、`dialogClass`/`surfaceClass`、`closedby="any"` + 指针坐标回退、jsdom Esc 回退与 `overscroll-behavior: contain` |
-| **`BioDrawer.vue`** | 全站统一侧边滑出抽屉底座（左右滑出，`sm`/`md`/`lg`/`xl`） | 支持遮罩与 Esc 关闭、`#header`/`#header-actions`/`#footer` 插槽、`teleport`、`panelClass` 透传与滚动链阻断 |
+| **`BioDialog.vue`** | 全站统一模态弹窗底座（`sm`/`md`/`lg`/`xl`/`full`） | 基于原生 `<dialog>` + `safeShowModal()`；**禁加** `role="dialog"` / `aria-modal`；支持 `teleport`、`mountWhenClosed`（兼容 KeepAlive/常驻 DOM 场景）、`titleId`、`dialogClass`/`surfaceClass`、`closedby="any"` + 指针坐标回退、jsdom Esc 回退与 `overscroll-behavior: contain` |
+| **`BioDrawer.vue`** | 全站统一侧边滑出抽屉底座（左右滑出，`sm`/`md`/`lg`/`xl`） | 支持遮罩与 Esc 关闭、`#header`/`#header-actions`/`#footer` 插槽、`teleport`、`panelClass`/`drawerTestId`/`closeTestId` 透传与滚动链阻断 |
 | **`BioAlertBanner.vue`** | 统一信息/告警/错误/成功提示横幅（`info`/`warning`/`error`/`success`） | 自动映射 ARIA `role="alert"`（warning/error）或 `role="status"`（info/success）；支持 `title`、`compact`、`dismissible` 与 `#actions` 插槽 |
-| **`BioCard.vue`** | 统一标准内容卡片与可折叠面板容器 | 支持标题、副标题、`#actions` 操作区、`collapsible` / `defaultCollapsed` 折叠切换（`aria-expanded`）及 `noPadding` |
+| **`BioCard.vue`** | 统一标准内容卡片与可折叠面板容器 | 支持标题、副标题、`#actions` 操作区、`collapsible` / `defaultCollapsed` 折叠切换（`aria-expanded`）、`toggleClass` 与 `noPadding` |
 | **`BioStatusBadge.vue`** | 统一任务与运行状态徽章（completed/running/queued/failed/cancelled/paused/info/warning/neutral） | 自动映射语义色 Token，支持 `xs`/`sm`/`md` 尺寸、`pill` 形态与运行态脉冲圆点（`pulse`） |
-| **`BioEmptyState.vue`** | 统一空状态/无结果引导占位（标准面板态 + `compact` 侧栏紧凑态） | 内置矢量 SVG 图标（`inbox`/`search`/`history`/`alert`/`none`）与 `#actions` 操作插槽，禁 Emoji |
-| **`BioMetricStrip.vue`** | 统一 KPI/统计指标卡条（自适应或固定列数 + 可选点击联动） | 网格强制 `minmax(0, 1fr)` 与窄屏 2 列回退，数值启用 `tabular-nums` 防抖动 |
-| **`BioTabs.vue`** | 统一无障碍单行选项卡（`underline` 下划线 / `pill` 胶囊） | `role="tablist"` + `<button type="button" role="tab" :aria-selected>`；单行水平滚动不折行；下划线用 `::after` 边框实现以兼容高对比模式 |
+| **`BioEmptyState.vue`** | 统一空状态/无结果引导占位（标准面板态 + `compact` 侧栏紧凑态） | 内置矢量 SVG 图标（`inbox`/`search`/`history`/`alert`/`loader`/`document`/`none`）与 `#actions` 操作插槽，禁 Emoji |
+| **`BioMetricStrip.vue`** | 统一 KPI/统计指标卡条（自适应或固定列数 + 可选点击联动） | 网格强制 `minmax(0, 1fr)` 与窄屏 2 列回退，数值启用 `tabular-nums` 防抖动，支持 `valueTestId` 透传 |
+| **`BioTabs.vue`** | 统一无障碍单行选项卡（`underline` 下划线 / `pill` 胶囊，`sm`/`md` 尺寸） | `role="tablist"` + `<button type="button" role="tab" :aria-selected>`；单行水平滚动不折行；下划线用 `::after` 边框实现以兼容高对比模式 |
+| **`BioPagination.vue`** | 全站统一分页导航条（标准/紧凑双态） | 支持 `total`/`page`/`pageSize`、`pageSizeOptions`（含 `-1` 全部展开）、`showFirstLast`/`showPageNumbers`、`#summary`/`summaryText` 与 `barTestId`/`prevTestId`/`nextTestId` 透传 |
 
 ### 第 2 层：工作台模式层 (`src/web-next/src/components/workbench/`)
 
@@ -59,6 +60,8 @@
 | **`SendToMenu.vue`** | `components/common/` | 跨模块工作流流转菜单（配合 `workflowBus`） |
 | **`UniversalUpload.vue`** | `components/common/` | 通用文件拖拽/选择上传区 |
 | **`TaskSampleLinkBadge.vue`** | `components/common/` | 任务与菌毒种库样本关联徽章 |
+| **`WorkbenchHubLayout.vue`** | `components/layout/` | 顶部卡片导航工作台布局壳（分析/菌毒种库/科研绘图/其他工具复用） |
+| **`OperationOverlay.vue`** | `components/common/` | 长时间异步操作阻塞遮罩（提交保藏/重算预检等复用） |
 | **`UnifiedBioInput.vue`** | `components/bio/` | 本地上传 + 序列粘贴 + 历史导入 + `ContigSelector` 多 Contig 预检四合一输入件 |
 | **`ContigSelector.vue`** | `components/bio/` | FASTA 多 Contig 长度预检与勾选器 |
 | **`BatchDirectoryPicker.vue`** | `components/bio/` | 递归目录扫描与批量入队选件 |
@@ -100,5 +103,5 @@
 - `components/ui/*.vue` 或 `components/workbench/*.vue` 未在 `index.ts` 注册导出；
 - 全仓任意原生 `<dialog>` 附加冗余 `role="dialog"` 或 `aria-modal`；
 - 全仓任意非 `<dialog>` 元素使用 `role="dialog"` 或 `aria-modal`（封堵伪弹窗回流）；
-- 全仓业务 Vue SFC 新增手写 `modal-backdrop` / `modal-overlay` / `drawer-overlay` / `drawer-backdrop` 遮罩（唯一白名单为支持 `embedded` 页面嵌入双态的 `DiversityAnalysisModal.vue`）；
-- 全仓任意 Vue SFC 重复声明 `@keyframes spin`。
+- 全仓业务 `.vue` 与 `.css` 文件新增或残留手写 `modal-backdrop` / `modal-overlay` / `drawer-overlay` / `drawer-backdrop` / `order-overlay` / `group-modal-backdrop` / `wb-dialog-overlay` 遮罩（唯一白名单为支持 `embedded` 页面嵌入双态的 `DiversityAnalysisModal.vue` 及其 `shell.css`）；
+- 全仓任意 `.vue` 与 `.css` 文件重复声明 `@keyframes spin` / `@keyframes spin-kf`。

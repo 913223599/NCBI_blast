@@ -19,12 +19,12 @@
 1. **第 0 层（CSS Tokens & 全局动画，`assets/styles/global.css`）**：
    - 新增 `--status-{completed,running,queued,failed,paused,cancelled}-{bg,fg,border}` 语义状态色 Token；
    - 新增全站唯一共享动画 `@keyframes bio-spin` / `bio-pulse` / `bio-ring-pulse` 及 `prefers-reduced-motion` 降级。
-2. **第 1 层（8 大高价值基础 UI 原语，`components/ui/`）**：
-   - `BioDialog.vue`（原生 `<dialog>` + `safeShowModal` + `v-if="open"` + `teleport` + `dialogClass`/`surfaceClass` + `closedby="any"` 坐标回退 + jsdom Esc 回退 + `overscroll-behavior: contain`，严格遵守禁冗余 `role`/`aria-modal` 红线）；
+2. **第 1 层（9 大高价值基础 UI 原语，`components/ui/`）**：
+   - `BioDialog.vue`（原生 `<dialog>` + `safeShowModal` + `v-if="open"`/`mountWhenClosed` + KeepAlive 唤醒 + `titleId` + `teleport` + `dialogClass`/`surfaceClass` + `closedby="any"` 坐标回退 + jsdom Esc 回退 + `overscroll-behavior: contain`，严格遵守禁冗余 `role`/`aria-modal` 红线）；
    - `BioDrawer.vue`（左右侧边滑出抽屉，支持遮罩/Esc 关闭、`#header`/`#header-actions`/`#footer` 插槽与滚动链阻断）；
    - `BioAlertBanner.vue`（`info`/`warning`/`error`/`success` 四语义横幅，自动切换 `role="alert"` / `role="status"`）；
-   - `BioCard.vue`（标准与可折叠面板卡片，带 `aria-expanded`）；
-   - `BioStatusBadge.vue`、`BioEmptyState.vue`、`BioMetricStrip.vue`、`BioTabs.vue`（遵循 Modern Web Guidance `dialog` / `tabs` / `css-layout` 规范）。
+   - `BioCard.vue`（标准与可折叠面板卡片，带 `aria-expanded` 与 `toggleClass`）；
+   - `BioStatusBadge.vue`、`BioEmptyState.vue`（含 `loader`/`document` 图标）、`BioMetricStrip.vue`（含 `valueTestId`）、`BioTabs.vue`（含 `sm`/`md` 尺寸）、`BioPagination.vue`（全站统一分页原语，支持 `-1` 全部展开、页码与紧凑双态）。
 3. **第 2 层（5 大工作台模式标准件，`components/workbench/`）**：
    - 新增 `WorkbenchQueueCard.vue`、`WorkbenchProgressCard.vue`、`WorkbenchHistoryList.vue`、`WorkbenchHistoryCard.vue`，与既有 `AnalysisWorkbenchShell.vue` 共同构成工作台标准件套装。
 4. **第 3 层（全站通用交互件与生信领域件）**：
@@ -32,7 +32,7 @@
 
 ---
 
-## 3. 两轮全局结构化复用重构落地范围
+## 3. 三轮全局结构化复用重构落地范围
 
 ### 第一轮（Wave 1 – Wave 3：工作台模式套装与首批原语落地）
 - **Wave 1 — 5 大工作台队列与进度全量收口**：
@@ -60,11 +60,48 @@
   - 更新 [AGENTS.md](../../../AGENTS.md)（硬约束第 10 条）、[project-standards/SKILL.md](../../../.agents/skills/project-standards/SKILL.md)（前端契约第一条）与 [frontend_component_library_spec.md](../../specs/frontend_component_library_spec.md)（第 4 节「强制开发准入流程与缺件先确认协议」），强制后续开发必须先查先用 BioUI 组件库，组件库不存在或尚未开发时须先向用户确认方案；
   - 在 `bioUiLibrary.test.ts` 新增 5 项全仓静态扫描架构守卫（`index.ts` 全导出、原生 `<dialog>` 禁冗余 ARIA、禁伪 `<div role="dialog">`、禁新增手写 `modal-backdrop`/`modal-overlay`/`drawer-overlay`、禁重复 `@keyframes spin`）。
 
+### 第三轮（Wave 7 – Wave 11：全站审查深化、外置 CSS 清零、新建 `BioPagination` 与全面收口）
+- **Wave 7 — 外置 CSS 死样式与重复旋转动画彻底清零 + 守卫升级**：
+  - 清除 5 处外置 `.css` 重复旋转动画并统一至 `global.css` 的 `bio-spin`（`databasePanel.css`、`annotationSetup.css`、`batchSampleSelector.css`、`genomeViewer.css`、`matrix.css`）；
+  - 清除 7 处已迁弹窗/抽屉遗留的废弃遮罩死样式（`workbench-shared.css`、`group-modal.css`、`cocktailDeRedundancy.css`、`mailPipeline.css`、`PlateOrderDialog.css`、`LysisLinkDialog.css`、`batchSampleSelector.css`）；
+  - 清理 `AddFreezerDialog.vue` 废弃 `100vw` 并将 `App.vue` 调整为 `100%`/`100dvh`；
+  - 将 `bioUiLibrary.test.ts` 静态守卫扩展至全仓 `.css` 文件；在 `components/index.ts` 补充登记 `WorkbenchHubLayout` 与 `OperationOverlay`。
+- **Wave 8 — 新增第 9 原语 `BioPagination.vue` 并统一全仓 8 个分页模块**：
+  - 新增 `BioPagination.vue` 并在 `ui/index.ts` 与 `components/index.ts` 注册、补齐单测；
+  - 全仓 8 个分页模块收口（`SangonMailRecords`、`MailAutoPipelineModule` 5 处、`Sangon16SPipelineModule` 2 处、`DictionaryPanel`、`AnnotationResults`、`DeconvResultsTable`、`MatchingModule`、`PhenotypeSimilarityPanel`），并物理删除冗余 `views/OtherTools/components/PaginationBar.vue`。
+- **Wave 9 — 剩余 14 个原生 `<dialog>` 弹窗/抽屉全面统一至 `BioDialog` / `BioDrawer`**：
+  - 扩展 `BioDialog` 支持 `mountWhenClosed`、`titleId` 与 KeepAlive `onActivated` 唤醒；
+  - 12 个独立与内嵌原生 `<dialog>` 迁入 `BioDialog`（`CitationsDialog`、`LabelPrintQuickModal`、`LegacyClaimModal`、`MoveBoxesModal`、`SangonMailConfigModal`、`PhotoCropDialog`、`Protein3DViewerModal`、`PreservationWorkbenchModal`、`ConnectorConfigModal`、`EntityResolveModal`、`StepGroupingAndReview` 病原依据弹窗、`ConnectorsModule` 快照回看弹窗）；
+  - 2 个原生 `<dialog>` 侧边抽屉迁入 `BioDrawer`（`SyncPreviewDrawer`、`AssayCellDrawer`）。
+- **Wave 10 — 全站 KPI、告警横幅、状态徽章与 `BioCard` 全面落地**：
+  - 自定义告警横幅全仓清零（0 残留，共 35 处统一使用 `BioAlertBanner`）；
+  - 全部核心业务 KPI 指标栏迁入 `BioMetricStrip`（12 处：`AssemblyResults`、`AnnotationResults`、`PhageDiscoveryResults`、`StructureResults`、`StatisticsPanel`、`AnalyticsModule`、`CustomCoverageSimulator`、`CoverageAndBridgePanel`、`StepGroupingAndReview`、`SyncPreviewDrawer` 等）；
+  - `BioCard` 消除零引用，落地 `ReferenceCurationPanel`、`SyntenySetup`、`AnnotationSetup` 3 处高频可折叠面板；
+  - `BioStatusBadge` 扩展至 21 处（含 `PlateReadingBoard`、`BlastInputPanel`、`HeadlessBrowserPanel`、`AssemblyView` 等）。
+- **Wave 11 — 高频页签（`BioTabs`）与空状态（`BioEmptyState`）全站收口**：
+  - `BioTabs` 从 3 处扩展至 **39 处**（覆盖 `CatalogModule`、`MatchingModule`、`ConnectorsModule`、`MailAutoPipelineModule`、`StructureSetup`、`StructureResults`、`UnifiedBioInput`、`PathogenLibraryPanel`、`SampleDetailDialog`、`BatchLinkTasksModal`、`StrainImportPanel`、`LabelDataSourcePanel`、`GenusRulesPanel`、`StepAiKnowledgeReview`、`GenomeViewerModule`、`GapPredictionPanel`、`SentinelPanelDesigner`、`PlateReadingBoard`、`Sangon16SPipelineModule`、`PanGenomicsModule`、`PanGenomicsChordDiagram`、`BatchSampleSelector`、`PreservationWorkbenchModal`、`CustomCoverageSimulator`、`PhenotypeSimilarityPanel`、`AlignmentMap`、`PhyloReviewSidebar`、`PhyloTopBar`、`PanGenomicsHistoryPanel`、`StrainSidebar`、`TaskSampleLinkBadge`、`TreeViewport`、`BlastInputPanel`、`CoverageAndBridgePanel` 等），仅保留 4 处合理特例（`AuthGateOverlay`、`CitationsDialog`、`CloudDbPanel`、`DiversityAnalysisModal`）；
+  - `BioEmptyState` 从 11 处扩展至 **58 处**（新增 `loader`/`document` 图标形态，全面覆盖全站列表、图谱画布、预览台与详情抽屉空态）。
+
+### 第三轮前后量化对比（全仓 238 Vue SFC + 35 CSS）
+
+| 指标 / 组件 | 首两轮后基线 | 第三轮全面落地后 | 变化 |
+| :--- | :---: | :---: | :--- |
+| `BioDialog` | 21 | **31** | +10（常规弹窗 100% 统一） |
+| `BioDrawer` | 4 | **6** | +2（常规抽屉 100% 统一） |
+| `BioAlertBanner` | 4 | **35** | +31（自定义告警横幅清零 -> 0） |
+| `BioCard` | 0 | **3** | +3（消除零引用） |
+| `BioStatusBadge` | 7 | **21** | +14 |
+| `BioEmptyState` | 11 | **58** | +47 |
+| `BioMetricStrip` | 2 | **12** | +10（业务 KPI 网格全收口） |
+| `BioTabs` | 3 | **39** | +36 |
+| `BioPagination` | 0（新建） | **8** | +8（全仓分页统一，删冗余组件） |
+| CSS 重复 `spin` / 死遮罩 / `100vw` | 14 处 | **0** | 全部清零并纳入自动化静态守卫 |
+
 ---
 
 ## 4. 验证与门禁记录
 
-- **BioUI 专项与架构守卫测试**：`bioUiLibrary.test.ts`（9 项）与 `workbenchComponents.test.ts`（3 项）；
-- **前端全量单元测试**：`npx vitest run`（全量 96 文件 554+ 用例全绿）；
+- **BioUI 专项与架构守卫测试**：`bioUiLibrary.test.ts`（10 项，覆盖 `.vue` 与 `.css` 全仓守卫及 `BioPagination`）与 `workbenchComponents.test.ts`（3 项）；
+- **前端全量单元测试**：`npx vitest run`（全量 96 文件全绿）；
 - **静态检查与类型构建**：`npm run lint`（0 errors）、`npm run build`（`vue-tsc -b && vite build` 成功刷新 `src/web-next/dist/`）；
 - **仓库卫生守卫**：`pytest tests/test_repo_hygiene.py -q` 全绿。
