@@ -15,14 +15,13 @@
 
 ## 3. 安全与合规处理
 - 旧目录中的 `browser_profiles/`（真实登录 Cookie）、`runtime/`（便携 Python 与微软安装器）、`config/`（含本机 token/nonce）、`data/`（真实客户项目与宿主记忆）及历史 `归档/` 均**严禁入 Git**。
-- 通过工作台顶部「旧目录迁移」弹窗执行只读迁移：自动将旧项目内联附图外置为独立文件、无损合并 `animal_library.json`（含本地记录与宿主标注记忆）并复制 `assets/evidence/` 原始文献核对副本至本地 `storage/detection_report/evidence_docs/`。
+- 通过原「旧目录迁移」弹窗已完成历史项目迁移（附图外置、病原资料合并与文献副本提取）；该临时弹窗与 `legacy_migrator.py` 已在 `v2.7.155` 移除，现无需保留该入口。
 - 全仓新增 `.py` 严守 UTF-8 无 BOM 与零 GBK/GB18030；外部 URL 均经 `src/core/http_guard.py` 校验；导出 CSV 对 `= + - @` 前缀转义防公式注入。
 
 ## 4. 旧目录弃用前操作指引
 1. 启动更新后的 NCBI Bio-Station，进入「自动化流水线 -> 16S 检测报告」。
-2. 点击顶部工具栏「旧目录迁移」，选择原独立报告工具根目录并点击「开始迁移」。
-3. 核对弹窗显示的迁移统计（项目数、外置附图数、合并病原记录/宿主记忆数、文献副本数）及随机抽查 1 个旧项目的 HTML/Word 预览无误后，再将旧目录归档或弃用。
-4. 若需保留机构抬头与页脚声明，点击「报告抬头与设置」填写并保存至本地 `detection_report_config.json`。
+2. 历史项目迁移入口（`legacy_migrator.py` 与「旧目录迁移」弹窗）已在 `v2.7.155` 完成迁移后移除；如需核对既有项目，直接从顶部项目下拉框切换并检查 HTML/Word 预览无误后，即可将旧目录归档或弃用。
+3. 若需保留机构抬头与页脚声明，点击「报告抬头与设置」填写并保存至本地 `detection_report_config.json`。
 
 ## 5. 测试覆盖
 - 后端离线单测（20 项）：`tests/test_detection_report_{import_and_groups,kb_and_taxonomy,knowledge_and_export,api_and_migration}.py`（导入/多 Sheet/公式/前导零/重号/ZIP 炸弹/分组冲突、宿主最长别名/本地优先/记忆/缓存、附图外置/质量标记/三节九段/11 项门禁/Word-HTML-CSV 导出、AI 三通道/探针/扩展 ZIP/旧目录迁移/生工联动）。
