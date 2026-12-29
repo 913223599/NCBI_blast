@@ -39,6 +39,26 @@
   --warning-color: var(--accent-orange);
   --error-color: var(--accent-red);
 
+  /* 任务状态语义色彩 Token（供 BioStatusBadge 与工作台模式组件共用） */
+  --status-completed-bg: #dcfce7;
+  --status-completed-fg: #15803d;
+  --status-completed-border: #bbf7d0;
+  --status-running-bg: #dbeafe;
+  --status-running-fg: #1d4ed8;
+  --status-running-border: #bfdbfe;
+  --status-queued-bg: #fef3c7;
+  --status-queued-fg: #b45309;
+  --status-queued-border: #fde68a;
+  --status-failed-bg: #fee2e2;
+  --status-failed-fg: #b91c1c;
+  --status-failed-border: #fecaca;
+  --status-paused-bg: #ffedd5;
+  --status-paused-fg: #c2410c;
+  --status-paused-border: #fed7aa;
+  --status-cancelled-bg: #f1f5f9;
+  --status-cancelled-fg: #475569;
+  --status-cancelled-border: #e2e8f0;
+
   /* 圆角 */
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -166,5 +186,41 @@ button {
   .tools-grid {
     grid-template-columns: 1fr;
     padding: 16px;
+  }
+}
+
+/* 全站共享标准动效原语（消除各 SFC 重复声明 @keyframes spin / pulse） */
+@keyframes bio-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes bio-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+@keyframes bio-ring-pulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bio-status-dot,
+  .wb-pulse-ring {
+    animation: none !important;
   }
 }
