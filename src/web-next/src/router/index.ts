@@ -426,6 +426,19 @@ export const routes: RouteRecordRaw[] = [
       icon: 'other_tools',
     },
   },
+  {
+    path: '/automation/detection-report',
+    name: 'automation_detection_report',
+    component: () => import('../views/OtherToolsView.vue'),
+    meta: {
+      title: '16S 检测报告',
+      titleKey: 'other.tab.detection_report',
+      stage: '自动化流水线',
+      stageKey: 'nav.stage.automation',
+      hubTool: 'detection_report',
+      icon: 'other_tools',
+    },
+  },
 
   // 7. 系统与支持
   {

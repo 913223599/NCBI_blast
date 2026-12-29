@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 93 份文档，含发布清单与 92 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 95 份文档，含发布清单与 94 份分类子文档）。
 
 ## 目录结构
 
@@ -29,6 +29,7 @@ docs/
 - [specs/biobank_strain_coding_and_layout_spec.md](specs/biobank_strain_coding_and_layout_spec.md) — 实验室菌株库 4 位属码公式、来源标识、冻存盒号与人工排布规范
 - [specs/biobank_matching_experiment_plate_spec.md](specs/biobank_matching_experiment_plate_spec.md) — 配型谱「实验-板-点位」录入模型、方皿/圆皿布局算法与整板读数提交规范
 - [specs/cloud_database_schema_and_indexes.md](specs/cloud_database_schema_and_indexes.md) — TiDB Cloud 单集群双库（`biobank`：细菌/病毒）表结构、同步协议 v2.1 与验收门禁规范
+- [specs/detection_report_pipeline_spec.md](specs/detection_report_pipeline_spec.md) — 16S 检测报告流水线数据契约、模板脱敏、11 项门禁与三通道 AI 架构规范
 - [specs/project_structure.md](specs/project_structure.md) — 工程全目录结构与模块职责基线快照
 - [specs/category_terms_deep_audit_report.md](specs/category_terms_deep_audit_report.md) — 全数据库功能分类术语深度审计报告
 
@@ -74,6 +75,7 @@ docs/
 - [records/phage_and_bio/diversity_qc_optimization_record.md](records/phage_and_bio/diversity_qc_optimization_record.md) — 16S 多样性质控与处理流程优化记录
 - [records/phage_and_bio/protein_fasta_search_log.md](records/phage_and_bio/protein_fasta_search_log.md) — 蛋白 FASTA 同源检索功能研发日志
 - [records/phage_and_bio/other_tools_workbench_integration_log.md](records/phage_and_bio/other_tools_workbench_integration_log.md) — 自动化邮件与生工 16S 流水线集成日志
+- [records/phage_and_bio/detection_report_migration_log.md](records/phage_and_bio/detection_report_migration_log.md) — 16S 检测报告工作台迁移、模板瘦身脱敏与优化留档
 - [records/phage_and_bio/figstudio_viridic_item_count_record.md](records/phage_and_bio/figstudio_viridic_item_count_record.md) — 科研绘图工坊 VIRIDIC 出图数据条目数可选与 ANI 精算矩阵上限参数化留档
 - [records/phage_and_bio/phylo_tree_prune_record.md](records/phage_and_bio/phylo_tree_prune_record.md) — 交互式进化树条目/支系剔除修剪、树快照撤销与导出联动留档
 - [records/phage_and_bio/phold_colon_fix_and_gpu_residency_record.md](records/phage_and_bio/phold_colon_fix_and_gpu_residency_record.md) — Phold 冒号崩溃修复、WSL 常驻 ProstT5 显存复用与跨模块 GPU 租约留档（v2.7.107）

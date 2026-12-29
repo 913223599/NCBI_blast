@@ -40,6 +40,7 @@ CORE_STARTUP_MAP: Dict[str, ImportSpec] = {
 FEATURE_MODULE_MAP: Dict[str, ImportSpec] = {
     "pandas": "pandas",
     "openpyxl": "openpyxl",
+    "xlrd": "xlrd",
     "python-docx": "docx",
     "beautifulsoup4": "bs4",
     "lxml": "lxml",

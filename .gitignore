@@ -26,6 +26,8 @@ config.json
 !config.default.json
 mail_config.json
 !mail_config.default.json
+detection_report_config.json
+!detection_report_config.default.json
 
 # ------------------------------------------------------------------------------
 # 2. 数据库与持久化数据 (SQLite / DuckDB / 事务日志)
@@ -117,6 +119,7 @@ validation_audit_res.json
 *_results*.csv
 *.csv
 !/predefined_terms.csv
+!/src/resources/detection_report/**/*.csv
 
 # ------------------------------------------------------------------------------
 # 5. Office 文档临时与锁定文件

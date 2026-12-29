@@ -40,6 +40,10 @@ const extraResources = [
     to: 'mail_config.default.json',
   },
   {
+    from: '../detection_report_config.default.json',
+    to: 'detection_report_config.default.json',
+  },
+  {
     from: '../requirements.txt',
     to: 'requirements.txt',
   },
@@ -79,6 +83,7 @@ module.exports = {
     'main.js',
     'preload.js',
     'security_utils.js',
+    'ai_helper_window.js',
     'package.json',
     'assets/icon.ico',
     'assets/icon.png',

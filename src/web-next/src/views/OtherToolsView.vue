@@ -27,12 +27,18 @@ const Sangon16SPipelineModule = defineAsyncComponent({
   ...asyncOpts,
   loader: () => import('./OtherTools/modules/Sangon16SPipelineModule.vue'),
 })
+const DetectionReportPipelineModule = defineAsyncComponent({
+  ...asyncOpts,
+  loader: () => import('./OtherTools/modules/DetectionReportPipelineModule.vue'),
+})
+
+type OtherToolId = 'mail_pipeline' | 'sangon_16s' | 'detection_report'
 
 interface OtherToolItem {
-  id: 'mail_pipeline' | 'sangon_16s'
+  id: OtherToolId
   title: string
   description: string
-  iconType: 'mail_pipeline' | 'sangon_16s'
+  iconType: OtherToolId
   status: 'ready' | 'beta' | 'coming_soon'
   badgeText?: string
 }
@@ -53,19 +59,26 @@ const tools = computed<OtherToolItem[]>(() => [
     description: t('other.tool.sangon_16s.desc'),
     iconType: 'sangon_16s',
     status: 'ready'
+  },
+  {
+    id: 'detection_report',
+    title: t('other.tool.detection_report.title'),
+    description: t('other.tool.detection_report.desc'),
+    iconType: 'detection_report',
+    status: 'ready'
   }
 ])
-
-type OtherToolId = 'mail_pipeline' | 'sangon_16s'
 
 const OTHER_TOOL_ROUTES: Record<OtherToolId, string> = {
   mail_pipeline: '/automation/mail',
   sangon_16s: '/automation/sangon-16s',
+  detection_report: '/automation/detection-report',
 }
 
 const OTHER_QUERY_ALIASES: Record<string, OtherToolId> = {
   mail: 'mail_pipeline',
   'sangon-16s': 'sangon_16s',
+  'detection-report': 'detection_report',
 }
 
 const route = useRoute() as ReturnType<typeof useRoute> | undefined
@@ -143,7 +156,13 @@ function handleBackToHub(): void {
           :class="{ active: activeTool === item.id }"
           @click="selectTool(item)"
         >
-          {{ item.id === 'mail_pipeline' ? t('other.tab.mail_pipeline') : t('other.tab.sangon_16s') }}
+          {{
+            item.id === 'mail_pipeline'
+              ? t('other.tab.mail_pipeline')
+              : item.id === 'sangon_16s'
+                ? t('other.tab.sangon_16s')
+                : t('other.tab.detection_report')
+          }}
         </button>
       </div>
     </template>
@@ -193,6 +212,23 @@ function handleBackToHub(): void {
             <circle cx="18" cy="18" r="3" />
             <path d="m20.2 20.2 1.8 1.8" />
           </svg>
+
+          <svg
+            v-else-if="tool.iconType === 'detection_report'"
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="#0f766e"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <line x1="8" y1="13" x2="16" y2="13" />
+            <line x1="8" y1="17" x2="13" y2="17" />
+          </svg>
         </div>
 
         <div class="tool-body">
@@ -208,6 +244,7 @@ function handleBackToHub(): void {
     <template #workspace>
       <MailAutoPipelineModule v-if="activeTool === 'mail_pipeline'" />
       <Sangon16SPipelineModule v-else-if="activeTool === 'sangon_16s'" />
+      <DetectionReportPipelineModule v-else-if="activeTool === 'detection_report'" />
     </template>
   </WorkbenchHubLayout>
 </template>

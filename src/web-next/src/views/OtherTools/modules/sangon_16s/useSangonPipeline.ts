@@ -118,6 +118,31 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   const resultAnchorQuery = ref<string | null>(null)
   let suppressNextChangeKey: string | null = null
   const sendingToPreservation = ref(false)
+  const sendingToReport = ref(false)
+
+  async function sendOrderToDetectionReport(order: SangonOrderItem | null): Promise<void> {
+    if (!order) return
+    sendingToReport.value = true
+    errorMessage.value = ''
+    try {
+      const res = await postJson<{ project?: { project_id?: string } }>(
+        '/api/other_tools/detection_report/import/from-sangon',
+        {
+          order_name: order.dir_name,
+          sangon_root: sangonRoot.value || undefined,
+        }
+      )
+      const projectId = res.project?.project_id
+      actionMessage.value = `已将订单 ${order.dir_name} 发送到检测报告工作台`
+      if (projectId && router && typeof router.push === 'function') {
+        await router.push({ path: '/automation/detection-report', query: { projectId } })
+      }
+    } catch (err: unknown) {
+      errorMessage.value = extractErrorMessage(err)
+    } finally {
+      sendingToReport.value = false
+    }
+  }
   const searchKeyword = ref('')
   const resultPage = ref(1)
   const resultPageSize = ref(20)
@@ -1290,6 +1315,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     preservedRowMap,
     checkedResultQueries,
     sendingToPreservation,
+    sendingToReport,
     allResultRowsChecked,
     completedOrdersCount,
     totalIdentifiedSamples,
@@ -1312,6 +1338,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     clearResultSelection,
     locatePreservedRecordIn3D,
     sendCheckedResultsToPreservation,
+    sendOrderToDetectionReport,
     updateRowOriginalCode,
     pasteRowOriginalCodes,
     flushOriginalCodesSave,

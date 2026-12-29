@@ -64,6 +64,7 @@ from ...utils.headless_browser_manager import (
     repair_headless_browser,
 )
 from ...utils.translation.biology_translator import get_global_biology_translator
+from .other_tools_modules.detection_report_routes import detection_report_router
 from .other_tools_modules.mail_pipeline_routes import (
     _append_mail_pipeline_log,
     _infer_mail_stage,
@@ -208,6 +209,7 @@ def _append_sangon_log(msg: str, level: str = "info") -> None:
 
 router.include_router(mail_router)
 router.include_router(sangon_router)
+router.include_router(detection_report_router)
 router.include_router(system_router)
 
 __all__ = [
@@ -280,6 +282,7 @@ __all__ = [
     "get_browser_env_status",
     "repair_browser_env",
     "open_local_path",
+    "detection_report_router",
     "_mail_auth_info",
     "_append_mail_pipeline_log",
     "_infer_mail_stage",

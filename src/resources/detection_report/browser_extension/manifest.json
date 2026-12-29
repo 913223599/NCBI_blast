@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "Bio-Station 检测报告 AI 网页助手",
+  "version": "0.3.2",
+  "description": "将用户启用的AI网页回复自动读回本机 NCBI Bio-Station 工作台，不读取登录凭据，不自动发送提示词。",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "https://chat.deepseek.com/*",
+    "https://www.qianwen.com/*",
+    "https://www.kimi.com/*",
+    "https://www.doubao.com/*",
+    "https://yuanbao.tencent.com/*",
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Bio-Station 检测报告 AI 网页助手",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chat.deepseek.com/*",
+        "https://www.qianwen.com/*",
+        "https://www.kimi.com/*",
+        "https://www.doubao.com/*",
+        "https://yuanbao.tencent.com/*",
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "service.js",
+        "extractor.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

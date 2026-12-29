@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""样本附图独立文件存储、EXIF 校正、JPEG 压缩与旧内联 Base64 兼容读取。"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import logging
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .constants import (
+    MAX_PHOTO_DIMENSION,
+    MAX_PHOTO_FILE_BYTES,
+    MAX_PHOTO_PIXELS,
+    MAX_PHOTO_TOTAL_BYTES,
+    MAX_PHOTOS_PER_PROJECT,
+    PHOTO_KINDS,
+)
+from .paths import atomic_write_bytes, get_storage_root
+
+logger = logging.getLogger(__name__)
+
+
+def _short_text(value: Any, limit: int, label: str) -> str:
+    if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 for c in value):
+        raise ValueError(f"{label}格式不正确或过长")
+    return value.strip()
+
+
+def photo_file_path(
+    project_id: str,
+    photo_id: str,
+    storage_root: Optional[Path] = None,
+) -> Path:
+    """返回独立落盘附图的物理路径（带 ID 严格正则防路径穿越）。"""
+    if not re.fullmatch(r"[a-f0-9]{32}", project_id):
+        raise ValueError("无效项目编号")
+    if not re.fullmatch(r"[a-f0-9]{32}", photo_id):
+        raise ValueError("无效附图编号")
+    root = Path(storage_root) if storage_root is not None else get_storage_root()
+    return root / "photos" / project_id / f"{photo_id}.jpg"
+
+
+def compress_to_jpeg(raw: bytes) -> tuple[bytes, int, int]:
+    """校验静态图片格式、执行 EXIF 旋转并等比压缩为 JPEG。"""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    if not raw or len(raw) > MAX_PHOTO_FILE_BYTES:
+        raise ValueError("单张图片请控制在 10MB 以内")
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.format not in ("JPEG", "PNG", "WEBP"):
+                raise ValueError("请上传 JPG、PNG 或 WebP 静态图片")
+            if source.width * source.height > MAX_PHOTO_PIXELS or getattr(source, "n_frames", 1) > 1:
+                raise ValueError("请使用不超过 4000 万像素的静态图片")
+            source.load()
+            im = ImageOps.exif_transpose(source).convert("RGBA")
+            im.thumbnail((MAX_PHOTO_DIMENSION, MAX_PHOTO_DIMENSION))
+            canvas = Image.new("RGB", im.size, "white")
+            canvas.paste(im, mask=im.getchannel("A"))
+            out = io.BytesIO()
+            canvas.save(out, format="JPEG", quality=88, optimize=True)
+            return out.getvalue(), canvas.width, canvas.height
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("无法读取这张图片，请重新另存为 JPG 或 PNG") from exc
+
+
+def add_photo_bytes(
+    project: Dict[str, Any],
+    raw: bytes,
+    filename: str,
+    sample_ids: List[str],
+    kind: str = "receipt",
+    caption: str = "",
+    storage_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """接收二进制图片并独立落盘，项目 JSON 中仅保存轻量元数据。"""
+    photos = project.setdefault("photos", [])
+    if len(photos) >= MAX_PHOTOS_PER_PROJECT:
+        raise ValueError(f"每个项目最多保存 {MAX_PHOTOS_PER_PROJECT} 张附图")
+    clean_name = re.split(r"[/\\]", _short_text(filename, 200, "图片文件名"))[-1] or "样本附图.jpg"
+    clean_caption = _short_text(caption, 300, "图注")
+    if kind not in PHOTO_KINDS:
+        raise ValueError("无效的图片类型")
+    if not isinstance(sample_ids, list) or any(not isinstance(x, str) or x not in project["groups"] for x in sample_ids):
+        raise ValueError("附图关联的样本不存在，请重新选择")
+
+    jpeg_bytes, width, height = compress_to_jpeg(raw)
+    current_total = sum(int(x.get("size_bytes") or len(str(x.get("data") or ""))) for x in photos)
+    if current_total + len(jpeg_bytes) > MAX_PHOTO_TOTAL_BYTES:
+        raise ValueError("本项目附图总量超过 16MB，请减少图片数量")
+
+    photo_id = uuid.uuid4().hex
+    target = photo_file_path(project["project_id"], photo_id, storage_root=storage_root)
+    atomic_write_bytes(target, jpeg_bytes)
+
+    photo: Dict[str, Any] = {
+        "id": photo_id,
+        "filename": clean_name,
+        "mime": "image/jpeg",
+        "size_bytes": len(jpeg_bytes),
+        "width": width,
+        "height": height,
+        "sha256": hashlib.sha256(jpeg_bytes).hexdigest(),
+        "record_ids": [r["id"] for r in project["rows"] if r["group"] in sample_ids],
+        "kind": kind,
+        "caption": clean_caption,
+        "included": True,
+    }
+    photos.append(photo)
+    return photo
+
+
+def add_photo(
+    project: Dict[str, Any],
+    payload: Dict[str, Any],
+    storage_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """兼容 Base64 payload 入口并独立落盘。"""
+    try:
+        raw = base64.b64decode(payload.get("data", ""), validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("图片数据无效") from exc
+    return add_photo_bytes(
+        project=project,
+        raw=raw,
+        filename=str(payload.get("name", "")),
+        sample_ids=list(payload.get("sample_ids") or []),
+        kind=str(payload.get("kind", "receipt")),
+        caption=str(payload.get("caption", "")),
+        storage_root=storage_root,
+    )
+
+
+def read_photo_bytes(
+    project_id: str,
+    photo: Dict[str, Any],
+    storage_root: Optional[Path] = None,
+) -> bytes:
+    """读取附图二进制字节；优先读独立文件，兼容旧内联 Base64。"""
+    inline = photo.get("data")
+    if isinstance(inline, str) and inline:
+        return base64.b64decode(inline)
+    path = photo_file_path(project_id, str(photo["id"]), storage_root=storage_root)
+    if not path.is_file():
+        raise ValueError(f"附图文件丢失：{photo.get('filename', photo['id'])}")
+    return path.read_bytes()
+
+
+def delete_photo(
+    project: Dict[str, Any],
+    photo_id: str,
+    storage_root: Optional[Path] = None,
+) -> bool:
+    """从项目移除附图并清理对应磁盘文件。"""
+    photos = project.get("photos") or []
+    remaining = [p for p in photos if p.get("id") != photo_id]
+    if len(remaining) == len(photos):
+        return False
+    project["photos"] = remaining
+    try:
+        target = photo_file_path(project["project_id"], photo_id, storage_root=storage_root)
+        if target.is_file():
+            target.unlink()
+    except (OSError, ValueError) as exc:
+        logger.warning("删除附图文件失败 (%s): %s", photo_id, exc)
+    return True
+
+
+def validate_photos(project: Dict[str, Any], storage_root: Optional[Path] = None) -> None:
+    """校验项目全部附图元数据、关联记录有效性及文件完整性。"""
+    photos = project.get("photos", [])
+    if not isinstance(photos, list) or len(photos) > MAX_PHOTOS_PER_PROJECT:
+        raise ValueError("项目附图格式或数量无效")
+    seen: set[str] = set()
+    valid_rows = {r["id"] for r in project["rows"]}
+    total = 0
+    for photo in photos:
+        if not isinstance(photo, dict):
+            raise ValueError("附图条目格式无效")
+        pid = str(photo.get("id") or "")
+        if not re.fullmatch(r"[a-f0-9]{32}", pid) or pid in seen:
+            raise ValueError("附图编号无效或重复")
+        seen.add(pid)
+        _short_text(photo.get("filename", ""), 200, "图片文件名")
+        _short_text(photo.get("caption", ""), 300, "图注")
+        if photo.get("kind") not in PHOTO_KINDS or not isinstance(photo.get("included"), bool) or photo.get("mime") != "image/jpeg":
+            raise ValueError("附图类型或报告范围无效")
+        ids = photo.get("record_ids")
+        if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or len(set(ids)) != len(ids) or set(ids) - valid_rows:
+            raise ValueError("附图的样本关联已失效")
+        raw = read_photo_bytes(project["project_id"], photo, storage_root=storage_root)
+        total += len(raw)
+        if total > MAX_PHOTO_TOTAL_BYTES:
+            raise ValueError("项目附图总量超过 16MB")
+        if hashlib.sha256(raw).hexdigest() != photo.get("sha256"):
+            raise ValueError("附图内容校验失败")
+
+
+def sample_ids(project: Dict[str, Any], photo: Dict[str, Any]) -> List[str]:
+    records = set(photo.get("record_ids") or [])
+    return list(dict.fromkeys(r["group"] for r in project["rows"] if r["id"] in records))
+
+
+def sample_name(project: Dict[str, Any], gid: str) -> str:
+    grp = project["groups"][gid]
+    name = str(grp.get("name") or (grp["category"] if grp["category"] != "待分类" else ""))
+    return f"{gid}（{name}）" if name else gid
+
+
+def report_photos(project: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        x
+        for x in project.get("photos", [])
+        if x.get("included", True) and all(project["groups"][gid]["scope"] != "exclude" for gid in sample_ids(project, x))
+    ]
+
+
+def caption_text(project: Dict[str, Any], photo: Dict[str, Any], number: int) -> str:
+    ids = sample_ids(project, photo)
+    target = "、".join(sample_name(project, gid) for gid in ids) if ids else "本批整体样本"
+    suffix = f"：{photo['caption']}" if photo.get("caption") else ""
+    return f"图{number} {target} {PHOTO_KINDS[photo['kind']]}{suffix}"

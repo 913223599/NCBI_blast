@@ -52,6 +52,20 @@ export interface ElectronAPI {
   ackCloseRequest?: () => void
   /** 向主进程回传退出确认结果 */
   confirmAppClose?: (shouldClose: boolean) => Promise<boolean>
+  /** 内置专用 AI 协作窗口（替代独立 WebView2 HelperHost） */
+  aiHelper?: {
+    open: (payload: { platformId: string; url: string }) => Promise<{ ok: boolean; message?: string }>
+    runTask: (payload: {
+      platformId: string
+      url: string
+      taskId: string
+      prompt: string
+      isProbe?: boolean
+      token?: string
+    }) => Promise<{ ok: boolean; needsLogin?: boolean; message?: string; result?: unknown }>
+    status: () => Promise<{ open: boolean; platformId?: string; busy: boolean; message: string }>
+    close: () => Promise<{ ok: boolean }>
+  }
 }
 
 declare global {

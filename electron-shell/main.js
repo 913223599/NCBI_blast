@@ -21,6 +21,7 @@ const {
     classifyOpenPathAction,
     resolveMainLogFile,
 } = require('./security_utils');
+const { registerAiHelperIpc } = require('./ai_helper_window');
 
 // ─── 启动日志落盘（开发态写 electron-shell/dev.log，打包态写用户可写日志目录） ───
 // Windows 下 electron.exe 是 GUI 子系统进程，快速退出或崩溃时控制台输出容易丢失，
@@ -1133,6 +1134,12 @@ ipcMain.handle('app:confirmClose', (event, shouldClose) => {
     return false;
 });
 
+const aiHelperManager = registerAiHelperIpc(ipcMain, {
+    getProjectRoot: () => PROJECT_ROOT,
+    getApiPort: () => API_PORT,
+    validateSender,
+});
+
 // ─── 应用生命周期 ─────────────────────────────────
 
 app.whenReady().then(async () => {
@@ -1273,6 +1280,7 @@ app.on('before-quit', (event) => {
         isQuitting = true;
     }
     console.log('[Electron] before-quit 事件触发');
+    try { aiHelperManager.close(); } catch (_err) { /* 退出时忽略已销毁窗口 */ }
     clearTencentDocsAuthOnExit();
     stopPythonSidecar();
 });

@@ -92,9 +92,10 @@ const commands = computed<PaletteCommand[]>(() => {
     { id: 'sub-strain-analytics', label: t('strain.tool.analytics.title'), group: t('palette.group_strain_tools'), keywords: 'strain analytics stats coverage 统计 看板 覆盖率', route: '/strain/analytics' },
     { id: 'sub-strain-taxonomy', label: t('strain.tool.taxonomy.title'), group: t('palette.group_strain_tools'), keywords: 'genus rules coding taxonomy preservation 属码 编码 保藏 规则 分类', route: '/strain/taxonomy' },
 
-    // OtherTools 2 个二级子工具
+    // OtherTools 3 个二级子工具
     { id: 'sub-auto-mail', label: t('other.tool.mail_pipeline.title'), group: t('palette.group_automation_tools'), keywords: 'mail imap smtp word report 邮件 自动 注释 报告', route: '/automation/mail' },
     { id: 'sub-auto-sangon', label: t('other.tool.sangon_16s.title'), group: t('palette.group_automation_tools'), keywords: 'sangon 16s csv blast 生工 测序', route: '/automation/sangon-16s' },
+    { id: 'sub-auto-report', label: t('other.tool.detection_report.title'), group: t('palette.group_automation_tools'), keywords: 'detection report docx html pathogen ai 检测报告 复核 病原 报告', route: '/automation/detection-report' },
 
     // 快捷动作
     { id: 'act-citations', label: t('palette.cmd_citations'), group: t('palette.group_actions'), keywords: 'citation bibtex reference doi 引文 文献', action: 'citations' },

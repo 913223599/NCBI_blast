@@ -40,7 +40,7 @@ const {
   checkedDownloadableNames, targetDownloadCount, awaitingDownloadCount,
   browserEnvShortLabel, showBrowserWarningBar, browserFirstIssueText,
   runtimeLogsList, activeAdvancedTags, filteredResultRows, pagedResultRows, preservedRowMap,
-  checkedResultQueries, sendingToPreservation, allResultRowsChecked,
+  checkedResultQueries, sendingToPreservation, sendingToReport, allResultRowsChecked,
   completedOrdersCount,
   totalIdentifiedSamples,
   totalFailedSamples,
@@ -48,7 +48,7 @@ const {
   statusLabel, toggleCheckAll, toggleCheckAllResults, handleResultCheckClick,
   handleResultCheckChange, toggleResultRowSelection,
   selectUnpreservedResults, invertResultSelection, clearResultSelection,
-  locatePreservedRecordIn3D, sendCheckedResultsToPreservation,
+  locatePreservedRecordIn3D, sendCheckedResultsToPreservation, sendOrderToDetectionReport,
   originalCodesSaveState, updateRowOriginalCode, pasteRowOriginalCodes,
   flushOriginalCodesSave, exportCurrentResultsCsv, openResultCsvPath,
   loadOverview, selectOrderAndLoadResults, handleSaveRoot, handleSaveDownloadsDir,
@@ -844,6 +844,16 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
             @click="exportCurrentResultsCsv"
           >
             导出 CSV
+          </button>
+          <button
+            v-if="selectedOrder.has_result_csv"
+            type="button"
+            class="btn-outline"
+            data-testid="sangon-send-to-report-btn"
+            :disabled="sendingToReport"
+            @click="sendOrderToDetectionReport(selectedOrder)"
+          >
+            {{ sendingToReport ? '正在导入报告...' : t('other.sangon.send_to_report') }}
           </button>
           <button type="button" v-if="selectedOrder.has_result_csv" class="btn-outline" @click="openSendResultModal(selectedOrder)">
             发送结果邮件

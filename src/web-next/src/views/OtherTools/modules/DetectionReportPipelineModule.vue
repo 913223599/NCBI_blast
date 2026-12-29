@@ -1,0 +1,146 @@
+<script setup lang="ts">
+/**
+ * DetectionReportPipelineModule - 16S rRNA 细菌测序检测报告工作台（薄外壳）
+ */
+import { onMounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { useI18n } from '../../../locales'
+import ReportProjectBar from './detection_report/components/ReportProjectBar.vue'
+import StepImportAndMeta from './detection_report/components/StepImportAndMeta.vue'
+import StepGroupingAndReview from './detection_report/components/StepGroupingAndReview.vue'
+import StepPhotoManager from './detection_report/components/StepPhotoManager.vue'
+import StepAiKnowledgeReview from './detection_report/components/StepAiKnowledgeReview.vue'
+import StepPreviewAndExport from './detection_report/components/StepPreviewAndExport.vue'
+import { useDetectionReport } from './detection_report/useDetectionReport'
+import type { ReportStepKey } from './detection_report/detectionReportTypes'
+
+const { t } = useI18n()
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
+const dr = useDetectionReport()
+
+const steps: Array<{ key: ReportStepKey; num: number; labelKey: 'other.report.step_import' | 'other.report.step_review' | 'other.report.step_photos' | 'other.report.step_ai' | 'other.report.step_export' }> = [
+  { key: 'import', num: 1, labelKey: 'other.report.step_import' },
+  { key: 'review', num: 2, labelKey: 'other.report.step_review' },
+  { key: 'photos', num: 3, labelKey: 'other.report.step_photos' },
+  { key: 'ai', num: 4, labelKey: 'other.report.step_ai' },
+  { key: 'export', num: 5, labelKey: 'other.report.step_export' },
+]
+
+watch([() => dr.activeStep.value, () => dr.aiChannel.value], ([step, ch]) => {
+  if (step === 'ai' && ch === 'browser_extension') {
+    dr.startInboxPolling()
+  } else {
+    dr.stopInboxPolling()
+  }
+})
+
+onMounted(async () => {
+  const qid = route?.query?.projectId
+  const targetId = typeof qid === 'string' && qid ? qid : undefined
+  await dr.refreshOverview(targetId)
+  if (targetId && dr.snapshot.value.project) {
+    dr.activeStep.value = 'review'
+  }
+})
+</script>
+
+<template>
+  <div class="dr-root">
+    <ReportProjectBar
+      :projects="dr.projects.value"
+      :current-project="dr.snapshot.value.project"
+      :config="dr.config.value"
+      :busy="dr.busy.value"
+      :migration-result="dr.migrationResult.value"
+      @select="dr.handleSelectProject"
+      @demo="dr.handleLoadDemo"
+      @refresh="dr.refreshOverview()"
+      @delete="dr.handleDeleteProject"
+      @save-config="dr.handleSaveConfig"
+      @migrate="dr.handleMigrateLegacy"
+    />
+
+    <div v-if="dr.errorMessage.value" class="dr-banner error">{{ dr.errorMessage.value }}</div>
+    <div v-else-if="dr.message.value" class="dr-banner info">{{ dr.message.value }}</div>
+
+    <div class="dr-steps">
+      <button
+        v-for="s in steps"
+        :key="s.key"
+        type="button"
+        class="dr-step-btn"
+        :class="{ active: dr.activeStep.value === s.key }"
+        @click="dr.activeStep.value = s.key"
+      >
+        <span class="dr-step-num">{{ s.num }}</span>
+        {{ t(s.labelKey) }}
+      </button>
+    </div>
+
+    <StepImportAndMeta
+      v-if="dr.activeStep.value === 'import'"
+      :snapshot="dr.snapshot.value"
+      :categories="dr.categories.value"
+      :busy="dr.busy.value"
+      :pending-file="dr.pendingFile.value"
+      :sheet-choices="dr.sheetChoices.value"
+      @import-file="dr.handleImportFile"
+      @import-annotations="dr.handleImportAnnotations"
+      @save-meta="(m) => { if (dr.snapshot.value.project) { dr.snapshot.value.project.meta = m; dr.handleSaveProject(dr.snapshot.value.project) } }"
+    />
+
+    <StepGroupingAndReview
+      v-else-if="dr.activeStep.value === 'review'"
+      :snapshot="dr.snapshot.value"
+      :tags="dr.tags.value"
+      :busy="dr.busy.value"
+      @save="dr.handleSaveProject"
+      @apply-groups="dr.handleApplyGroups"
+    />
+
+    <StepPhotoManager
+      v-else-if="dr.activeStep.value === 'photos'"
+      :snapshot="dr.snapshot.value"
+      :photo-kinds="dr.photoKinds.value"
+      :busy="dr.busy.value"
+      @upload="dr.handleUploadPhoto"
+      @update="dr.handleUpdatePhoto"
+      @remove="dr.handleDeletePhoto"
+    />
+
+    <StepAiKnowledgeReview
+      v-else-if="dr.activeStep.value === 'ai'"
+      :snapshot="dr.snapshot.value"
+      :providers="dr.providers.value"
+      :ai-channel="dr.aiChannel.value"
+      :busy="dr.busy.value"
+      :inbox-items="dr.inboxItems.value"
+      :pairing-code="dr.pairingCode.value"
+      :probe-state="dr.probeState.value"
+      :prompt-text="dr.promptText.value"
+      :animal-kb="dr.animalKb.value"
+      @update:ai-channel="dr.aiChannel.value = $event"
+      @refresh-prompt="dr.handleRefreshPrompt"
+      @llm-generate="dr.handleLlmGenerate"
+      @parse-manual="dr.handleParseManualReply"
+      @approve="dr.handleApproveKnowledge"
+      @pair-bridge="dr.handlePairBridge"
+      @electron-run="dr.handleElectronRunTask"
+      @electron-probe="dr.handleElectronProbe"
+      @use-reply="dr.handleUseInboxReply"
+      @save-kb-record="dr.handleSaveKbRecord"
+      @archive-kb-record="dr.handleArchiveKbRecord"
+    />
+
+    <StepPreviewAndExport
+      v-else-if="dr.activeStep.value === 'export'"
+      :snapshot="dr.snapshot.value"
+      :busy="dr.busy.value"
+      :preview-url="dr.previewUrl.value"
+      @save-summary="dr.handleSaveSummaryManual"
+      @refresh-preview="dr.refreshOverview()"
+    />
+  </div>
+</template>
+
+<style scoped src="./detection_report/detectionReport.css"></style>

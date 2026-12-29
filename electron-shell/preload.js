@@ -74,4 +74,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     /** 回传用户退出二次确认选择（true 确认关闭，false 继续使用） */
     confirmAppClose: (shouldClose) => ipcRenderer.invoke('app:confirmClose', Boolean(shouldClose)),
+
+    // ─── 内置专用 AI 协作窗口 ─────────────────────
+    aiHelper: {
+        open: (payload) => ipcRenderer.invoke('aiHelper:open', payload),
+        runTask: (payload) => ipcRenderer.invoke('aiHelper:runTask', payload),
+        status: () => ipcRenderer.invoke('aiHelper:status'),
+        close: () => ipcRenderer.invoke('aiHelper:close'),
+    },
 });

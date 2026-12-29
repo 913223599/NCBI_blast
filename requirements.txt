@@ -52,6 +52,9 @@ PyMySQL>=1.1.0
 cryptography>=42.0.0
 certifi>=2024.0.0
 
+# data & Excel .xls 兼容读取（检测报告工作台导入旧版表格）
+xlrd>=2.0.1
+
 # 注意: edlib 在 Windows 上没有预编译 wheel，必须本地 C++ 编译器才能安装，
 # 无编译环境时会导致整份依赖安装回滚。该包为可选依赖，已移入 requirements-optional.txt。
 # 缺失时 NGCS 会退化为近似兜底实现（可跑通但 consensus/polishing 比对结果不可信）。

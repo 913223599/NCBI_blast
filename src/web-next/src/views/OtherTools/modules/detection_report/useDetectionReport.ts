@@ -1,0 +1,595 @@
+/**
+ * useDetectionReport - 检测报告工作台组合式状态机
+ */
+import { computed, onUnmounted, ref } from 'vue'
+import { createLogger } from '../../../../utils/logger'
+import {
+  applyGroups,
+  approveKnowledge,
+  archiveAnimalKbRecord,
+  createAiTask,
+  deletePhoto,
+  deleteProject,
+  fetchAiPrompt,
+  fetchAnimalKb,
+  fetchInbox,
+  fetchOverview,
+  fetchProbeState,
+  generateViaLlm,
+  loadDemo,
+  loadProject,
+  migrateLegacyDir,
+  pairBridge,
+  parseAiReply,
+  previewHtmlUrl,
+  saveAnimalKbRecord,
+  saveConfig,
+  saveProject,
+  saveReportEdits,
+  startProbe,
+  updatePhotoMeta,
+  uploadAnnotations,
+  uploadPhoto,
+  uploadTable,
+  useInboxReply,
+  SheetSelectionRequiredError,
+} from './detectionReportApi'
+import type {
+  AiChannelKey,
+  AiInboxItem,
+  AiProbeState,
+  AiProviderItem,
+  AnimalKbState,
+  DetectionReportConfig,
+  DetectionReportSnapshot,
+  MigrationResult,
+  ReportProject,
+  ReportProjectListItem,
+  ReportStepKey,
+  SheetOption,
+} from './detectionReportTypes'
+
+const logger = createLogger('detection-report')
+
+export function useDetectionReport() {
+  const activeStep = ref<ReportStepKey>('import')
+  const busy = ref(false)
+  const message = ref('')
+  const errorMessage = ref('')
+
+  const snapshot = ref<DetectionReportSnapshot>({ project: null, stats: null, release_errors: [] })
+  const projects = ref<ReportProjectListItem[]>([])
+  const config = ref<DetectionReportConfig>({
+    org_header: '微生物检测分析实验室',
+    footer_copyright: '未经许可，部分复制本报告内容无效。',
+    default_method: '',
+    default_database: '',
+    ai_channel: 'llm_api',
+    llm_model: '',
+    llm_base_url: '',
+    custom_ai_platforms: [],
+  })
+  const tags = ref<string[]>([])
+  const categories = ref<string[]>([])
+  const photoKinds = ref<Record<string, string>>({})
+  const providers = ref<AiProviderItem[]>([])
+  const storageRoot = ref('')
+
+  const pendingFile = ref<File | null>(null)
+  const sheetChoices = ref<SheetOption[]>([])
+
+  const aiChannel = ref<AiChannelKey>('llm_api')
+  const promptText = ref('')
+  const inboxItems = ref<AiInboxItem[]>([])
+  const pairingCode = ref('')
+  const probeState = ref<AiProbeState | null>(null)
+  const animalKb = ref<AnimalKbState>({ records: [], memories: [], categories: [], hosts: [], tags: [] })
+  const migrationResult = ref<MigrationResult | null>(null)
+
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+
+  function clearNotice(): void {
+    errorMessage.value = ''
+    message.value = ''
+  }
+
+  function setError(err: unknown): void {
+    const text = err instanceof Error ? err.message : String(err)
+    errorMessage.value = text
+    message.value = ''
+    logger.warn(text)
+  }
+
+  function setInfo(text: string): void {
+    message.value = text
+    errorMessage.value = ''
+  }
+
+  function applySnapshot(next: DetectionReportSnapshot, nextProjects?: ReportProjectListItem[]): void {
+    snapshot.value = next
+    if (nextProjects) projects.value = nextProjects
+  }
+
+  const previewUrl = computed(() => {
+    const pid = snapshot.value.project?.project_id
+    return pid ? previewHtmlUrl(pid, false, false) : ''
+  })
+
+  async function refreshOverview(projectId?: string): Promise<void> {
+    busy.value = true
+    try {
+      const data = await fetchOverview(projectId)
+      applySnapshot(
+        { project: data.project, stats: data.stats, release_errors: data.release_errors },
+        data.projects
+      )
+      config.value = data.config
+      aiChannel.value = data.config.ai_channel || 'llm_api'
+      tags.value = data.tags
+      categories.value = data.categories
+      photoKinds.value = data.photo_kinds
+      providers.value = data.providers
+      storageRoot.value = data.storage_root
+      if (data.project) {
+        await refreshAuxData(data.project.project_id)
+      }
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function refreshAuxData(projectId: string): Promise<void> {
+    try {
+      const [kb, inbox] = await Promise.all([fetchAnimalKb(), fetchInbox(projectId)])
+      animalKb.value = kb
+      inboxItems.value = inbox.items
+    } catch (err) {
+      logger.debug('刷新辅助数据失败', err)
+    }
+  }
+
+  async function handleLoadDemo(): Promise<void> {
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await loadDemo()
+      applySnapshot(res, res.projects)
+      setInfo('已载入内置示例检测报告项目')
+      activeStep.value = 'review'
+      if (res.project) await refreshAuxData(res.project.project_id)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleSelectProject(projectId: string): Promise<void> {
+    if (!projectId) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await loadProject(projectId)
+      applySnapshot(res, res.projects)
+      if (res.project) await refreshAuxData(res.project.project_id)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleSaveProject(project: ReportProject): Promise<void> {
+    busy.value = true
+    try {
+      const res = await saveProject(project)
+      applySnapshot(res, res.projects)
+      setInfo('已保存项目修改')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleDeleteProject(projectId: string, suffix: string): Promise<boolean> {
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await deleteProject(projectId, suffix)
+      applySnapshot(res, res.projects)
+      setInfo('已安全删除指定项目')
+      return true
+    } catch (err) {
+      setError(err)
+      return false
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleImportFile(file: File, sheet?: string): Promise<void> {
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await uploadTable(file, sheet)
+      pendingFile.value = null
+      sheetChoices.value = []
+      applySnapshot(res, res.projects)
+      setInfo(`已导入表格 ${file.name}（共 ${res.project?.rows.length ?? 0} 条记录）`)
+      if (res.project) await refreshAuxData(res.project.project_id)
+    } catch (err) {
+      if (err instanceof SheetSelectionRequiredError) {
+        pendingFile.value = file
+        sheetChoices.value = err.sheets
+        setInfo('检测到多个检测结果工作表，请选择一个导入')
+      } else {
+        setError(err)
+      }
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleImportAnnotations(file: File): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await uploadAnnotations(file, pid)
+      applySnapshot(res)
+      setInfo('标注表回灌完成')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleApplyGroups(assignments: Record<string, string>, scopes: Record<string, string>): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await applyGroups(pid, assignments, scopes)
+      applySnapshot(res)
+      setInfo('已更新样本分组，受影响记录已重置为待复核')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleUploadPhoto(file: File, kind: string, caption: string, sampleIds: string[]): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await uploadPhoto(file, pid, kind, caption, sampleIds)
+      applySnapshot(res)
+      setInfo(`已上传附图 ${file.name}`)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleUpdatePhoto(payload: {
+    photo_id: string
+    caption?: string
+    kind?: string
+    included?: boolean
+    sample_ids?: string[]
+  }): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    try {
+      const res = await updatePhotoMeta({ project_id: pid, ...payload })
+      applySnapshot(res)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleDeletePhoto(photoId: string): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    try {
+      const res = await deletePhoto(pid, photoId)
+      applySnapshot(res)
+      setInfo('已移除附图')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleSaveConfig(patch: Partial<DetectionReportConfig>): Promise<boolean> {
+    busy.value = true
+    try {
+      const res = await saveConfig(patch)
+      config.value = res.config
+      setInfo('已保存报告模板抬头与 AI 配置')
+      return true
+    } catch (err) {
+      setError(err)
+      return false
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleMigrateLegacy(dirPath: string): Promise<void> {
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await migrateLegacyDir(dirPath)
+      migrationResult.value = res
+      projects.value = res.projects
+      setInfo(`迁移完成：项目 ${res.projects_migrated} 个，外置附图 ${res.photos_externalized} 张，宿主记忆 ${res.memories_merged} 条，文献副本 ${res.evidence_docs_copied} 份`)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleRefreshPrompt(): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    try {
+      const res = await fetchAiPrompt(pid)
+      promptText.value = res.prompt
+    } catch (err) {
+      setError(err)
+    }
+  }
+
+  async function handleLlmGenerate(): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await generateViaLlm(pid, config.value.llm_model || undefined, config.value.llm_base_url || undefined)
+      if (snapshot.value.project) {
+        snapshot.value.project.knowledge = {
+          ...snapshot.value.project.knowledge,
+          ...res.recognition.content,
+          source_mode: 'llm_api',
+          origin: `LLM API (${res.model})`,
+          approved: false,
+          basis: '',
+        }
+      }
+      setInfo(
+        res.recognition.complete
+          ? `LLM API (${res.model}) 已生成三节九段草稿，请审校后确认`
+          : `LLM 已返回内容，但存在格式提示：${res.recognition.warnings.join('；')}`
+      )
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleParseManualReply(rawText: string): Promise<void> {
+    busy.value = true
+    clearNotice()
+    try {
+      const rec = await parseAiReply(rawText)
+      if (snapshot.value.project) {
+        snapshot.value.project.knowledge = {
+          ...snapshot.value.project.knowledge,
+          ...rec.content,
+          source_mode: 'manual',
+          origin: `${rec.format} 解析导入`,
+          approved: false,
+          basis: '',
+        }
+      }
+      setInfo(rec.complete ? '回复已解析填入，请完成核对与审校' : `解析存在提示：${rec.warnings.join('；')}`)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleApproveKnowledge(knowledge: Record<string, unknown>, approve: boolean): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await approveKnowledge(pid, knowledge, approve)
+      applySnapshot(res)
+      setInfo(approve ? '知识段落已审校并锁定当前数据版本' : '已保存知识段落草稿')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handlePairBridge(): Promise<void> {
+    try {
+      const res = await pairBridge()
+      pairingCode.value = res.pairing_code
+      setInfo('已获取本机扩展配对码')
+    } catch (err) {
+      setError(err)
+    }
+  }
+
+  async function handleElectronRunTask(providerId: string): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!pid || !provider) return
+    if (!window.electronAPI?.aiHelper) {
+      setError(new Error('当前运行在浏览器模式，内置 AI 窗口仅在桌面端 Electron 中可用'))
+      return
+    }
+    busy.value = true
+    clearNotice()
+    try {
+      const pair = await pairBridge()
+      pairingCode.value = pair.pairing_code
+      const task = await createAiTask(pid, providerId)
+      const res = await window.electronAPI.aiHelper.runTask({
+        platformId: provider.id,
+        url: provider.url,
+        taskId: task.task_id,
+        prompt: task.prompt,
+        token: pair.pairing_code,
+      })
+      if (res.ok) {
+        setInfo('内置 AI 窗口已回传结果，请在收件箱中审阅填入')
+        await refreshAuxData(pid)
+      } else {
+        setError(new Error(res.message || '内置 AI 窗口任务未完成'))
+      }
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleElectronProbe(providerId: string): Promise<void> {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider) return
+    if (!window.electronAPI?.aiHelper) {
+      setError(new Error('内置 AI 窗口探针仅在桌面端 Electron 中可用'))
+      return
+    }
+    busy.value = true
+    try {
+      const pair = await pairBridge()
+      pairingCode.value = pair.pairing_code
+      const job = await startProbe(providerId)
+      await window.electronAPI.aiHelper.runTask({
+        platformId: provider.id,
+        url: provider.url,
+        taskId: job.task_id,
+        prompt: job.prompt,
+        isProbe: true,
+        token: pair.pairing_code,
+      })
+      probeState.value = await fetchProbeState(providerId)
+      setInfo(probeState.value.message)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleUseInboxReply(itemId: string, allowUnlinked: boolean): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    try {
+      const res = await useInboxReply(pid, itemId, allowUnlinked)
+      applySnapshot(res)
+      await refreshAuxData(pid)
+      setInfo('已将收件箱回复填入待审校')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleSaveKbRecord(record: Record<string, unknown>): Promise<void> {
+    busy.value = true
+    try {
+      await saveAnimalKbRecord(record)
+      if (snapshot.value.project) {
+        await refreshAuxData(snapshot.value.project.project_id)
+      }
+      setInfo('已保存本地病原宿主关联资料')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleArchiveKbRecord(recordId: string): Promise<void> {
+    busy.value = true
+    try {
+      await archiveAnimalKbRecord(recordId)
+      if (snapshot.value.project) {
+        await refreshAuxData(snapshot.value.project.project_id)
+      }
+      setInfo('已停用本地病原记录')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleSaveSummaryManual(manual: Record<string, unknown>): Promise<void> {
+    const p = snapshot.value.project
+    if (!p) return
+    busy.value = true
+    try {
+      const res = await saveReportEdits(p.project_id, p.report_edits || {}, manual)
+      applySnapshot(res)
+      setInfo('已更新报告结果摘要')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  function startInboxPolling(): void {
+    if (pollTimer) return
+    pollTimer = setInterval(() => {
+      const pid = snapshot.value.project?.project_id
+      if (pid && activeStep.value === 'ai' && aiChannel.value === 'browser_extension') {
+        void fetchInbox(pid).then((res) => { inboxItems.value = res.items }).catch(() => { /* 忽略轮询瞬时错误 */ })
+      }
+    }, 5000)
+  }
+
+  function stopInboxPolling(): void {
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  onUnmounted(stopInboxPolling)
+
+  return {
+    activeStep, busy, message, errorMessage, snapshot, projects, config,
+    tags, categories, photoKinds, providers, storageRoot, pendingFile, sheetChoices,
+    aiChannel, promptText, inboxItems, pairingCode, probeState, animalKb,
+    migrationResult, previewUrl,
+    refreshOverview, refreshAuxData, handleLoadDemo, handleSelectProject,
+    handleSaveProject, handleDeleteProject, handleImportFile, handleImportAnnotations,
+    handleApplyGroups, handleUploadPhoto, handleUpdatePhoto, handleDeletePhoto,
+    handleSaveConfig, handleMigrateLegacy, handleRefreshPrompt, handleLlmGenerate,
+    handleParseManualReply, handleApproveKnowledge, handlePairBridge,
+    handleElectronRunTask, handleElectronProbe, handleUseInboxReply,
+    handleSaveKbRecord, handleArchiveKbRecord, handleSaveSummaryManual,
+    startInboxPolling, stopInboxPolling, setInfo, setError, clearNotice,
+  }
+}

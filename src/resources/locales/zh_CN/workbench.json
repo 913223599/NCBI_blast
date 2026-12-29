@@ -109,10 +109,13 @@
   "other.hub.back_label": "返回工具列表",
   "other.tab.mail_pipeline": "邮件注释回传",
   "other.tab.sangon_16s": "生工 16S 比对",
+  "other.tab.detection_report": "16S 检测报告",
   "other.tool.mail_pipeline.title": "邮件自动收件 → 注释 → Word 报告 → SMTP 回传",
   "other.tool.mail_pipeline.desc": "接收邮件中的 FASTA 附件，完成基因组注释与 Word 报告生成，打包后邮件回传。",
   "other.tool.sangon_16s.title": "生工 16S 测序结果自动化 BLAST 与导出流程",
   "other.tool.sangon_16s.desc": "扫描生工通知邮件建立订单目录，解压提取 *.1.fasta 执行 16S BLAST 比对并导出 CSV。",
+  "other.tool.detection_report.title": "16S 检测报告工作台（复核 · AI 解读 · Word/HTML）",
+  "other.tool.detection_report.desc": "导入测序结果表或直接接收生工 16S 订单，完成分组复核、病原库关联、AI 审校与报告导出。",
 
   "structure3d.open_btn": "3D 结构预览",
   "structure3d.row_btn": "3D 预览",
@@ -283,5 +286,11 @@
   "other.sangon.claim_all_new": "全部新建并认领",
   "other.sangon.archive_btn": "归档",
   "other.sangon.create_and_archive": "建目录并归档",
-  "other.sangon.ignore_btn": "忽略"
+  "other.sangon.ignore_btn": "忽略",
+  "other.sangon.send_to_report": "发送到检测报告",
+  "other.report.step_import": "导入与信息",
+  "other.report.step_review": "分组与复核",
+  "other.report.step_photos": "样本附图",
+  "other.report.step_ai": "AI 解读审校",
+  "other.report.step_export": "预览与导出"
 }

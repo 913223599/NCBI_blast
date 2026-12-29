@@ -109,10 +109,13 @@
   "other.hub.back_label": "Back to Tool List",
   "other.tab.mail_pipeline": "Mail Annotation",
   "other.tab.sangon_16s": "Sangon 16S BLAST",
+  "other.tab.detection_report": "16S Detection Report",
   "other.tool.mail_pipeline.title": "Auto Mail Fetch -> Annotation -> Word Report -> SMTP Return",
   "other.tool.mail_pipeline.desc": "Fetch FASTA attachments via IMAP, run genome annotation and Word report generation, package outputs, and reply via SMTP.",
   "other.tool.sangon_16s.title": "Sangon 16S Sequencing Auto-BLAST & CSV Export",
   "other.tool.sangon_16s.desc": "Scan Sangon notification emails, build order folders, extract *.1.fasta sequences for 16S BLAST alignment, and export summary CSVs.",
+  "other.tool.detection_report.title": "16S Detection Report Workbench (Review / AI / Word & HTML)",
+  "other.tool.detection_report.desc": "Import result tables or pull directly from Sangon 16S orders for grouping review, pathogen matching, AI drafting, and Word/HTML export.",
 
   "structure3d.open_btn": "3D Structure",
   "structure3d.row_btn": "3D View",
@@ -283,5 +286,11 @@
   "other.sangon.claim_all_new": "Create & Claim All",
   "other.sangon.archive_btn": "Archive",
   "other.sangon.create_and_archive": "Create & Archive",
-  "other.sangon.ignore_btn": "Ignore"
+  "other.sangon.ignore_btn": "Ignore",
+  "other.sangon.send_to_report": "Send to Report",
+  "other.report.step_import": "Import & Meta",
+  "other.report.step_review": "Group & Review",
+  "other.report.step_photos": "Photos",
+  "other.report.step_ai": "AI Review",
+  "other.report.step_export": "Preview & Export"
 }
