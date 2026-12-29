@@ -9,6 +9,8 @@ import type {
   AnimalKbState,
   DetectionReportConfig,
   DetectionReportSnapshot,
+  GatewayCollabRun,
+  GatewayProviderItem,
   MigrationResult,
   OverviewResponse,
   ReportProject,
@@ -17,6 +19,7 @@ import type {
 } from './detectionReportTypes'
 
 const BASE = '/api/other_tools/detection_report'
+const GATEWAY_BASE = '/api/ai-gateway'
 
 export class SheetSelectionRequiredError extends Error {
   sheets: SheetOption[]
@@ -301,4 +304,56 @@ export function exportDownloadUrl(projectId: string, fmt: 'docx' | 'html' | 'csv
 
 export function extensionZipUrl(): string {
   return resolveApiUrl(`${BASE}/ai/extension.zip`)
+}
+
+export function gatewayExtensionZipUrl(): string {
+  return resolveApiUrl(`${GATEWAY_BASE}/extension.zip`)
+}
+
+export async function fetchGatewayProviders(): Promise<GatewayProviderItem[]> {
+  const resp = await fetch(resolveApiUrl(`${GATEWAY_BASE}/providers`))
+  if (!resp.ok) {
+    throw new Error(`获取 AI 网关通道失败: HTTP ${resp.status}`)
+  }
+  return (await resp.json()) as GatewayProviderItem[]
+}
+
+export function gatewayGenerate(payload: {
+  project_id: string
+  provider: string
+  model?: string
+  timeout_seconds?: number
+}): Promise<{ ok: boolean; task: { id: string; status: string; result?: string; error?: string }; parsed: AiInboxItem['recognition'] | null }> {
+  return requestJson('/ai/gateway-generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function startCollabReview(payload: {
+  project_id: string
+  draft_provider: string
+  review_provider: string
+  draft_model?: string
+  review_model?: string
+  timeout_seconds?: number
+}): Promise<GatewayCollabRun> {
+  return requestJson('/ai/collaborative-review', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchCollabRun(runId: string): Promise<GatewayCollabRun> {
+  return requestJson(`/ai/collaborative-review/${encodeURIComponent(runId)}`)
+}
+
+export function resumeCollabRun(runId: string, acknowledgeUncertain: boolean): Promise<GatewayCollabRun> {
+  return requestJson(`/ai/collaborative-review/${encodeURIComponent(runId)}/resume`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ acknowledge_uncertain: acknowledgeUncertain }),
+  })
 }

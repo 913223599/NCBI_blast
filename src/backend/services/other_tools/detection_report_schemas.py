@@ -113,3 +113,24 @@ class DetectionReportFromSangonRequest(BaseModel):
     order_name: Optional[str] = None
     sangon_root: Optional[str] = None
     species: str = ""
+
+
+class DetectionReportGatewayGenerateRequest(BaseModel):
+    project_id: Optional[str] = None
+    provider: str = "http_default"
+    model: Optional[str] = None
+    timeout_seconds: float = 120.0
+
+
+class DetectionReportCollabRequest(BaseModel):
+    project_id: Optional[str] = None
+    draft_provider: str = "http_default"
+    review_provider: str = "http_default"
+    draft_model: Optional[str] = None
+    review_model: Optional[str] = None
+    timeout_seconds: float = 240.0
+
+
+class DetectionReportCollabResumeRequest(BaseModel):
+    acknowledge_uncertain: bool = False
+    idempotency_key: Optional[str] = None

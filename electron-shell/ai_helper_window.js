@@ -20,21 +20,42 @@ const PARTITION = 'persist:detection-ai-helper';
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const TASK_TIMEOUT_MS = 3 * 60 * 1000;
 const POLL_INTERVAL_MS = 2000;
+const GATEWAY_STABLE_MS = 8000;
+const GATEWAY_HEARTBEAT_MS = 15000;
+const GATEWAY_IDLE_POLL_MS = 2500;
 
-function postLocalJson(apiPort, apiPath, token, payload) {
+const GATEWAY_PLATFORMS = Object.freeze({
+    web_chatgpt: { id: 'web_chatgpt', label: 'ChatGPT', url: 'https://chatgpt.com/', host: 'chatgpt.com' },
+    web_gemini: { id: 'web_gemini', label: 'Gemini', url: 'https://gemini.google.com/app', host: 'gemini.google.com' },
+    web_deepseek: { id: 'web_deepseek', label: 'DeepSeek', url: 'https://chat.deepseek.com/', host: 'chat.deepseek.com' },
+    web_qwen: { id: 'web_qwen', label: '千问', url: 'https://www.qianwen.com/', host: 'www.qianwen.com' },
+    web_kimi: { id: 'web_kimi', label: 'Kimi', url: 'https://www.kimi.com/', host: 'www.kimi.com' },
+    web_doubao: { id: 'web_doubao', label: '豆包', url: 'https://www.doubao.com/chat/', host: 'www.doubao.com' },
+    web_yuanbao: { id: 'web_yuanbao', label: '腾讯元宝', url: 'https://yuanbao.tencent.com/', host: 'yuanbao.tencent.com' },
+});
+
+function postLocalJson(apiPort, apiPath, token, payload, useBearer = false) {
     return new Promise((resolve, reject) => {
-        const body = JSON.stringify(payload);
+        const body = JSON.stringify(payload || {});
+        const headers = {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+        };
+        if (token) {
+            if (useBearer) {
+                headers.Authorization = `Bearer ${token}`;
+                headers['X-Gateway-Token'] = token;
+            } else {
+                headers['X-Report-Token'] = token;
+            }
+        }
         const req = http.request(
             {
                 hostname: '127.0.0.1',
                 port: apiPort,
                 path: apiPath,
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(body),
-                    'X-Report-Token': token || '',
-                },
+                headers,
                 timeout: 15000,
             },
             (res) => {
@@ -56,6 +77,15 @@ function postLocalJson(apiPort, apiPath, token, payload) {
         req.write(body);
         req.end();
     });
+}
+
+function extractMarker(prompt) {
+    const match = String(prompt || '').match(/AIGW-[A-Za-z0-9_-]+/);
+    return match ? match[0] : '';
+}
+
+function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 class AiHelperWindowManager {
@@ -271,8 +301,429 @@ class AiHelperWindowManager {
     }
 }
 
-function registerAiHelperIpc(ipcMain, { getProjectRoot, getApiPort, validateSender }) {
+/**
+ * 统一 AI 网关多平台隔离网页执行器池
+ *
+ * 为每个平台分配独立 persist session partition、独立 BrowserWindow 与 Write-Ahead Journal，
+ * 在发送点击前落盘 sending 状态，崩溃重启后只观测不重发。
+ */
+class AiGatewayWorkerPool {
+    constructor({ getProjectRoot, getApiPort, getUserDataDir }) {
+        this.getProjectRoot = getProjectRoot;
+        this.getApiPort = getApiPort;
+        this.getUserDataDir = getUserDataDir;
+        this.workers = new Map();
+    }
+
+    _readPageActionsSource() {
+        const root = this.getProjectRoot();
+        const filePath = path.join(root, 'src', 'resources', 'ai_gateway', 'page_actions.js');
+        if (!fs.existsSync(filePath)) {
+            throw new Error('未找到统一网关脚本 page_actions.js');
+        }
+        return fs.readFileSync(filePath, 'utf-8');
+    }
+
+    _journalPath(provider) {
+        const base = this.getUserDataDir ? this.getUserDataDir() : path.join(this.getProjectRoot(), 'data');
+        return path.join(base, 'ai_gateway_journals', provider, 'journal.local.json');
+    }
+
+    _readJournal(provider) {
+        const target = this._journalPath(provider);
+        try {
+            if (!fs.existsSync(target)) return null;
+            return JSON.parse(fs.readFileSync(target, 'utf-8'));
+        } catch (_err) {
+            return null;
+        }
+    }
+
+    _writeJournal(provider, entry) {
+        const target = this._journalPath(provider);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, JSON.stringify(entry, null, 2) + '\n', 'utf-8');
+    }
+
+    _getOrInitEntry(provider) {
+        const spec = GATEWAY_PLATFORMS[provider];
+        if (!spec) {
+            throw new Error(`不支持的网页执行平台: ${provider}`);
+        }
+        let entry = this.workers.get(provider);
+        if (!entry) {
+            entry = {
+                provider,
+                spec,
+                win: null,
+                running: false,
+                loopPromise: null,
+                activeTaskId: '',
+                workerId: `electron-${provider}`,
+                message: '未启动',
+                needsAttention: false,
+                updatedAt: new Date().toISOString(),
+            };
+            this.workers.set(provider, entry);
+        }
+        return entry;
+    }
+
+    _updateState(entry, patch) {
+        Object.assign(entry, patch, { updatedAt: new Date().toISOString() });
+    }
+
+    _ensureWindow(entry, visible = false) {
+        if (entry.win && !entry.win.isDestroyed()) {
+            if (visible && !entry.win.isVisible()) {
+                entry.win.show();
+                entry.win.focus();
+            }
+            return entry.win;
+        }
+        const win = new BrowserWindow({
+            width: 1120,
+            height: 780,
+            show: visible,
+            title: `AI 网关执行器 - ${entry.spec.label}`,
+            autoHideMenuBar: true,
+            webPreferences: {
+                partition: `persist:ai-gateway-${entry.provider}`,
+                nodeIntegration: false,
+                contextIsolation: true,
+                sandbox: true,
+            },
+        });
+        win.webContents.setWindowOpenHandler(({ url }) => {
+            if (isAllowedExternalUrl(url)) {
+                win.loadURL(url).catch(() => { /* 忽略导航中断 */ });
+            }
+            return { action: 'deny' };
+        });
+        win.on('closed', () => {
+            entry.win = null;
+            entry.running = false;
+            this._updateState(entry, { activeTaskId: '', message: '窗口已关闭' });
+        });
+        entry.win = win;
+        return win;
+    }
+
+    async _fetchToken(apiPort) {
+        const resp = await postLocalJson(apiPort, '/api/ai-gateway/bridge/token', '', {}, false);
+        if (resp.status >= 200 && resp.status < 300 && resp.data && resp.data.token) {
+            return String(resp.data.token);
+        }
+        throw new Error('无法获取统一 AI 网关配对令牌');
+    }
+
+    async _ensurePageLoaded(entry, win) {
+        const currentUrl = win.webContents.getURL() || '';
+        if (!currentUrl.startsWith('https://') || !currentUrl.includes(entry.spec.host)) {
+            await win.loadURL(entry.spec.url);
+            await sleepMs(1200);
+        }
+        const src = this._readPageActionsSource();
+        await win.webContents.executeJavaScript(`${src}\ntrue;`, true);
+    }
+
+    async _dispatchCdpAction(win, action) {
+        const dbg = win.webContents.debugger;
+        try {
+            if (!dbg.isAttached()) dbg.attach('1.3');
+            if (action.type === 'insertText') {
+                await dbg.sendCommand('Input.insertText', { text: String(action.text || '') });
+            } else if (action.type === 'click') {
+                await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: action.x, y: action.y, button: 'left', clickCount: 1 });
+                await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: action.x, y: action.y, button: 'left', clickCount: 1 });
+            } else if (action.type === 'enter') {
+                await dbg.sendCommand('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+                await dbg.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+            } else if (action.type === 'backspace') {
+                await dbg.sendCommand('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+                await dbg.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+            }
+        } finally {
+            if (dbg.isAttached()) dbg.detach();
+        }
+    }
+
+    async _executeTask(entry, apiPort, token, task) {
+        const taskId = String(task.id || '');
+        const claimToken = String(task.claim_token || '');
+        const prompt = String(task.prompt || '');
+        const marker = extractMarker(prompt);
+        const host = entry.spec.host;
+        const win = this._ensureWindow(entry, false);
+
+        this._updateState(entry, { activeTaskId: taskId, needsAttention: false, message: '正在检查目标网页状态' });
+        await this._ensurePageLoaded(entry, win);
+
+        const prevJournal = this._readJournal(entry.provider);
+        const alreadySending = Boolean(
+            prevJournal && prevJournal.taskId === taskId && prevJournal.phase === 'sending'
+        );
+
+        if (!alreadySending) {
+            const state = await win.webContents.executeJavaScript(
+                `PageActions.inspect(${JSON.stringify(marker)}, ${JSON.stringify(host)}, false)`,
+                true
+            );
+            if (state && state.status === 'blocked') {
+                win.show();
+                win.focus();
+                this._updateState(entry, { needsAttention: true, message: state.error || '需要人工处理登录或验证' });
+                await postLocalJson(
+                    apiPort,
+                    `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
+                    token,
+                    { worker_id: entry.workerId, claim_token: claimToken, error: state.error || '需要人工登录或验证' },
+                    true
+                );
+                return;
+            }
+
+            const ownedPrompts = prevJournal && prevJournal.prompt && prevJournal.phase === 'done' ? [prevJournal.prompt] : [];
+            if (ownedPrompts.length > 0) {
+                const discard = await win.webContents.executeJavaScript(
+                    `PageActions.discardOwnedDraft(${JSON.stringify(host)}, ${JSON.stringify(ownedPrompts)})`,
+                    true
+                );
+                if (discard && discard.clearDraft) {
+                    await this._dispatchCdpAction(win, { type: 'backspace' });
+                    await sleepMs(250);
+                }
+            }
+
+            const fresh = await win.webContents.executeJavaScript(
+                `PageActions.inspect(${JSON.stringify(marker)}, ${JSON.stringify(host)}, true)`,
+                true
+            );
+            if (fresh && fresh.code === 'CONTEXT_PRESENT') {
+                const newChat = await win.webContents.executeJavaScript(
+                    `PageActions.newConversation(${JSON.stringify(host)})`,
+                    true
+                );
+                if (newChat && newChat.readyToClick) {
+                    await this._dispatchCdpAction(win, { type: 'click', x: newChat.x, y: newChat.y });
+                    await sleepMs(1000);
+                }
+            }
+
+            await win.webContents.executeJavaScript(
+                `PageActions.selectReasoning(${JSON.stringify(host)})`,
+                true
+            ).catch(() => null);
+
+            let plan = await win.webContents.executeJavaScript(
+                `PageActions.prepare(${JSON.stringify(prompt)}, ${JSON.stringify(host)})`,
+                true
+            );
+            if (plan && plan.needsInput) {
+                await this._dispatchCdpAction(win, { type: 'insertText', text: prompt });
+                await sleepMs(450);
+                plan = await win.webContents.executeJavaScript(
+                    `PageActions.prepare(${JSON.stringify(prompt)}, ${JSON.stringify(host)})`,
+                    true
+                );
+            }
+            if (!plan || !plan.readyToClick) {
+                const reason = (plan && plan.error) || '输入框或发送按钮未就绪';
+                this._updateState(entry, { needsAttention: true, message: reason });
+                await postLocalJson(
+                    apiPort,
+                    `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/fail`,
+                    token,
+                    { worker_id: entry.workerId, claim_token: claimToken, error: reason },
+                    true
+                );
+                return;
+            }
+
+            // 发送前先落盘 Write-Ahead Journal，崩溃重启后只观测不重发
+            this._writeJournal(entry.provider, {
+                taskId,
+                claimToken,
+                prompt,
+                marker,
+                phase: 'sending',
+                startedAt: new Date().toISOString(),
+            });
+
+            if (plan.submitKey === 'Enter') {
+                await this._dispatchCdpAction(win, { type: 'enter' });
+            } else {
+                await this._dispatchCdpAction(win, { type: 'click', x: plan.x, y: plan.y });
+            }
+        } else {
+            this._updateState(entry, { message: '检测到未完结发送记录，进入只读观测模式' });
+        }
+
+        const started = Date.now();
+        let lastHeartbeat = 0;
+        let lastAnswer = '';
+        let stableSince = 0;
+        const timeoutMs = Math.min(Math.max(Number(task.timeout_seconds || 180) * 1000, 30000), 10 * 60 * 1000);
+
+        while (entry.running && Date.now() - started < timeoutMs) {
+            if (!entry.win || entry.win.isDestroyed()) {
+                throw new Error('执行器窗口已关闭');
+            }
+            if (Date.now() - lastHeartbeat >= GATEWAY_HEARTBEAT_MS) {
+                lastHeartbeat = Date.now();
+                await postLocalJson(
+                    apiPort,
+                    `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/heartbeat`,
+                    token,
+                    { worker_id: entry.workerId, claim_token: claimToken },
+                    true
+                ).catch(() => null);
+            }
+            await sleepMs(POLL_INTERVAL_MS);
+            const inspected = await win.webContents.executeJavaScript(
+                `PageActions.inspect(${JSON.stringify(marker)}, ${JSON.stringify(host)}, false)`,
+                true
+            );
+            if (!inspected) continue;
+            if (inspected.status === 'blocked') {
+                win.show();
+                win.focus();
+                this._updateState(entry, { needsAttention: true, message: inspected.error || '等待人工处理' });
+                return;
+            }
+            if (inspected.status === 'answer' && inspected.text) {
+                const text = String(inspected.text);
+                if (text !== lastAnswer) {
+                    lastAnswer = text;
+                    stableSince = Date.now();
+                    this._updateState(entry, { message: `正在稳定采样回复 (${text.length} 字符)` });
+                    continue;
+                }
+                if (Date.now() - stableSince >= GATEWAY_STABLE_MS) {
+                    const comp = await postLocalJson(
+                        apiPort,
+                        `/api/ai-gateway/bridge/tasks/${encodeURIComponent(taskId)}/complete`,
+                        token,
+                        { worker_id: entry.workerId, claim_token: claimToken, result: text },
+                        true
+                    );
+                    this._writeJournal(entry.provider, {
+                        taskId,
+                        claimToken,
+                        prompt,
+                        marker,
+                        phase: 'done',
+                        completedAt: new Date().toISOString(),
+                    });
+                    this._updateState(entry, {
+                        activeTaskId: '',
+                        message: comp.status >= 200 && comp.status < 300 ? '已完成最近任务回传' : '回传冲突或租约过期',
+                    });
+                    return;
+                }
+            }
+        }
+        this._updateState(entry, { activeTaskId: '', message: '等待回复超时，已保留发送记录待核对' });
+    }
+
+    async _runLoop(entry) {
+        while (entry.running) {
+            try {
+                const apiPort = this.getApiPort();
+                if (!apiPort) {
+                    this._updateState(entry, { message: '等待本地服务端口就绪' });
+                    await sleepMs(GATEWAY_IDLE_POLL_MS);
+                    continue;
+                }
+                const token = await this._fetchToken(apiPort);
+                const claim = await postLocalJson(
+                    apiPort,
+                    '/api/ai-gateway/bridge/claim',
+                    token,
+                    { provider: entry.provider, worker_id: entry.workerId },
+                    true
+                );
+                const task = claim.status >= 200 && claim.status < 300 && claim.data ? claim.data.task : null;
+                if (!task) {
+                    if (!entry.needsAttention) {
+                        this._updateState(entry, { activeTaskId: '', message: '运行中，待领取任务' });
+                    }
+                    await sleepMs(GATEWAY_IDLE_POLL_MS);
+                    continue;
+                }
+                await this._executeTask(entry, apiPort, token, task);
+            } catch (err) {
+                this._updateState(entry, {
+                    activeTaskId: '',
+                    message: `执行异常: ${err && err.message ? err.message : String(err)}`,
+                });
+                await sleepMs(GATEWAY_IDLE_POLL_MS);
+            }
+        }
+        this._updateState(entry, { activeTaskId: '', message: entry.needsAttention ? entry.message : '已停止' });
+    }
+
+    async openLogin(provider) {
+        const entry = this._getOrInitEntry(provider);
+        const win = this._ensureWindow(entry, true);
+        await win.loadURL(entry.spec.url);
+        this._updateState(entry, { needsAttention: false, message: '已打开登录窗口' });
+        return { ok: true, status: this.getStatus() };
+    }
+
+    async startWorker(provider) {
+        const entry = this._getOrInitEntry(provider);
+        if (entry.running) {
+            return { ok: true, status: this.getStatus() };
+        }
+        entry.running = true;
+        this._updateState(entry, { needsAttention: false, message: '正在启动执行器' });
+        entry.loopPromise = this._runLoop(entry);
+        return { ok: true, status: this.getStatus() };
+    }
+
+    stopWorker(provider) {
+        const entry = this.workers.get(provider);
+        if (!entry) return { ok: true, status: this.getStatus() };
+        entry.running = false;
+        this._updateState(entry, { activeTaskId: '', message: '正在停止' });
+        return { ok: true, status: this.getStatus() };
+    }
+
+    getStatus() {
+        const items = Object.keys(GATEWAY_PLATFORMS).map((id) => {
+            const spec = GATEWAY_PLATFORMS[id];
+            const entry = this.workers.get(id);
+            return {
+                provider: id,
+                label: spec.label,
+                url: spec.url,
+                running: Boolean(entry && entry.running),
+                windowOpen: Boolean(entry && entry.win && !entry.win.isDestroyed()),
+                activeTaskId: entry ? entry.activeTaskId : '',
+                needsAttention: Boolean(entry && entry.needsAttention),
+                message: entry ? entry.message : '未启动',
+                updatedAt: entry ? entry.updatedAt : '',
+            };
+        });
+        return { ok: true, workers: items };
+    }
+
+    close() {
+        for (const entry of this.workers.values()) {
+            entry.running = false;
+            if (entry.win && !entry.win.isDestroyed()) {
+                entry.win.close();
+            }
+            entry.win = null;
+        }
+        return { ok: true };
+    }
+}
+
+function registerAiHelperIpc(ipcMain, { getProjectRoot, getApiPort, getUserDataDir, validateSender }) {
     const manager = new AiHelperWindowManager({ getProjectRoot, getApiPort });
+    const gatewayPool = new AiGatewayWorkerPool({ getProjectRoot, getApiPort, getUserDataDir });
 
     ipcMain.handle('aiHelper:open', async (event, payload) => {
         if (!validateSender(event.senderFrame)) return { ok: false, message: '未授权的调用来源' };
@@ -295,7 +746,34 @@ function registerAiHelperIpc(ipcMain, { getProjectRoot, getApiPort, validateSend
         return manager.close();
     });
 
-    return manager;
+    ipcMain.handle('aiGateway:openLogin', async (event, payload) => {
+        if (!validateSender(event.senderFrame)) return { ok: false, message: '未授权的调用来源' };
+        return gatewayPool.openLogin(String((payload && payload.provider) || ''));
+    });
+
+    ipcMain.handle('aiGateway:startWorker', async (event, payload) => {
+        if (!validateSender(event.senderFrame)) return { ok: false, message: '未授权的调用来源' };
+        return gatewayPool.startWorker(String((payload && payload.provider) || ''));
+    });
+
+    ipcMain.handle('aiGateway:stopWorker', (event, payload) => {
+        if (!validateSender(event.senderFrame)) return { ok: false, message: '未授权的调用来源' };
+        return gatewayPool.stopWorker(String((payload && payload.provider) || ''));
+    });
+
+    ipcMain.handle('aiGateway:status', (event) => {
+        if (!validateSender(event.senderFrame)) return { ok: false, workers: [] };
+        return gatewayPool.getStatus();
+    });
+
+    return {
+        close: () => {
+            manager.close();
+            gatewayPool.close();
+        },
+        manager,
+        gatewayPool,
+    };
 }
 
-module.exports = { AiHelperWindowManager, registerAiHelperIpc };
+module.exports = { AiHelperWindowManager, AiGatewayWorkerPool, registerAiHelperIpc };

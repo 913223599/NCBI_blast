@@ -318,6 +318,55 @@ export interface MigrationResult {
   errors: string[]
 }
 
+export interface GatewayProviderItem {
+  id: string
+  kind: 'http' | 'web' | 'local' | 'worker' | string
+  default_model?: string | null
+  base_url?: string | null
+  host?: string | null
+  url?: string | null
+}
+
+export interface GatewayWorkerState {
+  provider: string
+  label: string
+  url: string
+  running: boolean
+  windowOpen: boolean
+  activeTaskId: string
+  needsAttention: boolean
+  message: string
+  updatedAt: string
+}
+
+export interface GatewayRunStep {
+  id: string
+  agent_id: string
+  status: string
+  depends_on?: string[]
+  task_id?: string | null
+  error?: string | null
+  attempts?: Array<{ task_id?: string; status?: string; error?: string }>
+}
+
+export interface GatewayCollabRun {
+  run_id: string
+  status: string
+  run: {
+    id: string
+    status: string
+    objective: string
+    error?: string | null
+    output?: unknown
+    steps: GatewayRunStep[]
+    recovery?: {
+      requires_acknowledgement?: string[]
+      completed_steps_preserved?: string[]
+    } | null
+  }
+  parsed?: AiInboxItem['recognition'] | null
+}
+
 export interface OverviewResponse extends DetectionReportSnapshot {
   projects: ReportProjectListItem[]
   config: DetectionReportConfig

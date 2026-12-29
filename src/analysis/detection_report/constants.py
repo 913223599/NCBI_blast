@@ -54,7 +54,7 @@ PHOTO_KINDS: Dict[str, str] = {
     "other": "其他附图",
 }
 
-NO_HIT_RE = re.compile(r"no\s*hits?|未找到匹配|未匹配", re.I)
+NO_HIT_RE = re.compile(r"no\s*hits?|未找到匹配|未匹配|测序失败|处理中|sequencing\s*fail", re.I)
 CONTROL_NAME_RE = re.compile(r"空白|blank|negative|阴性", re.I)
 TASK_ID_RE = re.compile(r"QCHI-[a-f0-9]{24}")
 
@@ -109,8 +109,10 @@ def is_no_hit(row: Dict[str, Any]) -> bool:
 
 
 def group_id_from_sample(sample_id: str) -> str:
-    """从样本编号提取默认分组前缀（以 '-' 或 '－' 切分）。"""
+    """从样本编号提取默认分组前缀（以 '-' 或 '－' 切分；前导短横如 '-5' 保留完整值）。"""
     text = str(sample_id or "").strip()
+    if text.startswith(("-", "－")):
+        return text
     return re.split(r"[-－]", text, maxsplit=1)[0].strip() or text
 
 

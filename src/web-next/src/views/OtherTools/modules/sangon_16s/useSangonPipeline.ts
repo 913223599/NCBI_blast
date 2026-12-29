@@ -125,6 +125,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     sendingToReport.value = true
     errorMessage.value = ''
     try {
+      await flushOriginalCodesSave(true)
       const res = await postJson<{ project?: { project_id?: string } }>(
         '/api/other_tools/detection_report/import/from-sangon',
         {

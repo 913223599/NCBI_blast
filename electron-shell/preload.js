@@ -82,4 +82,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
         status: () => ipcRenderer.invoke('aiHelper:status'),
         close: () => ipcRenderer.invoke('aiHelper:close'),
     },
+
+    // ─── 统一 AI 网关多平台隔离执行器池 ────────────
+    aiGateway: {
+        openLogin: (payload) => ipcRenderer.invoke('aiGateway:openLogin', payload),
+        startWorker: (payload) => ipcRenderer.invoke('aiGateway:startWorker', payload),
+        stopWorker: (payload) => ipcRenderer.invoke('aiGateway:stopWorker', payload),
+        status: () => ipcRenderer.invoke('aiGateway:status'),
+    },
 });

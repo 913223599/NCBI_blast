@@ -60,59 +60,83 @@ function saveMeta(): void {
 </script>
 
 <template>
-  <div class="dr-panel">
-    <h4>1. 导入原始检测结果表</h4>
-    <div
-      class="dr-drop-zone"
-      @dragover.prevent
-      @drop.prevent="onTableDrop"
-      @click="tableInputRef?.click()"
-    >
-      <p style="margin: 0 0 6px; font-weight: 600">拖拽或点击上传测序结果表（.csv / .tsv / .xlsx / .xls）</p>
-      <p style="margin: 0; font-size: 12px">支持直接导入生工 16S 12 列 CSV（含「原始编号」列）；单文件上限 18MB。</p>
-      <input
-        ref="tableInputRef"
-        type="file"
-        accept=".csv,.tsv,.xlsx,.xls"
-        hidden
-        @change="onTableSelected"
-      />
-    </div>
-
-    <div v-if="sheetChoices.length > 0" class="dr-banner warn">
-      <div style="font-weight: 600; margin-bottom: 6px">检测到多个包含检测结果的工作表，请单选：</div>
-      <div class="dr-bar-left">
-        <button
-          v-for="s in sheetChoices"
-          :key="s.name"
-          type="button"
-          class="dr-btn"
-          :disabled="busy"
-          @click="pickSheet(s.name)"
-        >
-          {{ s.name }}（表头第 {{ s.header_row }} 行）
-        </button>
+  <div class="dr-root">
+    <section class="dr-panel" aria-labelledby="dr-import-heading">
+      <div class="dr-section-head">
+        <div>
+          <h4 id="dr-import-heading">1. 导入原始检测结果表</h4>
+          <p class="dr-section-sub">支持直接导入生工 16S 汇总 CSV（含「原始编号」列）或 Excel 报表，单文件上限 18MB。</p>
+        </div>
       </div>
-    </div>
 
-    <div v-if="snapshot.project" class="dr-bar-left" style="justify-content: space-between">
-      <span style="font-size: 12px; color: #475569">
-        当前文件：<strong>{{ snapshot.project.source_name }}</strong>
-        （共 {{ snapshot.project.rows.length }} 条记录
-        <template v-if="snapshot.project.source_sangon_order">
-          · 来源生工订单 {{ snapshot.project.source_sangon_order }}
-        </template>）
-      </span>
-      <div class="dr-bar-right">
-        <input ref="annInputRef" type="file" accept=".xlsx" hidden @change="onAnnSelected" />
-        <button type="button" class="dr-btn" :disabled="busy" @click="annInputRef?.click()">
-          回灌历史标注 Excel (.xlsx)
-        </button>
+      <div
+        class="dr-drop-zone"
+        role="button"
+        tabindex="0"
+        @dragover.prevent
+        @drop.prevent="onTableDrop"
+        @click="tableInputRef?.click()"
+        @keydown.enter.prevent="tableInputRef?.click()"
+        @keydown.space.prevent="tableInputRef?.click()"
+      >
+        <svg class="dr-drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="17 8 12 3 7 8" />
+          <line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+        <p class="dr-drop-title">拖拽或点击上传测序结果表（.csv / .tsv / .xlsx / .xls）</p>
+        <p class="dr-drop-desc">也可从「生工 16S 比对」订单结果页一键发送到此处</p>
+        <input
+          ref="tableInputRef"
+          type="file"
+          accept=".csv,.tsv,.xlsx,.xls"
+          hidden
+          @change="onTableSelected"
+        />
       </div>
-    </div>
 
-    <template v-if="metaDraft && snapshot.stats">
-      <h4 style="margin-top: 8px">2. 报告元信息与宿主设置</h4>
+      <div v-if="sheetChoices.length > 0" class="dr-banner warn">
+        <div style="font-weight: 600; margin-bottom: 8px">检测到多个包含检测结果的工作表，请选择一个导入：</div>
+        <div class="dr-bar-left">
+          <button
+            v-for="s in sheetChoices"
+            :key="s.name"
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy"
+            @click="pickSheet(s.name)"
+          >
+            {{ s.name }}（表头第 {{ s.header_row }} 行）
+          </button>
+        </div>
+      </div>
+
+      <div v-if="snapshot.project" class="dr-meta-strip">
+        <span>
+          当前文件：<strong>{{ snapshot.project.source_name }}</strong>
+          · 共 <strong>{{ snapshot.project.rows.length }}</strong> 条记录
+          <template v-if="snapshot.project.source_sangon_order">
+            · 来源生工订单 <code>{{ snapshot.project.source_sangon_order }}</code>
+          </template>
+        </span>
+        <div class="dr-bar-right">
+          <input ref="annInputRef" type="file" accept=".xlsx" hidden @change="onAnnSelected" />
+          <button type="button" class="dr-btn sm" :disabled="busy" @click="annInputRef?.click()">
+            回灌历史标注 Excel (.xlsx)
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="metaDraft && snapshot.stats" class="dr-panel" aria-labelledby="dr-meta-heading">
+      <div class="dr-section-head">
+        <div>
+          <h4 id="dr-meta-heading">2. 报告元信息与宿主设置</h4>
+          <p class="dr-section-sub">填写宿主物种与审核信息，签发正式确认稿前必须填写审核人。</p>
+        </div>
+        <button type="button" class="dr-btn primary" :disabled="busy" @click="saveMeta">保存元信息</button>
+      </div>
+
       <div
         v-if="snapshot.stats.pathogen.category.conflict"
         class="dr-banner error"
@@ -123,8 +147,8 @@ function saveMeta(): void {
         {{ snapshot.stats.pathogen.category.message }}
       </div>
 
-      <div class="dr-grid-2">
-        <div class="dr-field">
+      <div class="dr-grid-3">
+        <div class="dr-field" style="grid-column: span 2">
           <label for="dr-meta-title">报告标题</label>
           <input id="dr-meta-title" v-model="metaDraft.title" type="text" class="dr-input" />
         </div>
@@ -149,7 +173,7 @@ function saveMeta(): void {
         </div>
         <div class="dr-field">
           <label for="dr-meta-reviewer">审核人（签发确认稿必填）</label>
-          <input id="dr-meta-reviewer" v-model="metaDraft.reviewer" type="text" class="dr-input" />
+          <input id="dr-meta-reviewer" v-model="metaDraft.reviewer" type="text" class="dr-input" placeholder="请填写审核人姓名" />
         </div>
         <div class="dr-field">
           <label for="dr-meta-cdate">采样日期</label>
@@ -163,7 +187,7 @@ function saveMeta(): void {
           <label for="dr-meta-method">检测方法</label>
           <input id="dr-meta-method" v-model="metaDraft.method" type="text" class="dr-input" />
         </div>
-        <div class="dr-field">
+        <div class="dr-field" style="grid-column: span 2">
           <label for="dr-meta-db">比对数据库</label>
           <input id="dr-meta-db" v-model="metaDraft.database" type="text" class="dr-input" />
         </div>
@@ -172,6 +196,6 @@ function saveMeta(): void {
       <div class="dr-bar-right" style="justify-content: flex-end">
         <button type="button" class="dr-btn primary" :disabled="busy" @click="saveMeta">保存元信息</button>
       </div>
-    </template>
+    </section>
   </div>
 </template>

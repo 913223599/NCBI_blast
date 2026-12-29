@@ -22,7 +22,8 @@ def compute_flags(row: Dict[str, Any]) -> List[str]:
     flags: List[str] = []
     no_hit = is_no_hit(row)
     if no_hit:
-        if "测序失败" in str(row.get("species") or ""):
+        combined = f"{row.get('species') or ''} {row.get('latin') or ''}"
+        if "测序失败" in combined or re.search(r"sequencing\s*fail", combined, re.I):
             flags.append("测序失败")
         flags.append("未匹配")
         return flags

@@ -12,9 +12,12 @@ import {
   deleteProject,
   fetchAiPrompt,
   fetchAnimalKb,
+  fetchCollabRun,
+  fetchGatewayProviders,
   fetchInbox,
   fetchOverview,
   fetchProbeState,
+  gatewayGenerate,
   generateViaLlm,
   loadDemo,
   loadProject,
@@ -22,10 +25,12 @@ import {
   pairBridge,
   parseAiReply,
   previewHtmlUrl,
+  resumeCollabRun,
   saveAnimalKbRecord,
   saveConfig,
   saveProject,
   saveReportEdits,
+  startCollabReview,
   startProbe,
   updatePhotoMeta,
   uploadAnnotations,
@@ -42,6 +47,9 @@ import type {
   AnimalKbState,
   DetectionReportConfig,
   DetectionReportSnapshot,
+  GatewayCollabRun,
+  GatewayProviderItem,
+  GatewayWorkerState,
   MigrationResult,
   ReportProject,
   ReportProjectListItem,
@@ -85,8 +93,13 @@ export function useDetectionReport() {
   const probeState = ref<AiProbeState | null>(null)
   const animalKb = ref<AnimalKbState>({ records: [], memories: [], categories: [], hosts: [], tags: [] })
   const migrationResult = ref<MigrationResult | null>(null)
+  const gatewayProviders = ref<GatewayProviderItem[]>([])
+  const workerStates = ref<GatewayWorkerState[]>([])
+  const collabRun = ref<GatewayCollabRun | null>(null)
+  const collabBusy = ref(false)
 
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let collabTimer: ReturnType<typeof setInterval> | null = null
 
   function clearNotice(): void {
     errorMessage.value = ''
@@ -133,6 +146,7 @@ export function useDetectionReport() {
       if (data.project) {
         await refreshAuxData(data.project.project_id)
       }
+      await refreshGatewayStatus()
     } catch (err) {
       setError(err)
     } finally {
@@ -576,17 +590,183 @@ export function useDetectionReport() {
     }
   }
 
-  onUnmounted(stopInboxPolling)
+  function stopCollabPolling(): void {
+    if (collabTimer) {
+      clearInterval(collabTimer)
+      collabTimer = null
+    }
+  }
+
+  async function refreshGatewayStatus(): Promise<void> {
+    try {
+      gatewayProviders.value = await fetchGatewayProviders()
+    } catch (err) {
+      logger.debug('刷新 AI 网关通道失败', err)
+    }
+    if (window.electronAPI?.aiGateway) {
+      try {
+        const res = await window.electronAPI.aiGateway.status()
+        if (res.ok) workerStates.value = res.workers
+      } catch (err) {
+        logger.debug('读取桌面端 AI 执行器状态失败', err)
+      }
+    }
+  }
+
+  async function handleGatewayOpenLogin(provider: string): Promise<void> {
+    if (!window.electronAPI?.aiGateway) {
+      setError(new Error('内置网页执行器登录窗口仅在 Electron 桌面端可用'))
+      return
+    }
+    try {
+      await window.electronAPI.aiGateway.openLogin({ provider })
+      await refreshGatewayStatus()
+      setInfo(`已打开 ${provider} 独立登录窗口`)
+    } catch (err) {
+      setError(err)
+    }
+  }
+
+  async function handleGatewayToggleWorker(provider: string, running: boolean): Promise<void> {
+    if (!window.electronAPI?.aiGateway) {
+      setError(new Error('内置网页执行器仅在 Electron 桌面端可用'))
+      return
+    }
+    try {
+      if (running) {
+        await window.electronAPI.aiGateway.stopWorker({ provider })
+        setInfo(`已停止 ${provider} 执行器`)
+      } else {
+        await window.electronAPI.aiGateway.startWorker({ provider })
+        setInfo(`已启动 ${provider} 执行器`)
+      }
+      await refreshGatewayStatus()
+    } catch (err) {
+      setError(err)
+    }
+  }
+
+  async function handleGatewayGenerate(provider: string): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await gatewayGenerate({ project_id: pid, provider })
+      if (res.parsed && snapshot.value.project) {
+        snapshot.value.project.knowledge = {
+          ...snapshot.value.project.knowledge,
+          ...res.parsed.content,
+          source_mode: 'ai_gateway',
+          origin: `统一网关 (${provider})`,
+          approved: false,
+          basis: '',
+        }
+        setInfo(`已通过 ${provider} 生成草稿，请审校确认`)
+      } else if (res.task.status === 'failed') {
+        setError(new Error(res.task.error || '网关任务执行失败'))
+      } else {
+        setInfo(`网关任务状态：${res.task.status}（任务 ID: ${res.task.id.slice(0, 8)}）`)
+      }
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  function startCollabPolling(runId: string): void {
+    stopCollabPolling()
+    collabTimer = setInterval(() => {
+      void fetchCollabRun(runId)
+        .then((latest) => {
+          collabRun.value = latest
+          if (['succeeded', 'failed', 'cancelled'].includes(latest.status)) {
+            stopCollabPolling()
+            collabBusy.value = false
+            if (latest.status === 'succeeded') {
+              setInfo('多模型协同撰写与审校已完成，可一键填入草稿')
+            }
+          }
+        })
+        .catch(() => { /* 忽略轮询瞬时错误 */ })
+    }, 2000)
+  }
+
+  async function handleStartCollabReview(draftProvider: string, reviewProvider: string): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid) return
+    collabBusy.value = true
+    clearNotice()
+    try {
+      const run = await startCollabReview({
+        project_id: pid,
+        draft_provider: draftProvider,
+        review_provider: reviewProvider,
+      })
+      collabRun.value = run
+      setInfo(`已启动协同审校任务（${run.run_id.slice(0, 8)}）`)
+      if (!['succeeded', 'failed', 'cancelled'].includes(run.status)) {
+        startCollabPolling(run.run_id)
+      } else {
+        collabBusy.value = false
+      }
+    } catch (err) {
+      collabBusy.value = false
+      setError(err)
+    }
+  }
+
+  async function handleResumeCollabRun(acknowledgeUncertain: boolean): Promise<void> {
+    const runId = collabRun.value?.run_id
+    if (!runId) return
+    collabBusy.value = true
+    clearNotice()
+    try {
+      const run = await resumeCollabRun(runId, acknowledgeUncertain)
+      collabRun.value = run
+      setInfo('已从断点恢复协同审校任务')
+      startCollabPolling(run.run_id)
+    } catch (err) {
+      collabBusy.value = false
+      setError(err)
+    }
+  }
+
+  function handleApplyCollabDraft(): void {
+    const parsed = collabRun.value?.parsed
+    if (!parsed || !snapshot.value.project) return
+    snapshot.value.project.knowledge = {
+      ...snapshot.value.project.knowledge,
+      ...parsed.content,
+      source_mode: 'ai_gateway_collab',
+      origin: '多模型协同审校 DAG',
+      approved: false,
+      basis: '',
+    }
+    setInfo(
+      parsed.complete
+        ? '已将协同审校定稿填入知识段落，请复核并锁定版本'
+        : `已填入协同审校结果，存在提示：${parsed.warnings.join('；')}`
+    )
+  }
+
+  onUnmounted(() => {
+    stopInboxPolling()
+    stopCollabPolling()
+  })
 
   return {
     activeStep, busy, message, errorMessage, snapshot, projects, config,
     tags, categories, photoKinds, providers, storageRoot, pendingFile, sheetChoices,
     aiChannel, promptText, inboxItems, pairingCode, probeState, animalKb,
-    migrationResult, previewUrl,
-    refreshOverview, refreshAuxData, handleLoadDemo, handleSelectProject,
+    migrationResult, previewUrl, gatewayProviders, workerStates, collabRun, collabBusy,
+    refreshOverview, refreshAuxData, refreshGatewayStatus, handleLoadDemo, handleSelectProject,
     handleSaveProject, handleDeleteProject, handleImportFile, handleImportAnnotations,
     handleApplyGroups, handleUploadPhoto, handleUpdatePhoto, handleDeletePhoto,
     handleSaveConfig, handleMigrateLegacy, handleRefreshPrompt, handleLlmGenerate,
+    handleGatewayGenerate, handleGatewayOpenLogin, handleGatewayToggleWorker,
+    handleStartCollabReview, handleResumeCollabRun, handleApplyCollabDraft,
     handleParseManualReply, handleApproveKnowledge, handlePairBridge,
     handleElectronRunTask, handleElectronProbe, handleUseInboxReply,
     handleSaveKbRecord, handleArchiveKbRecord, handleSaveSummaryManual,

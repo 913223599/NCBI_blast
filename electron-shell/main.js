@@ -1137,6 +1137,7 @@ ipcMain.handle('app:confirmClose', (event, shouldClose) => {
 const aiHelperManager = registerAiHelperIpc(ipcMain, {
     getProjectRoot: () => PROJECT_ROOT,
     getApiPort: () => API_PORT,
+    getUserDataDir: () => (app && typeof app.getPath === 'function' ? app.getPath('userData') : path.join(PROJECT_ROOT, 'data')),
     validateSender,
 });
 

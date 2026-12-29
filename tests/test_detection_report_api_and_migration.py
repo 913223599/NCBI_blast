@@ -235,6 +235,38 @@ def test_sangon_bridge_and_delete_last6_verification(tmp_path) -> None:
     assert store.list_projects() == []
 
 
+def test_sangon_bridge_reads_blast_subdir_and_sequencing_failed_rows(tmp_path) -> None:
+    from src.analysis.detection_report.project_store import ProjectStore
+    from src.analysis.detection_report.sangon_bridge import import_from_sangon_order
+
+    order_dir = tmp_path / "20261224_2140642333"
+    blast_dir = order_dir / "BLAST结果"
+    blast_dir.mkdir(parents=True)
+    csv_path = blast_dir / "16S鉴定结果.csv"
+    rows = [
+        "原始编号,查询序列,鉴定物种(中文翻译),鉴定概率分布(中文翻译),原始鉴定物种(拉丁文),原始鉴定概率分布(拉丁文),分类/菌株信息,基因/序列库,相似度 (Identity),E值,访问号,详细标题",
+        ",-1,地衣芽孢杆菌,地衣芽孢杆菌(100%),Bacillus licheniformis,Bacillus licheniformis(100%),Bacillus,16S,99.50%,0.00E+00,NR_1,t1",
+        ",-2,皮特不动杆菌,皮特不动杆菌(100%),Acinetobacter pittii,Acinetobacter pittii(100%),Acinetobacter,16S,99.20%,0.00E+00,NR_2,t2",
+        ",-3,粪肠球菌,粪肠球菌(100%),Enterococcus faecium,Enterococcus faecium(100%),Enterococcus,16S,99.10%,0.00E+00,NR_3,t3",
+        ",-4,乳酸乳球菌,乳酸乳球菌(100%),Lactococcus lactis,Lactococcus lactis(100%),Lactococcus,16S,99.30%,0.00E+00,NR_4,t4",
+        ",-5,测序失败 浓度低,-,测序失败,-,,,-,-,-,",
+        ",-6,肺炎克雷伯菌,肺炎克雷伯菌(100%),Klebsiella pneumoniae,Klebsiella pneumoniae(100%),Klebsiella,16S,99.60%,0.00E+00,NR_6,t6",
+        ",-7,测序失败 已测序2次，建议重新送样 重新反应,-,测序失败,-,,,-,-,-,",
+        ",-8,测序失败 浓度低,-,测序失败,-,,,-,-,-,",
+    ]
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8-sig")
+
+    store = ProjectStore(tmp_path / "storage")
+    project = import_from_sangon_order(order_dir, store=store)
+    assert project["source_sangon_order"] == "20261224_2140642333"
+    assert len(project["rows"]) == 8
+    failed_rows = [r for r in project["rows"] if r["id"] in ("-5", "-7", "-8")]
+    assert len(failed_rows) == 3
+    for fr in failed_rows:
+        assert fr["identity"] is None
+        assert fr["flags"] == ["测序失败", "未匹配"]
+
+
 def test_detection_report_routes_overview_and_demo(tmp_path) -> None:
     from src.backend.routes.other_tools_modules import detection_report_routes as routes
 

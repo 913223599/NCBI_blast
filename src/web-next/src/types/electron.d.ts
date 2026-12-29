@@ -66,6 +66,26 @@ export interface ElectronAPI {
     status: () => Promise<{ open: boolean; platformId?: string; busy: boolean; message: string }>
     close: () => Promise<{ ok: boolean }>
   }
+  /** 统一 AI 网关多平台隔离执行器池 */
+  aiGateway?: {
+    openLogin: (payload: { provider: string }) => Promise<{ ok: boolean; message?: string }>
+    startWorker: (payload: { provider: string }) => Promise<{ ok: boolean; message?: string }>
+    stopWorker: (payload: { provider: string }) => Promise<{ ok: boolean; message?: string }>
+    status: () => Promise<{
+      ok: boolean
+      workers: Array<{
+        provider: string
+        label: string
+        url: string
+        running: boolean
+        windowOpen: boolean
+        activeTaskId: string
+        needsAttention: boolean
+        message: string
+        updatedAt: string
+      }>
+    }>
+  }
 }
 
 declare global {

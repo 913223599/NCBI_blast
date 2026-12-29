@@ -141,6 +141,12 @@ def _reset_all_interrupted_task_dbs() -> None:
     except Exception as exc:
         logger.debug("关闭时重置 PhyloArchiveStore 失败: %s", exc)
 
+    try:
+        from .services.ai_gateway_service import get_ai_gateway_service
+        get_ai_gateway_service().recover_interrupted()
+    except Exception as exc:
+        logger.debug("关闭时重置 AI 网关中断任务失败: %s", exc)
+
 
 def _clear_biobank_browser_sessions_safely(stage: str) -> None:
     """在应用启动或退出阶段安全清理腾讯文档直连浏览器会话与认证缓存。"""
@@ -261,6 +267,12 @@ async def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Tas
     except Exception as exc:
         logger.error(f"CloudDB 同步调度器启动失败: {exc}")
 
+    try:
+        from .services.ai_gateway_service import get_ai_gateway_service
+        await get_ai_gateway_service().start()
+    except Exception as exc:
+        logger.error(f"统一 AI 网关调度器启动失败: {exc}")
+
 
 def _init_lan_and_wsl(app: FastAPI) -> None:
     try:
@@ -354,6 +366,12 @@ async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
         cloud_scheduler.stop(timeout_sec=3.0)
     except Exception as exc:
         logger.debug("停止 CloudDB 同步调度器失败: %s", exc)
+
+    try:
+        from .services.ai_gateway_service import get_ai_gateway_service
+        await get_ai_gateway_service().stop()
+    except Exception as exc:
+        logger.debug("停止统一 AI 网关调度器失败: %s", exc)
 
     _clear_biobank_browser_sessions_safely("shutdown")
 
@@ -638,7 +656,7 @@ app.include_router(taxonomy.router)
 app.include_router(core.router)
 
 # 注册基因组拼接与数据库管理路由
-from .routes import assembly, database, annotation, phage_discovery, phage_structure, pan_genomics, sanger_trace, diversity, other_tools  # noqa: E402
+from .routes import assembly, database, annotation, phage_discovery, phage_structure, pan_genomics, sanger_trace, diversity, other_tools, ai_gateway  # noqa: E402
 app.include_router(assembly.router, prefix="/api")
 app.include_router(database.router, prefix="/api")
 app.include_router(annotation.router, prefix="/api")
@@ -648,6 +666,7 @@ app.include_router(pan_genomics.router, prefix="/api")
 app.include_router(sanger_trace.router)
 app.include_router(diversity.router, prefix="/api")
 app.include_router(other_tools.router, prefix="/api")
+app.include_router(ai_gateway.router)
 
 # 静默吸收外部第三方工具 (如 QingchiAI / 外部插件) 的轮询探测，消除控制台刷屏
 @app.api_route("/api/ai/bridge/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])

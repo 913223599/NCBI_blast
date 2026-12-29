@@ -114,7 +114,7 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
       <button
         v-if="currentProject"
         type="button"
-        class="dr-btn danger"
+        class="dr-btn danger-outline"
         :disabled="busy"
         @click="openDelete"
       >
@@ -127,62 +127,70 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
       <button type="button" class="dr-btn" :disabled="busy" @click="openSettings">报告抬头与设置</button>
     </div>
 
-    <dialog ref="settingsDialogRef" class="dr-dialog">
-      <h4>报告抬头与默认配置</h4>
-      <div class="dr-grid-2" style="margin-top: 12px">
-        <div class="dr-field">
-          <label for="dr-cfg-header">页眉机构名称</label>
-          <input id="dr-cfg-header" v-model="cfgForm.org_header" type="text" class="dr-input" />
-        </div>
-        <div class="dr-field">
-          <label for="dr-cfg-footer">页脚版权声明</label>
-          <input id="dr-cfg-footer" v-model="cfgForm.footer_copyright" type="text" class="dr-input" />
-        </div>
-        <div class="dr-field">
-          <label for="dr-cfg-method">默认检测方法</label>
-          <input id="dr-cfg-method" v-model="cfgForm.default_method" type="text" class="dr-input" />
-        </div>
-        <div class="dr-field">
-          <label for="dr-cfg-db">默认比对数据库</label>
-          <input id="dr-cfg-db" v-model="cfgForm.default_database" type="text" class="dr-input" />
-        </div>
-        <div class="dr-field">
-          <label for="dr-cfg-model">LLM 模型名（可选）</label>
-          <input id="dr-cfg-model" v-model="cfgForm.llm_model" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
-        </div>
-        <div class="dr-field">
-          <label for="dr-cfg-base">LLM Base URL（可选）</label>
-          <input id="dr-cfg-base" v-model="cfgForm.llm_base_url" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
+    <dialog ref="settingsDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-settings-title">
+      <div class="dr-dialog-header">
+        <h4 id="dr-settings-title">报告抬头与默认配置</h4>
+      </div>
+      <div class="dr-dialog-body">
+        <div class="dr-grid-2">
+          <div class="dr-field">
+            <label for="dr-cfg-header">页眉机构名称</label>
+            <input id="dr-cfg-header" v-model="cfgForm.org_header" type="text" class="dr-input" />
+          </div>
+          <div class="dr-field">
+            <label for="dr-cfg-footer">页脚版权声明</label>
+            <input id="dr-cfg-footer" v-model="cfgForm.footer_copyright" type="text" class="dr-input" />
+          </div>
+          <div class="dr-field">
+            <label for="dr-cfg-method">默认检测方法</label>
+            <input id="dr-cfg-method" v-model="cfgForm.default_method" type="text" class="dr-input" />
+          </div>
+          <div class="dr-field">
+            <label for="dr-cfg-db">默认比对数据库</label>
+            <input id="dr-cfg-db" v-model="cfgForm.default_database" type="text" class="dr-input" />
+          </div>
+          <div class="dr-field">
+            <label for="dr-cfg-model">LLM 模型名（可选）</label>
+            <input id="dr-cfg-model" v-model="cfgForm.llm_model" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
+          </div>
+          <div class="dr-field">
+            <label for="dr-cfg-base">LLM Base URL（可选）</label>
+            <input id="dr-cfg-base" v-model="cfgForm.llm_base_url" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
+          </div>
         </div>
       </div>
-      <div class="dr-bar-right" style="margin-top: 16px; justify-content: flex-end">
+      <div class="dr-dialog-footer">
         <button type="button" class="dr-btn" @click="settingsDialogRef && safeCloseDialog(settingsDialogRef)">取消</button>
         <button type="button" class="dr-btn primary" @click="submitSettings">保存设置</button>
       </div>
     </dialog>
 
-    <dialog ref="migrateDialogRef" class="dr-dialog">
-      <h4>从旧独立目录迁移数据（只读）</h4>
-      <p style="font-size: 12px; color: #475569; margin: 8px 0 12px">
-        仅只读复制旧项目（自动将内联附图转为独立文件）、合并本地宿主标注记忆并同步原始文献核对副本至本地用户数据目录，不会修改或删除源目录。
-      </p>
-      <div class="dr-bar-left">
-        <input
-          v-model="legacyDir"
-          type="text"
-          class="dr-input"
-          style="flex: 1"
-          placeholder="请输入或选择旧报告工具根目录"
-          @keydown="handleEnter($event, submitMigrate)"
-        />
-        <button type="button" class="dr-btn" @click="pickLegacyDir">浏览...</button>
+    <dialog ref="migrateDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-migrate-title">
+      <div class="dr-dialog-header">
+        <h4 id="dr-migrate-title">从旧独立目录迁移数据（只读）</h4>
       </div>
-      <div v-if="migrationResult" class="dr-banner ok" style="margin-top: 12px">
-        已迁移项目 {{ migrationResult.projects_migrated }} 个、外置附图 {{ migrationResult.photos_externalized }} 张、
-        合并病原记录 {{ migrationResult.records_merged }} 条、宿主记忆 {{ migrationResult.memories_merged }} 条、
-        文献副本 {{ migrationResult.evidence_docs_copied }} 份（跳过已存在 {{ migrationResult.skipped_existing }} 个）。
+      <div class="dr-dialog-body">
+        <p style="font-size: 12.5px; color: #475569; margin: 0 0 12px; line-height: 1.55">
+          仅只读复制旧项目（自动将内联附图转为独立文件）、合并本地宿主标注记忆并同步原始文献核对副本至本地用户数据目录，不会修改或删除源目录。
+        </p>
+        <div class="dr-bar-left" style="flex-wrap: nowrap">
+          <input
+            v-model="legacyDir"
+            type="text"
+            class="dr-input"
+            style="flex: 1"
+            placeholder="请输入或选择旧报告工具根目录"
+            @keydown="handleEnter($event, submitMigrate)"
+          />
+          <button type="button" class="dr-btn" @click="pickLegacyDir">浏览...</button>
+        </div>
+        <div v-if="migrationResult" class="dr-banner ok" style="margin-top: 12px">
+          已迁移项目 {{ migrationResult.projects_migrated }} 个、外置附图 {{ migrationResult.photos_externalized }} 张、
+          合并病原记录 {{ migrationResult.records_merged }} 条、宿主记忆 {{ migrationResult.memories_merged }} 条、
+          文献副本 {{ migrationResult.evidence_docs_copied }} 份（跳过已存在 {{ migrationResult.skipped_existing }} 个）。
+        </div>
       </div>
-      <div class="dr-bar-right" style="margin-top: 16px; justify-content: flex-end">
+      <div class="dr-dialog-footer">
         <button type="button" class="dr-btn" @click="migrateDialogRef && safeCloseDialog(migrateDialogRef)">关闭</button>
         <button type="button" class="dr-btn primary" :disabled="busy || !legacyDir.trim()" @click="submitMigrate">
           开始迁移
@@ -190,21 +198,27 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
       </div>
     </dialog>
 
-    <dialog ref="deleteDialogRef" class="dr-dialog">
-      <h4>确认彻底删除当前项目</h4>
-      <p v-if="currentProject" style="font-size: 13px; color: #475569; margin: 8px 0 12px">
-        项目「{{ currentProject.meta.title }}」编号末 6 位为
-        <strong>{{ currentProject.project_id.slice(-6) }}</strong>。请输入该 6 位字符确认删除：
-      </p>
-      <input
-        v-model="deleteSuffix"
-        type="text"
-        class="dr-input"
-        style="width: 100%"
-        placeholder="输入项目编号末 6 位"
-        @keydown="handleEnter($event, submitDelete)"
-      />
-      <div class="dr-bar-right" style="margin-top: 16px; justify-content: flex-end">
+    <dialog ref="deleteDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-delete-title">
+      <div class="dr-dialog-header">
+        <h4 id="dr-delete-title">确认彻底删除当前项目</h4>
+      </div>
+      <div class="dr-dialog-body">
+        <p v-if="currentProject" style="font-size: 13px; color: #475569; margin: 0 0 12px; line-height: 1.55">
+          项目「{{ currentProject.meta.title }}」编号末 6 位为
+          <strong>{{ currentProject.project_id.slice(-6) }}</strong>。请输入该 6 位字符确认删除：
+        </p>
+        <input
+          v-model="deleteSuffix"
+          type="text"
+          class="dr-input"
+          placeholder="输入项目编号末 6 位"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          @keydown="handleEnter($event, submitDelete)"
+        />
+      </div>
+      <div class="dr-dialog-footer">
         <button type="button" class="dr-btn" @click="deleteDialogRef && safeCloseDialog(deleteDialogRef)">取消</button>
         <button
           type="button"

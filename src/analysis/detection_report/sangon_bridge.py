@@ -22,8 +22,11 @@ def import_from_sangon_order(
     if not target_dir.is_dir():
         raise ValueError("指定的生工 16S 订单目录不存在")
 
+    blast_dir = target_dir / "BLAST结果"
     csv_candidates = [
+        blast_dir / "16S鉴定结果.csv",
         target_dir / "16S鉴定结果.csv",
+        *(sorted(blast_dir.glob("*鉴定结果*.csv")) if blast_dir.is_dir() else []),
         *sorted(target_dir.glob("*鉴定结果*.csv")),
     ]
     csv_path = next((p for p in csv_candidates if p.is_file()), None)

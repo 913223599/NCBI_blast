@@ -2,7 +2,10 @@
 """检测报告流水线薄路由（/api/other_tools/detection_report/*）。"""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -32,6 +35,7 @@ from src.analysis.detection_report.paths import (
     load_report_config,
     save_report_config,
 )
+from src.backend.services.ai_gateway_service import get_ai_gateway_service
 from src.backend.services.other_tools.detection_report_schemas import (
     DetectionReportAiCustomProviderRequest,
     DetectionReportAiLlmRequest,
@@ -43,10 +47,13 @@ from src.backend.services.other_tools.detection_report_schemas import (
     DetectionReportAnimalKnowledgeSaveRequest,
     DetectionReportAnimalMemoryUpdateRequest,
     DetectionReportApproveKnowledgeRequest,
+    DetectionReportCollabRequest,
+    DetectionReportCollabResumeRequest,
     DetectionReportConfigRequest,
     DetectionReportDeleteRequest,
     DetectionReportEditsRequest,
     DetectionReportFromSangonRequest,
+    DetectionReportGatewayGenerateRequest,
     DetectionReportGroupPlanRequest,
     DetectionReportLegacyMigrateRequest,
     DetectionReportLoadRequest,
@@ -54,6 +61,16 @@ from src.backend.services.other_tools.detection_report_schemas import (
     DetectionReportSaveRequest,
 )
 from src.backend.services.other_tools.sangon_settings import get_sangon_root
+from src.core.ai_gateway import (
+    TERMINAL_STATUSES,
+    AgentSpec,
+    GatewayConflictError,
+    GatewayNotFoundError,
+    ResumeSpec,
+    RunSpec,
+    StepSpec,
+    TaskCreate,
+)
 
 logger = logging.getLogger("api.detection_report")
 detection_report_router = APIRouter(prefix="/detection_report", tags=["detection_report"])
@@ -214,8 +231,13 @@ async def import_from_sangon(req: DetectionReportFromSangonRequest) -> Dict[str,
         if req.order_dir:
             target_dir = Path(req.order_dir)
         elif req.order_name:
-            base = Path(req.sangon_root) if req.sangon_root else get_sangon_root()
-            target_dir = base / req.order_name
+            clean_name = req.order_name.strip()
+            if not clean_name or any(sep in clean_name for sep in ("/", "\\", "..")):
+                raise ValueError(f"非法的订单目录名: {req.order_name}")
+            base = (Path(req.sangon_root) if req.sangon_root else get_sangon_root()).resolve()
+            target_dir = (base / clean_name).resolve()
+            if target_dir.parent != base:
+                raise ValueError(f"非法的订单目录路径: {req.order_name}")
         else:
             raise ValueError("请指定生工 16S 订单名称或目录")
         store = _store()
@@ -440,6 +462,135 @@ async def create_ai_task(req: DetectionReportAiTaskRequest) -> Dict[str, Any]:
         )
     except ValueError as exc:
         raise _http_err(exc) from exc
+
+
+@detection_report_router.post("/ai/gateway-generate")
+async def gateway_generate(req: DetectionReportGatewayGenerateRequest) -> Dict[str, Any]:
+    try:
+        svc = get_ai_gateway_service()
+        if not svc.providers.is_known(req.provider):
+            raise ValueError(f"未识别的 AI 网关通道: {req.provider}")
+        store = _store()
+        current = store.load(req.project_id)
+        prompt = PS.build_ai_prompt(current)
+        task = svc.store.create(
+            TaskCreate(
+                provider=req.provider,
+                prompt=prompt,
+                model=req.model,
+                timeout_seconds=req.timeout_seconds,
+            )
+        )
+        svc.scheduler.notify()
+        wait_limit = min(max(float(req.timeout_seconds), 0.0), 55.0)
+        deadline = time.monotonic() + wait_limit
+        while task["status"] not in TERMINAL_STATUSES and time.monotonic() < deadline:
+            await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            svc.store.expire()
+            latest = svc.store.get(task["id"])
+            if latest is not None:
+                task = latest
+        parsed: Optional[Dict[str, Any]] = None
+        if task.get("status") == "succeeded" and task.get("result"):
+            try:
+                parsed = AB.recognize(str(task["result"]), expected_contract=KC.contract(), task_id=task["id"])
+            except ValueError as parse_exc:
+                logger.warning("网关回复解析失败: %s", parse_exc)
+        return {"ok": task.get("status") in ("succeeded", "queued", "running"), "task": task, "parsed": parsed}
+    except ValueError as exc:
+        raise _http_err(exc) from exc
+
+
+@detection_report_router.post("/ai/collaborative-review")
+async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[str, Any]:
+    try:
+        svc = get_ai_gateway_service()
+        if not svc.providers.is_known(req.draft_provider):
+            raise ValueError(f"未识别的起草通道: {req.draft_provider}")
+        if not svc.providers.is_known(req.review_provider):
+            raise ValueError(f"未识别的审校通道: {req.review_provider}")
+        store = _store()
+        current = store.load(req.project_id)
+        prompt = PS.build_ai_prompt(current)
+        svc.orchestrator.save_agent(
+            "dr_drafter",
+            AgentSpec(
+                name="16S 报告起草员",
+                provider=req.draft_provider,
+                model=req.draft_model,
+                instructions="根据提供的 16S 检测项目数据与模板要求，撰写完整的三节九段中文病原学解读与参考资料初稿，严格遵循模板标记格式输出。",
+                output_format="text",
+            ),
+        )
+        svc.orchestrator.save_agent(
+            "dr_reviewer",
+            AgentSpec(
+                name="16S 报告审校员",
+                provider=req.review_provider,
+                model=req.review_model,
+                instructions="复核上游起草的三节九段解读初稿，核查病原学事实严谨性、物种中文学名一致性、表述克制性与分段标记完整性，直接输出修订后的完整定稿。",
+                output_format="text",
+            ),
+        )
+        run = svc.orchestrator.create_run(
+            RunSpec(
+                objective=f"16S 检测报告协同撰写与审校 ({current['project_id']})",
+                context=prompt,
+                timeout_seconds=req.timeout_seconds,
+                steps=[
+                    StepSpec(id="draft", agent_id="dr_drafter", task="请根据上下文提示词生成完整初稿。"),
+                    StepSpec(
+                        id="review",
+                        agent_id="dr_reviewer",
+                        task="请审校并修订上游初稿，确保分段标记完整且严谨准确，输出最终文本。",
+                        depends_on=["draft"],
+                    ),
+                ],
+                final_step="review",
+            )
+        )
+        svc.scheduler.notify()
+        return {"run_id": run["id"], "status": run["status"], "run": run}
+    except GatewayConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    except ValueError as exc:
+        raise _http_err(exc) from exc
+
+
+@detection_report_router.get("/ai/collaborative-review/{run_id}")
+async def get_collaborative_review(run_id: str) -> Dict[str, Any]:
+    try:
+        run = get_ai_gateway_service().orchestrator.get_run(run_id)
+    except GatewayNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    parsed: Optional[Dict[str, Any]] = None
+    output = run.get("output")
+    if run.get("status") == "succeeded" and output:
+        raw_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+        try:
+            parsed = AB.recognize(raw_text, expected_contract=KC.contract(), task_id=run_id)
+        except ValueError as exc:
+            logger.debug("协同审校输出未按三节九段解析: %s", exc)
+    return {"run_id": run["id"], "status": run["status"], "run": run, "parsed": parsed}
+
+
+@detection_report_router.post("/ai/collaborative-review/{run_id}/resume")
+async def resume_collaborative_review(run_id: str, req: DetectionReportCollabResumeRequest) -> Dict[str, Any]:
+    svc = get_ai_gateway_service()
+    try:
+        run = svc.orchestrator.resume(
+            run_id,
+            ResumeSpec(
+                acknowledge_uncertain=req.acknowledge_uncertain,
+                idempotency_key=req.idempotency_key or f"resume-{run_id}-{int(time.time() * 1000)}",
+            ),
+        )
+    except GatewayNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GatewayConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    svc.scheduler.notify()
+    return {"run_id": run["id"], "status": run["status"], "run": run}
 
 
 @detection_report_router.post("/ai/approve-knowledge")

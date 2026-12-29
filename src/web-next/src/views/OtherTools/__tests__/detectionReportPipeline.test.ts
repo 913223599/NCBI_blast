@@ -243,4 +243,51 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(payload.source_review?.items?.[0]).toEqual({ source: true, supports: true })
     wrapper.unmount()
   })
+
+  it('renders unified AI gateway collaborative review panel and requires ack before uncertain resume', async () => {
+    const snap = makeSnapshot()
+    const wrapper = mount(StepAiKnowledgeReview, {
+      props: {
+        snapshot: snap,
+        providers: [{ id: 'deepseek', name: 'DeepSeek', url: 'https://chat.deepseek.com/' }],
+        aiChannel: 'llm_api',
+        busy: false,
+        inboxItems: [],
+        pairingCode: '',
+        probeState: null,
+        promptText: '',
+        animalKb: { records: [], memories: [], categories: ['淡水水产'], hosts: ['鳜鱼'], tags: ['重点关注'] },
+        gatewayProviders: [
+          { id: 'http_default', kind: 'http' },
+          { id: 'web_deepseek', kind: 'web' },
+        ],
+        collabRun: {
+          run_id: '12345678-abcd-ef00',
+          status: 'failed',
+          run: {
+            id: '12345678-abcd-ef00',
+            status: 'failed',
+            objective: '16S 协同审校',
+            steps: [
+              { id: 'draft', agent_id: 'dr_drafter', status: 'succeeded' },
+              { id: 'review', agent_id: 'dr_reviewer', status: 'failed', error: 'execution_uncertain' },
+            ],
+            recovery: {
+              requires_acknowledgement: ['review'],
+              completed_steps_preserved: ['draft'],
+            },
+          },
+          parsed: null,
+        },
+      },
+    })
+    expect(wrapper.find('[data-testid="gateway-collab-panel"]').exists()).toBe(true)
+    const resumeBtn = wrapper.find('[data-testid="resume-collab-btn"]')
+    expect((resumeBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.find('[data-testid="collab-ack-checkbox"]').setValue(true)
+    expect((resumeBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await resumeBtn.trigger('click')
+    expect(wrapper.emitted('resume-collab')?.[0]).toEqual([true])
+    wrapper.unmount()
+  })
 })
