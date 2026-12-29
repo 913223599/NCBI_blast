@@ -223,11 +223,17 @@ def test_control_auto_detection_and_sequencing_failed_prefill() -> None:
     # 质控下测序失败
     assert by_id["质控"]["tag"] == "测序失败"
     assert "质控" in by_id["质控"]["note"] and "浓度低" in by_id["质控"]["note"]
-    # 普通样本下测序失败
+    # 普通样本下测序失败：工作台内部保留标签与原因备注，默认不入对外报告
     assert by_id["-5"]["tag"] == "测序失败"
     assert "浓度低" in by_id["-5"]["note"]
+    assert by_id["-5"]["included"] is False
+    assert project["groups"]["-5"]["scope"] == "exclude"
     assert by_id["-7"]["tag"] == "测序失败"
     assert "已测序2次" in by_id["-7"]["note"]
+    assert by_id["-7"]["included"] is False
+    assert project["groups"]["-7"]["scope"] == "exclude"
+    # 质控组测序失败仍保留 scope=control
+    assert project["groups"]["质控"]["scope"] == "control"
     # 普通样本 No Hits
     assert by_id["S1-1"]["tag"] == "未匹配"
     assert by_id["S1-1"]["note"]
@@ -295,6 +301,18 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
                 "confirmed": True,
                 "reason": "",
             },
+            "-5": {
+                "id": "-5",
+                "name": "",
+                "category": "待分类",
+                "pond": "",
+                "phase": "待确认",
+                "phase_source": "",
+                "label": "",
+                "scope": "include",
+                "confirmed": False,
+                "reason": "",
+            },
         },
         "rows": [
             {
@@ -319,6 +337,7 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
             {
                 "id": "S1",
                 "group": "手工组",
+                "source_sample_id": "2801-1",
                 "species": "维氏气单胞菌",
                 "latin": "Aeromonas veronii",
                 "distribution": "维氏气单胞菌(100%)",
@@ -327,6 +346,7 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
                 "accession": "NR_1",
                 "title": "",
                 "query": "q2",
+                "raw": {"原始编号": "2801-1"},
                 "tag": "致病相关待核实",
                 "tag_source": "人工标注",
                 "note": "人工保留备注",
@@ -334,6 +354,25 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
                 "included": True,
                 "exclude_reason": "",
                 "flags": [],
+            },
+            {
+                "id": "-5",
+                "group": "-5",
+                "species": "测序失败 浓度低",
+                "latin": "测序失败",
+                "distribution": "-",
+                "identity": None,
+                "evalue": "",
+                "accession": "",
+                "title": "",
+                "query": "-5",
+                "tag": "测序失败",
+                "tag_source": "auto",
+                "note": "测序失败（浓度低）",
+                "reviewed": False,
+                "included": True,
+                "exclude_reason": "",
+                "flags": ["测序失败", "未匹配"],
             },
         ],
         "taxon_names": {},
@@ -376,10 +415,18 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
     assert qc_row["tag"] == "测序失败"
     assert "浓度低" in qc_row["note"]
     assert "测序失败" in qc_row["flags"]
-    # 旧标签自动归一，人工备注不被覆盖
+    # 旧标签自动归一，人工备注不被覆盖，original_code 自动补齐
     s1_row = next(r for r in loaded["rows"] if r["id"] == "S1")
     assert s1_row["tag"] == "致病相关"
     assert s1_row["note"] == "人工保留备注"
+    assert s1_row["original_code"] == "2801-1"
+    # 普通样本测序失败组自动自愈为 exclude（不暴露内部失败详情）
+    assert loaded["groups"]["-5"]["scope"] == "exclude"
+    assert loaded["groups"]["-5"]["category"] == "未获有效序列"
+    fail_row = next(r for r in loaded["rows"] if r["id"] == "-5")
+    assert fail_row["included"] is False
+    assert fail_row["exclude_reason"] == "未获得有效可读序列"
+    assert fail_row["original_code"] == ""
     # 写回磁盘后再读保持自愈结果
     persisted = json.loads(json_path.read_text(encoding="utf-8"))
     assert persisted["groups"]["质控"]["scope"] == "control"

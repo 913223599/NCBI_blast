@@ -114,7 +114,7 @@
   "other.tool.mail_pipeline.desc": "接收邮件中的 FASTA 附件，完成基因组注释与 Word 报告生成，打包后邮件回传。",
   "other.tool.sangon_16s.title": "生工 16S 测序结果自动化 BLAST 与导出流程",
   "other.tool.sangon_16s.desc": "扫描生工通知邮件建立订单目录，解压提取 *.1.fasta 执行 16S BLAST 比对并导出 CSV。",
-  "other.tool.detection_report.title": "16S 检测报告工作台（复核 · AI 解读 · Word/HTML）",
+  "other.tool.detection_report.title": "16S 检测报告工作台",
   "other.tool.detection_report.desc": "导入测序结果表或直接接收生工 16S 订单，完成分组复核、病原库关联、AI 审校与报告导出。",
 
   "structure3d.open_btn": "3D 结构预览",

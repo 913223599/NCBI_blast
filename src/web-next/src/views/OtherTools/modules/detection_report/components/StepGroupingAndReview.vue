@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import {
   applyCopyAbove,
   planCopyAbove,
-  planFillDown,
   undoCopyAbove,
   type CopyAboveChange,
 } from '../../../../../utils/copyAbove'
@@ -49,10 +49,16 @@ const lastUndo = ref<UndoEntry | null>(null)
 const quickNotice = ref('')
 
 const reviewBodyRef = ref<HTMLElement | null>(null)
+const adviceDialogRef = ref<HTMLDialogElement | null>(null)
 const selectedRowIds = ref<string[]>([])
 const mergeTargetName = ref('')
 const mergeScope = ref('')
 const activeLatinDetail = ref<string | null>(null)
+const confirmStart = ref(1)
+const confirmEnd = ref(Math.min(6, Math.max(1, Object.keys(props.snapshot.project?.groups || {}).length)))
+let groupConfirmAnchor: number | null = null
+let rowSelectAnchor: number | null = null
+let rowReviewAnchor: number | null = null
 const qcReviewDraft = ref(props.snapshot.project?.qc_review || '')
 const qcAckDraft = ref(Boolean(props.snapshot.project?.qc_ack))
 const taxonNamesDraft = ref<Record<string, string>>({ ...(props.snapshot.project?.taxon_names || {}) })
@@ -63,6 +69,12 @@ watch(
     qcReviewDraft.value = props.snapshot.project?.qc_review || ''
     qcAckDraft.value = Boolean(props.snapshot.project?.qc_ack)
     taxonNamesDraft.value = { ...(props.snapshot.project?.taxon_names || {}) }
+    const totalGroups = Object.keys(props.snapshot.project?.groups || {}).length
+    confirmStart.value = 1
+    confirmEnd.value = Math.min(6, Math.max(1, totalGroups))
+    groupConfirmAnchor = null
+    rowSelectAnchor = null
+    rowReviewAnchor = null
   }
 )
 
@@ -83,10 +95,131 @@ const selectedAdvice = computed(() => {
   return { row, advice: props.snapshot.stats.pathogen.rows[row.id] || null }
 })
 
-function toggleRowSelect(id: string): void {
-  const idx = selectedRowIds.value.indexOf(id)
-  if (idx >= 0) selectedRowIds.value.splice(idx, 1)
-  else selectedRowIds.value.push(id)
+function openAdviceDetail(rowId: string): void {
+  activeLatinDetail.value = rowId
+  void nextTick(() => {
+    if (adviceDialogRef.value) safeShowModal(adviceDialogRef.value)
+  })
+}
+
+function closeAdviceDetail(): void {
+  if (adviceDialogRef.value) safeCloseDialog(adviceDialogRef.value)
+  activeLatinDetail.value = null
+}
+
+function adoptFromDialog(row: ReportRow): void {
+  if (adoptRowAdvice(row)) {
+    quickNotice.value = '已采用本条病原库建议，请复核后保存'
+    closeAdviceDetail()
+  }
+}
+
+const confirmedGroupCount = computed(() => groupsList.value.filter((g) => g.confirmed).length)
+const allRowsSelected = computed(
+  () => rowsList.value.length > 0 && selectedRowIds.value.length === rowsList.value.length
+)
+const someRowsSelected = computed(
+  () => selectedRowIds.value.length > 0 && selectedRowIds.value.length < rowsList.value.length
+)
+
+function applyGroupConfirmRange(): void {
+  const list = groupsList.value
+  if (list.length === 0) return
+  const start = Math.floor(Number(confirmStart.value))
+  const end = Math.floor(Number(confirmEnd.value))
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < start || end > list.length) {
+    quickNotice.value = `请输入有效的组序号范围（1 至 ${list.length}，结束不能小于起始）`
+    return
+  }
+  for (let i = start - 1; i <= end - 1; i += 1) {
+    const grp = list[i]
+    if (grp) grp.confirmed = true
+  }
+  quickNotice.value = `已快速勾选第 ${start} 至 ${end} 组为已确认`
+}
+
+function setAllGroupsConfirmed(checked: boolean): void {
+  for (const grp of groupsList.value) {
+    grp.confirmed = checked
+  }
+  groupConfirmAnchor = null
+  quickNotice.value = checked ? '已全选确认所有样本组' : '已清空样本组确认勾选'
+}
+
+function invertGroupsConfirmed(): void {
+  for (const grp of groupsList.value) {
+    grp.confirmed = !grp.confirmed
+  }
+  groupConfirmAnchor = null
+  quickNotice.value = '已反选样本组确认状态'
+}
+
+function onGroupConfirmClick(idx: number, ev: MouseEvent): void {
+  const target = ev.currentTarget as HTMLInputElement | null
+  const list = groupsList.value
+  const grp = list[idx]
+  if (!target || !grp) return
+  const checked = target.checked
+  if (ev.shiftKey && groupConfirmAnchor !== null && groupConfirmAnchor < list.length) {
+    const lo = Math.min(groupConfirmAnchor, idx)
+    const hi = Math.max(groupConfirmAnchor, idx)
+    for (let i = lo; i <= hi; i += 1) {
+      const item = list[i]
+      if (item) item.confirmed = checked
+    }
+  } else {
+    grp.confirmed = checked
+  }
+  groupConfirmAnchor = idx
+}
+
+function toggleSelectAllRows(ev: Event): void {
+  const checked = (ev.target as HTMLInputElement).checked
+  selectedRowIds.value = checked ? rowsList.value.map((r) => r.id) : []
+  rowSelectAnchor = null
+}
+
+function onRowSelectClick(idx: number, id: string, ev: MouseEvent): void {
+  const target = ev.currentTarget as HTMLInputElement | null
+  if (!target) return
+  const checked = target.checked
+  const list = rowsList.value
+  const selected = new Set(selectedRowIds.value)
+  if (ev.shiftKey && rowSelectAnchor !== null && rowSelectAnchor < list.length) {
+    const lo = Math.min(rowSelectAnchor, idx)
+    const hi = Math.max(rowSelectAnchor, idx)
+    for (let i = lo; i <= hi; i += 1) {
+      const item = list[i]
+      if (!item) continue
+      if (checked) selected.add(item.id)
+      else selected.delete(item.id)
+    }
+  } else if (checked) {
+    selected.add(id)
+  } else {
+    selected.delete(id)
+  }
+  selectedRowIds.value = Array.from(selected)
+  rowSelectAnchor = idx
+}
+
+function onRowReviewClick(idx: number, ev: MouseEvent): void {
+  const target = ev.currentTarget as HTMLInputElement | null
+  const list = rowsList.value
+  const row = list[idx]
+  if (!target || !row) return
+  const checked = target.checked
+  if (ev.shiftKey && rowReviewAnchor !== null && rowReviewAnchor < list.length) {
+    const lo = Math.min(rowReviewAnchor, idx)
+    const hi = Math.max(rowReviewAnchor, idx)
+    for (let i = lo; i <= hi; i += 1) {
+      const item = list[i]
+      if (item) item.reviewed = checked
+    }
+  } else {
+    row.reviewed = checked
+  }
+  rowReviewAnchor = idx
 }
 
 function submitMerge(): void {
@@ -180,50 +313,35 @@ function copyGroupAbove(targetIndex: number, key: 'category' | 'pond' | 'phase' 
   quickNotice.value = `已沿用上方数值并更新 ${undo.length} 个样本组`
 }
 
-function fillGroupDown(key: 'category' | 'pond' | 'phase'): void {
-  const list = groupsList.value
-  const plan = planFillDown(list, key, {
-    isEmpty: (val) => isGroupEmptyValue(val, key),
-    skipRow: (g) => g.scope === 'control',
-  })
-  if (!plan) {
-    quickNotice.value = '请先在任一非质控样本组填写该列内容后再向下填充'
-    return
-  }
-  const undo = applyCopyAbove(plan, key)
-  for (const ch of undo) {
-    ch.row.confirmed = false
-    if (key === 'phase') ch.row.phase_source = '同上'
-  }
-  lastUndo.value = { target: 'group', key, changes: undo, label: `向下填充 (${undo.length} 行)` }
-  quickNotice.value = `已将首条有效值填充至 ${undo.length} 个样本组（已自动跳过质控组）`
-}
-
 function isRowUnmatchedOrFailed(row: ReportRow): boolean {
   return row.flags.includes('测序失败') || row.flags.includes('未匹配')
 }
 
-function copyRowAbove(targetIndex: number, key: 'tag' | 'note'): void {
+function copyRowAbove(targetIndex: number, key: 'original_code' | 'tag' | 'note'): void {
   const list = rowsList.value
+  const isOcode = key === 'original_code'
   const plan = planCopyAbove(list, targetIndex, key, {
     isEmpty: (val) => !String(val ?? '').trim() || (key === 'tag' && val === '待判断'),
-    skipRow: (r) => isRowUnmatchedOrFailed(r),
+    skipRow: isOcode ? undefined : (r) => isRowUnmatchedOrFailed(r),
   })
   if (!plan) {
-    quickNotice.value = '上方没有可沿用的有效标注或备注'
+    quickNotice.value = isOcode ? '上方没有可沿用的原始编号' : '上方没有可沿用的有效标注或备注'
     return
   }
   const undo = applyCopyAbove(plan, key)
-  for (const ch of undo) {
-    ch.row.reviewed = false
-    if (key === 'tag') {
-      ch.row.tag_source = '人工标注'
-      delete ch.row.tag_advice
-      delete ch.row.tag_memory
+  if (!isOcode) {
+    for (const ch of undo) {
+      ch.row.reviewed = false
+      if (key === 'tag') {
+        ch.row.tag_source = '人工标注'
+        delete ch.row.tag_advice
+        delete ch.row.tag_memory
+      }
     }
   }
+  const labelMap = { original_code: '原始编号', tag: '标注', note: '备注' }
   lastUndo.value = { target: 'row', key, changes: undo, label: `复核同上 (${undo.length} 行)` }
-  quickNotice.value = `已沿用上方${key === 'tag' ? '标注' : '备注'}至 ${undo.length} 条记录`
+  quickNotice.value = `已沿用上方${labelMap[key]}至 ${undo.length} 条记录`
 }
 
 function handleUndoCopy(): void {
@@ -378,14 +496,79 @@ const pendingTaxonNames = computed(() =>
       <div class="dr-section-head">
         <div>
           <h4 id="dr-group-heading">1. 样本分组与报告范围</h4>
-          <p class="dr-section-sub">质控/空白/对照名称会自动识别为单列质控；点击单元格旁「同上」或「按首行填充」可快速录入。</p>
+          <p class="dr-section-sub">质控/空白/对照名称会自动识别为单列质控；点击单元格旁「同上」可快速沿用上方内容。</p>
         </div>
         <div class="dr-bar-right">
-          <button type="button" class="dr-btn sm" :disabled="busy" @click="fillGroupDown('category')">材料按首行填充</button>
-          <button type="button" class="dr-btn sm" :disabled="busy" @click="fillGroupDown('pond')">采样点按首行填充</button>
-          <button type="button" class="dr-btn sm" :disabled="busy" @click="fillGroupDown('phase')">状态按首行填充</button>
           <button type="button" class="dr-btn" :disabled="busy" @click="confirmAllGroups">确认已分类分组</button>
           <button type="button" class="dr-btn primary" :disabled="busy" @click="saveChanges">保存分组与复核</button>
+        </div>
+      </div>
+
+      <div class="dr-quick-confirm-bar" data-testid="group-quick-confirm-bar">
+        <span class="dr-quick-confirm-title">分组快速确认 · 支持 Shift 连续勾选</span>
+        <div class="dr-quick-confirm-controls">
+          <label class="dr-range-label">
+            第
+            <input
+              v-model.number="confirmStart"
+              type="number"
+              class="dr-input compact dr-range-input"
+              :min="1"
+              :max="Math.max(1, groupsList.length)"
+              aria-label="起始组序号"
+              data-testid="group-confirm-start"
+            />
+            至
+            <input
+              v-model.number="confirmEnd"
+              type="number"
+              class="dr-input compact dr-range-input"
+              :min="1"
+              :max="Math.max(1, groupsList.length)"
+              aria-label="结束组序号"
+              data-testid="group-confirm-end"
+            />
+            组
+          </label>
+          <button
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy || groupsList.length === 0"
+            data-testid="group-confirm-range-btn"
+            @click="applyGroupConfirmRange"
+          >
+            确认此范围
+          </button>
+          <button
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy || groupsList.length === 0"
+            data-testid="group-confirm-all-btn"
+            @click="setAllGroupsConfirmed(true)"
+          >
+            全选确认
+          </button>
+          <button
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy || groupsList.length === 0"
+            data-testid="group-confirm-invert-btn"
+            @click="invertGroupsConfirmed"
+          >
+            反选
+          </button>
+          <button
+            type="button"
+            class="dr-btn sm"
+            :disabled="busy || groupsList.length === 0"
+            data-testid="group-confirm-clear-btn"
+            @click="setAllGroupsConfirmed(false)"
+          >
+            清空
+          </button>
+          <span class="dr-chip info" data-testid="group-confirmed-count">
+            已确认 {{ confirmedGroupCount }} / {{ groupsList.length }}
+          </span>
         </div>
       </div>
 
@@ -393,7 +576,7 @@ const pendingTaxonNames = computed(() =>
         <table class="dr-table">
           <thead>
             <tr>
-              <th style="min-width: 72px">样本组</th>
+              <th style="min-width: 90px">样本组</th>
               <th style="min-width: 120px">展示名称</th>
               <th style="min-width: 158px">材料类型</th>
               <th style="min-width: 138px">采样点</th>
@@ -407,6 +590,7 @@ const pendingTaxonNames = computed(() =>
               <td>
                 <strong>{{ g.id }}</strong>
                 <span v-if="g.scope === 'control'" class="dr-chip info" style="margin-left: 4px">质控</span>
+                <span v-else-if="g.scope === 'exclude'" class="dr-chip muted" style="margin-left: 4px">已排除</span>
               </td>
               <td><input v-model="g.name" type="text" class="dr-input compact" @change="onGroupMetaInput(g)" /></td>
               <td>
@@ -442,7 +626,15 @@ const pendingTaxonNames = computed(() =>
                   <CopyAboveButton v-if="gIdx > 0" @click="copyGroupAbove(gIdx, 'scope')" />
                 </div>
               </td>
-              <td class="cell-center"><input v-model="g.confirmed" type="checkbox" aria-label="确认样本分组" /></td>
+              <td class="cell-center">
+                <input
+                  type="checkbox"
+                  :checked="g.confirmed"
+                  :aria-label="`确认样本分组 ${g.id}`"
+                  :data-testid="`group-confirm-cb-${gIdx}`"
+                  @click="onGroupConfirmClick(gIdx, $event)"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -512,11 +704,21 @@ const pendingTaxonNames = computed(() =>
         <table class="dr-table">
           <thead>
             <tr>
-              <th class="cell-center" style="width: 44px">选</th>
-              <th style="min-width: 90px">样本组 / 编号</th>
+              <th class="cell-center" style="width: 44px">
+                <input
+                  type="checkbox"
+                  :checked="allRowsSelected"
+                  :indeterminate="someRowsSelected"
+                  aria-label="全选记录"
+                  data-testid="review-select-all"
+                  @change="toggleSelectAllRows"
+                />
+              </th>
+              <th style="min-width: 96px">样本组 / 序列号</th>
+              <th style="min-width: 148px">原始编号</th>
               <th style="min-width: 170px">中文名 / 拉丁名</th>
               <th style="width: 76px">相似度</th>
-              <th style="min-width: 108px">质量提示</th>
+              <th style="min-width: 112px">质量提示</th>
               <th style="min-width: 150px">病原库建议</th>
               <th style="min-width: 164px">关注标注</th>
               <th style="min-width: 186px">备注</th>
@@ -530,13 +732,25 @@ const pendingTaxonNames = computed(() =>
                 <input
                   type="checkbox"
                   :checked="selectedRowIds.includes(row.id)"
-                  aria-label="勾选用于分组"
-                  @change="toggleRowSelect(row.id)"
+                  :aria-label="`勾选 ${row.id} 用于分组`"
+                  @click="onRowSelectClick(rIdx, row.id, $event)"
                 />
               </td>
               <td>
                 <div><strong>{{ row.group }}</strong></div>
-                <div style="font-size: 11px; color: #64748b">{{ row.id }}</div>
+                <div style="font-size: 11px; color: #64748b">{{ row.query || row.id }}</div>
+              </td>
+              <td>
+                <div class="dr-inline-copy">
+                  <input
+                    v-model="row.original_code"
+                    type="text"
+                    class="dr-input compact"
+                    placeholder="输入原始编号"
+                    :data-testid="`row-original-code-${rIdx}`"
+                  />
+                  <CopyAboveButton v-if="rIdx > 0" title="沿用上一条原始编号" @click="copyRowAbove(rIdx, 'original_code')" />
+                </div>
               </td>
               <td>
                 <div style="font-weight: 500; color: #0f172a">{{ speciesMap[row.latin] || row.species || '未匹配' }}</div>
@@ -546,6 +760,7 @@ const pendingTaxonNames = computed(() =>
               <td>
                 <div style="display: flex; flex-wrap: wrap; gap: 4px">
                   <span v-for="f in row.flags" :key="f" class="dr-chip warn">{{ f }}</span>
+                  <span v-if="row.flags.includes('测序失败') && !row.included" class="dr-chip muted">不入对外报告</span>
                   <span v-if="row.flags.length === 0" class="dr-chip ok">正常</span>
                 </div>
               </td>
@@ -579,53 +794,94 @@ const pendingTaxonNames = computed(() =>
                   <CopyAboveButton v-if="rIdx > 0" :disabled="isRowUnmatchedOrFailed(row)" @click="copyRowAbove(rIdx, 'note')" />
                 </div>
               </td>
-              <td class="cell-center"><input v-model="row.reviewed" type="checkbox" aria-label="已复核" /></td>
               <td class="cell-center">
-                <button type="button" class="dr-btn sm" @click="activeLatinDetail = row.id">查看</button>
+                <input
+                  type="checkbox"
+                  :checked="row.reviewed"
+                  :aria-label="`已复核 ${row.id}`"
+                  @click="onRowReviewClick(rIdx, $event)"
+                />
+              </td>
+              <td class="cell-center">
+                <button
+                  type="button"
+                  class="dr-btn sm"
+                  data-testid="open-advice-btn"
+                  @click="openAdviceDetail(row.id)"
+                >
+                  查看
+                </button>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <div v-if="selectedAdvice" class="dr-detail-card">
-        <div class="dr-bar-between">
-          <strong><span style="font-style: italic">{{ selectedAdvice.row.latin }}</span> 病原库关联依据</strong>
-          <div class="dr-bar-right">
-            <button
-              v-if="selectedAdvice.advice"
-              type="button"
-              class="dr-btn sm primary"
-              data-testid="adopt-single-advice-btn"
-              @click="adoptRowAdvice(selectedAdvice.row) && (quickNotice = '已采用本条病原库建议，请复核后保存')"
-            >
-              采用本条建议
-            </button>
-            <button
-              type="button"
-              class="dr-btn sm"
-              @click="openLibraryForRow(selectedAdvice.row)"
-            >
-              维护该菌宿主资料
-            </button>
-            <button type="button" class="dr-btn sm" @click="activeLatinDetail = null">收起</button>
-          </div>
+    </section>
+
+    <dialog
+      ref="adviceDialogRef"
+      class="dr-dialog dr-advice-dialog"
+      closedby="any"
+      aria-labelledby="dr-advice-title"
+      data-testid="advice-detail-dialog"
+      @close="activeLatinDetail = null"
+    >
+      <div class="dr-dialog-header dr-bar-between">
+        <div v-if="selectedAdvice">
+          <h4 id="dr-advice-title">
+            {{ speciesMap[selectedAdvice.row.latin] || selectedAdvice.row.species || '未匹配' }}
+            <span style="font-style: italic; font-weight: 500; color: #475569; margin-left: 6px">{{ selectedAdvice.row.latin }}</span>
+          </h4>
+          <p class="dr-section-sub" style="margin: 2px 0 0">
+            样本组：{{ selectedAdvice.row.group }} · 编号：{{ selectedAdvice.row.id }}
+          </p>
         </div>
+        <h4 v-else id="dr-advice-title">病原库关联依据</h4>
+      </div>
+
+      <div v-if="selectedAdvice" class="dr-dialog-body dr-advice-detail-list">
         <template v-if="selectedAdvice.advice">
-          <p style="margin: 0"><strong>关联结论：</strong>{{ selectedAdvice.advice.association }}（{{ selectedAdvice.advice.host_context }}）</p>
-          <p style="margin: 0"><strong>建议标签：</strong>{{ selectedAdvice.advice.suggested_tag }} · <strong>关注优先级：</strong>{{ selectedAdvice.advice.priority }}</p>
-          <p style="margin: 0"><strong>摘要：</strong>{{ selectedAdvice.advice.summary }}</p>
-          <p v-if="selectedAdvice.advice.impact" style="margin: 0"><strong>可能影响：</strong>{{ selectedAdvice.advice.impact }}</p>
-          <p v-if="selectedAdvice.advice.limits" style="margin: 0"><strong>限制：</strong>{{ selectedAdvice.advice.limits }}</p>
-          <div v-if="selectedAdvice.advice.sources.length > 0" style="margin-top: 4px">
+          <p class="dr-advice-line"><strong>关联结论：</strong>{{ selectedAdvice.advice.association }}（{{ selectedAdvice.advice.host_context }}）</p>
+          <p class="dr-advice-line"><strong>建议标签：</strong>{{ selectedAdvice.advice.suggested_tag }} · <strong>关注优先级：</strong>{{ selectedAdvice.advice.priority }}</p>
+          <p class="dr-advice-line"><strong>摘要：</strong>{{ selectedAdvice.advice.summary }}</p>
+          <p v-if="selectedAdvice.advice.impact" class="dr-advice-line"><strong>可能影响：</strong>{{ selectedAdvice.advice.impact }}</p>
+          <div v-if="selectedAdvice.advice.evidence_notes && selectedAdvice.advice.evidence_notes.length > 0" class="dr-advice-line">
+            <strong>证据提示：</strong>{{ selectedAdvice.advice.evidence_notes.join('；') }}
+          </div>
+          <p v-if="selectedAdvice.advice.limits" class="dr-advice-line"><strong>限制：</strong>{{ selectedAdvice.advice.limits }}</p>
+          <div v-if="selectedAdvice.advice.sources.length > 0" class="dr-advice-line">
             <strong>参考来源：</strong>
-            <span v-for="src in selectedAdvice.advice.sources" :key="src.id" style="margin-right: 10px">
-              <a v-if="src.url" :href="src.url" target="_blank" rel="noopener noreferrer">{{ src.title }}</a>
-              <span v-else>{{ src.title }}</span>
-            </span>
+            <div class="dr-advice-sources">
+              <span v-for="src in selectedAdvice.advice.sources" :key="src.id">
+                <a v-if="src.url" :href="src.url" target="_blank" rel="noopener noreferrer">{{ src.title }}</a>
+                <span v-else>{{ src.title }}</span>
+              </span>
+            </div>
           </div>
         </template>
+        <p v-else class="dr-advice-line" style="color: #64748b">当前记录暂无病原库关联依据。</p>
       </div>
-    </section>
+
+      <div v-if="selectedAdvice" class="dr-dialog-footer">
+        <button
+          v-if="selectedAdvice.advice"
+          type="button"
+          class="dr-btn primary"
+          data-testid="adopt-single-advice-btn"
+          @click="adoptFromDialog(selectedAdvice.row)"
+        >
+          采用本条建议
+        </button>
+        <button
+          type="button"
+          class="dr-btn"
+          @click="(() => { const row = selectedAdvice!.row; closeAdviceDetail(); openLibraryForRow(row) })()"
+        >
+          维护该菌宿主资料
+        </button>
+        <button type="button" class="dr-btn" @click="closeAdviceDetail">关闭</button>
+      </div>
+    </dialog>
   </div>
 </template>

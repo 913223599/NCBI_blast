@@ -24,6 +24,7 @@ export interface ReportMeta {
 
 export interface ReportRow {
   id: string
+  original_code?: string
   source_sample_id?: string
   group: string
   source_group?: string

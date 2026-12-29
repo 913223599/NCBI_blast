@@ -360,3 +360,59 @@ def test_photo_crop_default_square_6x6cm_and_two_column_pairing(tmp_path) -> Non
     html_doc = HR.render_report_html(p, final=False, editing=False, stats_data=stats, storage_root=tmp_path)
     assert "6.00cm" in html_doc
     assert "figure-pair" in html_doc
+
+
+def test_sequencing_failed_excluded_and_sanitized_in_external_report(tmp_path) -> None:
+    from src.analysis.detection_report import content_tree as CT
+    from src.analysis.detection_report import docx_renderer as DR
+    from src.analysis.detection_report import html_renderer as HR
+    from src.analysis.detection_report import importer as IMP
+    from src.analysis.detection_report import project_store as PS
+
+    header = "原始编号,查询序列,鉴定物种(中文翻译),鉴定概率分布(中文翻译),原始鉴定物种(拉丁文),相似度 (Identity),E值,访问号"
+    csv_bytes = (
+        "\n".join(
+            [
+                header,
+                "A-01,-1,维氏气单胞菌,维氏气单胞菌(100%),Aeromonas veronii,99.80%,0.00E+00,NR_118947.1",
+                ",-5,测序失败 浓度低,-,测序失败,-,-,-",
+                ",-7,测序失败 已测序2次，建议重新送样 重新反应,-,测序失败,-,-,-",
+                "质控,-8,测序失败 浓度低,-,测序失败,-,-,-",
+            ]
+        )
+        + "\n"
+    ).encode("utf-8-sig")
+    p = IMP.build_project_from_table(csv_bytes, "seq_fail_ext.csv")
+    stats = PS.compute_stats(p)
+    html_doc = HR.render_report_html(p, final=False, editing=False, stats_data=stats, storage_root=tmp_path)
+    assert "维氏气单胞菌" in html_doc
+    # 默认排除普通样本测序失败行，且绝不泄露内部沟通语
+    for secret in ("浓度低", "已测序2次", "建议重新送样", "重新反应"):
+        assert secret not in html_doc
+    # 质控在 3.4 中使用专业表述
+    assert "序列质量未达标" in html_doc
+    assert "未获得有效序列" in html_doc
+    assert "测序失败" not in html_doc
+
+    # 即使人工强行切回 include，对外报告也不泄露内部原因
+    p["groups"]["-5"]["scope"] = "include"
+    row_5 = next(r for r in p["rows"] if r["id"] == "-5")
+    row_5["included"] = True
+    stats_forced = PS.compute_stats(p)
+    blocks = CT.build(p, False, stats_forced)
+    flat_text = str(blocks)
+    assert "浓度低" not in flat_text
+    assert "未获得有效序列" in flat_text
+    assert "未获有效序列" in flat_text
+    html_forced = HR.render_report_html(p, final=False, editing=False, stats_data=stats_forced, storage_root=tmp_path)
+    assert "浓度低" not in html_forced
+    docx_bytes = DR.make_docx(p, final=False, stats_data=stats_forced, storage_root=tmp_path)
+    with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+        assert "浓度低" not in doc_xml
+        assert "未获得有效序列" in doc_xml
+
+    # original_code 保留真实原值，未填为空串
+    by_id = {r["id"]: r for r in p["rows"]}
+    assert by_id["A-01"]["original_code"] == "A-01"
+    assert by_id["-5"]["original_code"] == ""

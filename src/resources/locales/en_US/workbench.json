@@ -114,7 +114,7 @@
   "other.tool.mail_pipeline.desc": "Fetch FASTA attachments via IMAP, run genome annotation and Word report generation, package outputs, and reply via SMTP.",
   "other.tool.sangon_16s.title": "Sangon 16S Sequencing Auto-BLAST & CSV Export",
   "other.tool.sangon_16s.desc": "Scan Sangon notification emails, build order folders, extract *.1.fasta sequences for 16S BLAST alignment, and export summary CSVs.",
-  "other.tool.detection_report.title": "16S Detection Report Workbench (Review / AI / Word & HTML)",
+  "other.tool.detection_report.title": "16S Detection Report Workbench",
   "other.tool.detection_report.desc": "Import result tables or pull directly from Sangon 16S orders for grouping review, pathogen matching, AI drafting, and Word/HTML export.",
 
   "structure3d.open_btn": "3D Structure",

@@ -204,7 +204,7 @@ const liveCategory = computed(() => {
           <h4 id="dr-meta-heading">2. 报告元信息与宿主设置</h4>
           <p class="dr-section-sub">填写宿主物种与审核信息，签发正式确认稿前必须填写审核人。</p>
         </div>
-        <button type="button" class="dr-btn primary" :disabled="busy" @click="saveMeta">保存元信息</button>
+        <button type="button" class="dr-btn primary" :disabled="busy" data-testid="save-meta-btn" @click="saveMeta">保存</button>
       </div>
 
       <div
@@ -218,7 +218,7 @@ const liveCategory = computed(() => {
         {{ liveCategory.message }}
       </div>
       <div v-else-if="liveCategory.host && liveCategory.value" class="dr-banner ok" data-testid="live-category-banner">
-        已自动识别宿主「{{ liveCategory.host }}」（养殖类别：{{ liveCategory.label }}），点击「保存元信息」生效。
+        已自动识别宿主「{{ liveCategory.host }}」（养殖类别：{{ liveCategory.label }}），点击「保存」生效。
       </div>
 
       <div class="dr-grid-3">
@@ -273,10 +273,6 @@ const liveCategory = computed(() => {
           <label for="dr-meta-db">比对数据库</label>
           <input id="dr-meta-db" v-model="metaDraft.database" type="text" class="dr-input" />
         </div>
-      </div>
-
-      <div class="dr-bar-right" style="justify-content: flex-end">
-        <button type="button" class="dr-btn primary" :disabled="busy" @click="saveMeta">保存元信息</button>
       </div>
     </section>
   </div>

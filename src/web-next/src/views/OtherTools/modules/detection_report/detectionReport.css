@@ -529,6 +529,50 @@
   color: #1e40af;
 }
 
+.dr-root .dr-chip.muted {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.dr-root .dr-quick-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12.5px;
+}
+
+.dr-root .dr-quick-confirm-title {
+  font-weight: 600;
+  color: #334155;
+}
+
+.dr-root .dr-quick-confirm-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.dr-root .dr-range-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #475569;
+  white-space: nowrap;
+}
+
+.dr-root .dr-range-input {
+  width: 58px;
+  text-align: center;
+}
+
 .dr-root .dr-pill-group {
   display: flex;
   flex-wrap: wrap;
@@ -1153,4 +1197,39 @@
   font-size: 12px;
   color: #64748b;
   line-height: 1.5;
+}
+
+/* 病原库关联依据详情弹窗 */
+.dr-dialog.dr-advice-dialog {
+  width: min(640px, 92vw);
+}
+
+.dr-dialog .dr-advice-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #1e293b;
+}
+
+.dr-dialog .dr-advice-line {
+  margin: 0;
+  word-break: break-word;
+}
+
+.dr-dialog .dr-advice-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.dr-dialog .dr-advice-sources a {
+  color: #1d4ed8;
+  text-decoration: none;
+}
+
+.dr-dialog .dr-advice-sources a:hover {
+  text-decoration: underline;
 }

@@ -9,7 +9,7 @@ import StepGroupingAndReview from '../modules/detection_report/components/StepGr
 import StepImportAndMeta from '../modules/detection_report/components/StepImportAndMeta.vue'
 import StepPhotoManager from '../modules/detection_report/components/StepPhotoManager.vue'
 import PathogenLibraryPanel from '../modules/detection_report/components/PathogenLibraryPanel.vue'
-import { applyCopyAbove, planCopyAbove, planFillDown, undoCopyAbove } from '../../../utils/copyAbove'
+import { applyCopyAbove, planCopyAbove, undoCopyAbove } from '../../../utils/copyAbove'
 import type { DetectionReportSnapshot } from '../modules/detection_report/detectionReportTypes'
 
 function makeSnapshot(overrides: Partial<DetectionReportSnapshot> = {}): DetectionReportSnapshot {
@@ -323,7 +323,7 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     wrapper.unmount()
   })
 
-  it('supports copyAbove utility skip, fill-down and undo', () => {
+  it('supports copyAbove utility skip and undo', () => {
     const rows = [
       { id: '1', category: '鱼塘水', scope: 'include' },
       { id: '2', category: '待分类', scope: 'include' },
@@ -343,12 +343,6 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     undoCopyAbove(undo, 'category')
     expect(rows[1]?.category).toBe('待分类')
     expect(rows[3]?.category).toBe('待分类')
-
-    const downPlan = planFillDown(rows, 'category', {
-      isEmpty: (v) => !String(v || '').trim() || v === '待分类',
-      skipRow: (r) => r.scope === 'control',
-    })
-    expect(downPlan?.changes.length).toBe(2)
   })
 
   it('renders pathogen library panel with 3 tabs and grouping sync bar', async () => {
@@ -454,12 +448,34 @@ describe('Automation Pipelines & Detection Report Integration', () => {
         sheetChoices: [],
       },
     })
+    const saveBtns = importWrap.findAll('[data-testid="save-meta-btn"]')
+    expect(saveBtns.length).toBe(1)
+    expect(saveBtns[0]?.text()).toBe('保存')
+    expect(importWrap.text()).not.toContain('保存元信息')
     await importWrap.find('#dr-meta-species').setValue('牛蛙')
     expect(importWrap.find('[data-testid="meta-category-select"]').text()).toContain('特种养殖')
     expect(importWrap.find('[data-testid="live-category-banner"]').text()).toContain('牛蛙')
     expect(importWrap.find('[data-testid="live-category-banner"]').text()).toContain('特种养殖')
     importWrap.unmount()
 
+    if (snap.stats) {
+      snap.stats.pathogen.rows = {
+        'S1-1': {
+          association: '条件致病报道',
+          kind: 'opportunist',
+          suggested_tag: '条件致病',
+          priority: '优先复核',
+          host_context: '资料涉及所填宿主',
+          hosts: ['鳜鱼'],
+          summary: '测试摘要信息',
+          impact: '可能引起出血',
+          level: '病例与流行病学',
+          sources: [{ id: 'REF-1', title: 'Aeromonas study', url: 'https://example.org/ref' }],
+          limits: '需结合临床',
+          match_level: 'host',
+        },
+      }
+    }
     const grpWrap = mount(StepGroupingAndReview, {
       props: {
         snapshot: snap,
@@ -471,6 +487,13 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(autoBtn.exists()).toBe(true)
     expect(autoBtn.text()).toBe('按病原库自动填充')
     expect(grpWrap.text()).not.toContain('未人工项')
+    expect(grpWrap.text()).not.toContain('按首行填充')
+    await grpWrap.find('[data-testid="open-advice-btn"]').trigger('click')
+    const adviceDialog = grpWrap.find('[data-testid="advice-detail-dialog"]')
+    expect(adviceDialog.exists()).toBe(true)
+    expect(adviceDialog.text()).toContain('条件致病报道')
+    expect(adviceDialog.text()).toContain('测试摘要信息')
+    expect(adviceDialog.find('[data-testid="adopt-single-advice-btn"]').exists()).toBe(true)
     grpWrap.unmount()
 
     const photoWrap = mount(StepPhotoManager, {
@@ -488,5 +511,95 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(photoWrap.find('[data-testid="crop-layout-badge"]').text()).toContain('6.0 × 6.0 cm')
     expect(photoWrap.find('[data-testid="crop-save-btn"]').exists()).toBe(true)
     photoWrap.unmount()
+  })
+
+  it('supports multi-select quick group confirmation, Shift range selection, and original_code column', async () => {
+    const snap = makeSnapshot()
+    if (snap.project) {
+      snap.project.groups = {
+        G1: { id: 'G1', name: '', category: '鱼体表水', pond: 'A1', phase: '处理前', label: '', scope: 'include', confirmed: false, reason: '' },
+        G2: { id: 'G2', name: '', category: '鱼体表水', pond: 'A1', phase: '处理前', label: '', scope: 'include', confirmed: false, reason: '' },
+        G3: { id: 'G3', name: '', category: '鱼体表水', pond: 'A1', phase: '处理前', label: '', scope: 'include', confirmed: false, reason: '' },
+        G4: { id: 'G4', name: '', category: '质控对照', pond: '', phase: '不适用', label: '', scope: 'control', confirmed: false, reason: '' },
+      }
+      snap.project.rows = [
+        {
+          id: '-1',
+          original_code: 'YB-01',
+          group: 'G1',
+          species: '维氏气单胞菌',
+          latin: 'Aeromonas veronii',
+          distribution: '维氏气单胞菌(100%)',
+          identity: 99.8,
+          evalue: '0',
+          accession: 'NR_1',
+          title: '',
+          query: '-1',
+          tag: '待判断',
+          note: '',
+          reviewed: false,
+          included: true,
+          exclude_reason: '',
+          flags: [],
+        },
+        {
+          id: '-2',
+          original_code: '',
+          group: 'G2',
+          species: '测序失败 浓度低',
+          latin: '测序失败',
+          distribution: '-',
+          identity: null,
+          evalue: '',
+          accession: '',
+          title: '',
+          query: '-2',
+          tag: '测序失败',
+          note: '测序失败（浓度低）',
+          reviewed: false,
+          included: false,
+          exclude_reason: '未获得有效可读序列',
+          flags: ['测序失败', '未匹配'],
+        },
+      ]
+    }
+    const wrapper = mount(StepGroupingAndReview, {
+      props: {
+        snapshot: snap,
+        tags: ['待判断', '重点关注', '致病相关', '条件致病', '环境/常驻菌', '暂不关注', '测序失败', '未匹配'],
+        busy: false,
+      },
+    })
+
+    // 原始编号与序列号均可见，测序失败行标注不入对外报告
+    const ocodeInput0 = wrapper.find('[data-testid="row-original-code-0"]')
+    expect((ocodeInput0.element as HTMLInputElement).value).toBe('YB-01')
+    expect(wrapper.text()).toContain('-1')
+    expect(wrapper.text()).toContain('不入对外报告')
+
+    // 范围确认 1-2
+    await wrapper.find('[data-testid="group-confirm-start"]').setValue(1)
+    await wrapper.find('[data-testid="group-confirm-end"]').setValue(2)
+    await wrapper.find('[data-testid="group-confirm-range-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="group-confirmed-count"]').text()).toContain('2 / 4')
+
+    // 反选 -> 2 / 4 (G3, G4)
+    await wrapper.find('[data-testid="group-confirm-invert-btn"]').trigger('click')
+    expect(snap.project?.groups.G1?.confirmed).toBe(false)
+    expect(snap.project?.groups.G3?.confirmed).toBe(true)
+
+    // 全选 / 清空
+    await wrapper.find('[data-testid="group-confirm-all-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="group-confirmed-count"]').text()).toContain('4 / 4')
+    await wrapper.find('[data-testid="group-confirm-clear-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="group-confirmed-count"]').text()).toContain('0 / 4')
+
+    // Shift 连续勾选 0 -> 2（click 事件派发时浏览器/jsdom 已自动翻转 checked）
+    const cb0 = wrapper.find('[data-testid="group-confirm-cb-0"]')
+    const cb2 = wrapper.find('[data-testid="group-confirm-cb-2"]')
+    await cb0.trigger('click')
+    await cb2.trigger('click', { shiftKey: true })
+    expect(wrapper.find('[data-testid="group-confirmed-count"]').text()).toContain('3 / 4')
+    wrapper.unmount()
   })
 })

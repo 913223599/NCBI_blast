@@ -28,6 +28,7 @@ from .constants import (
     infer_control_category,
     is_control_name,
     is_no_hit,
+    is_sequencing_failed,
     normalize_tag,
     now_iso,
     prefill_no_hit_row,
@@ -257,6 +258,7 @@ def export_annotations_csv(project: Dict[str, Any]) -> bytes:
     writer.writerow(
         [
             "序列编号",
+            "原始编号",
             "命名后样本编号",
             "原始分组",
             "材料类型",
@@ -280,6 +282,7 @@ def export_annotations_csv(project: Dict[str, Any]) -> bytes:
         adv = PK.advice(project, r)
         values = [
             r["id"],
+            r.get("original_code", ""),
             r["group"],
             r.get("source_group", r["group"]),
             g["category"],
@@ -415,10 +418,44 @@ def heal_project_defaults(project: Dict[str, Any]) -> bool:
                 ):
                     changed = True
 
+            if "original_code" not in r:
+                raw_obj = r.get("raw")
+                raw_ocode = str(raw_obj.get("原始编号") or "").strip() if isinstance(raw_obj, dict) else ""
+                if raw_ocode:
+                    r["original_code"] = raw_ocode
+                else:
+                    src_sid = str(r.get("source_sample_id") or "").strip()
+                    qval = str(r.get("query") or "").strip()
+                    rid = str(r.get("id") or "").strip()
+                    r["original_code"] = (
+                        src_sid
+                        if src_sid and src_sid != qval and src_sid != rid and not re.fullmatch(r"R\d{6}", src_sid)
+                        else ""
+                    )
+                changed = True
+
             new_flags = FS.compute_flags(r)
             if r.get("flags") != new_flags:
                 r["flags"] = new_flags
                 changed = True
+
+        # 旧项目中未确认且全部测序失败的非质控组自动排除，避免对外报告出现未做出的样本
+        for gid, g in groups.items():
+            if not isinstance(g, dict) or g.get("confirmed") or g.get("scope") != "include":
+                continue
+            grp_rows = [r for r in rows if isinstance(r, dict) and r.get("group") == gid]
+            if grp_rows and all(is_sequencing_failed(r) for r in grp_rows):
+                g["scope"] = "exclude"
+                g["category"] = "未获有效序列"
+                g["phase"] = "不适用"
+                g["phase_source"] = "auto"
+                g["reason"] = "未获得有效可读序列"
+                changed = True
+                for r in grp_rows:
+                    if not r.get("reviewed") and r.get("included", True):
+                        r["included"] = False
+                        r["exclude_reason"] = "未获得有效可读序列"
+                        changed = True
     return changed
 
 

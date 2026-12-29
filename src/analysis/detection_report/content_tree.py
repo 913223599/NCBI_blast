@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Sequence
 from . import knowledge_contract as KC
 from . import pathogen_kb as PK
 from . import photos as PH
-from .constants import is_no_hit
+from .constants import is_no_hit, is_sequencing_failed
 from .importer import identity_text
 from .taxonomy import catalog, genus_name, species_map, species_name
 
@@ -56,9 +56,41 @@ def _phase_label(group: Dict[str, Any]) -> str:
     return " · ".join(p for p in parts if p) or "—"
 
 
+def _public_species_name(project: Dict[str, Any], row: Dict[str, Any], sp_map: Dict[str, str]) -> str:
+    """对外报告菌名展示：测序失败统一脱敏为专业表述。"""
+    if is_sequencing_failed(row):
+        return "未获得有效序列"
+    return species_name(project, row, mapping=sp_map)
+
+
+def _public_tag(row: Dict[str, Any]) -> str:
+    if is_sequencing_failed(row):
+        return "未获有效序列"
+    return str(row.get("tag", "待判断") or "待判断")
+
+
+def _public_note(row: Dict[str, Any]) -> str:
+    """对外报告备注：过滤自动预填的内部失败沟通语（如浓度低、重测次数）。"""
+    note = str(row.get("note") or "").strip()
+    if not note:
+        return "—"
+    if is_sequencing_failed(row) and (
+        row.get("tag_source") == "auto" or note.startswith(("测序失败", "质控测序失败"))
+    ):
+        return "—"
+    return note
+
+
 def _record_label(project: Dict[str, Any], row: Dict[str, Any], named: bool = False) -> str:
     grp = PH.sample_name(project, row["group"]) if named else str(row["group"])
-    return grp if row["group"] == row["id"] else f"{grp}\n{row['id']}"
+    orig = str(row.get("original_code") or "").strip()
+    rid = str(row.get("id") or "")
+    parts = [grp]
+    if orig and orig != grp and orig != rid:
+        parts.append(f"原编号:{orig}")
+    if rid and rid != grp:
+        parts.append(rid)
+    return "\n".join(parts)
 
 
 def _append_summary(
@@ -187,19 +219,19 @@ def _append_results_section(
         ctrl_rows = [
             [
                 _record_label(project, r, True),
-                species_name(project, r, mapping=sp_map),
+                _public_species_name(project, r, sp_map),
                 "—" if is_no_hit(r) else identity_text(r["identity"]),
-                "测序失败" if "测序失败" in r.get("flags", []) else "未匹配" if is_no_hit(r) else "有匹配结果",
+                "序列质量未达标" if is_sequencing_failed(r) else "未匹配" if is_no_hit(r) else "有匹配结果",
             ]
             for r in controls
         ]
         table(["质控样本 / 序列编号", "首位匹配菌种（候选）", "相似度", "匹配情况"], ctrl_rows, [2800, 2500, 1200, 1800], [2, 3])
         if stats_data["control_hits"]:
             para("质控存在匹配记录，应核实是否为同批实验空白，并结合试剂、培养基及操作背景复查。该结果不能单独确定污染来源或判定整批失效。")
-        elif not any("测序失败" in r.get("flags", []) for r in controls):
+        elif not any(is_sequencing_failed(r) for r in controls):
             para("本次提供的质控记录均未获得匹配结果。")
-        if any("测序失败" in r.get("flags", []) for r in controls):
-            para("质控记录中有测序失败结果，不能作为有效阴性结果；应结合原始质控记录或复测结果核查。")
+        if any(is_sequencing_failed(r) for r in controls):
+            para("质控样本未获得有效可读序列，暂不能作为有效阴性对照，建议结合同批质控记录核查。")
     else:
         para("未提供质控记录，暂不能评价本批相关质控表现。")
     if project.get("qc_review"):
@@ -231,8 +263,8 @@ def _append_appendices(
         data = [
             [
                 _record_label(project, r),
-                species_name(project, r, mapping=sp_map),
-                str(r.get("distribution") or ""),
+                _public_species_name(project, r, sp_map),
+                "—" if is_sequencing_failed(r) else str(r.get("distribution") or ""),
                 identity_text(r.get("identity")),
                 _missing(r.get("evalue")),
                 _missing(r.get("accession")),
@@ -253,7 +285,7 @@ def _append_appendices(
     if final:
         table(
             ["样本 / 序列编号", "菌名", "关注标注", "人工备注"],
-            [[_record_label(project, r), species_name(project, r, mapping=sp_map), r.get("tag", "待判断"), r.get("note") or "—"] for r in rows],
+            [[_record_label(project, r), _public_species_name(project, r, sp_map), _public_tag(r), _public_note(r)] for r in rows],
             [1900, 2300, 1900, 2200],
         )
     else:
@@ -262,10 +294,10 @@ def _append_appendices(
             [
                 [
                     _record_label(project, r),
-                    species_name(project, r, mapping=sp_map),
+                    _public_species_name(project, r, sp_map),
                     "已复核" if r.get("reviewed") else "待复核",
-                    r.get("tag", "待判断"),
-                    r.get("note") or "—",
+                    _public_tag(r),
+                    _public_note(r),
                 ]
                 for r in rows
             ],
@@ -401,7 +433,10 @@ def build(
     single_excluded = [r for r in project["rows"] if project["groups"][r["group"]]["scope"] == "include" and not r.get("included", True)]
     if excluded or single_excluded:
         parts = [f"{g['id']}（{g['total']}条）：{g.get('reason') or '人工排除'}" for g in excluded]
-        parts.extend(f"{r['id']}：{r.get('exclude_reason') or '单条人工排除'}" for r in single_excluded)
+        parts.extend(
+            f"{r['id']}：{'未获得有效可读序列' if is_sequencing_failed(r) else (r.get('exclude_reason') or '单条人工排除')}"
+            for r in single_excluded
+        )
         para("排除范围：" + "；".join(parts) + "。")
 
     para("二 检测方法" + ("与样本附图" if pictures else ""), "h1")

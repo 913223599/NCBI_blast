@@ -134,11 +134,29 @@ def test_sangon_bridge_reads_blast_subdir_and_sequencing_failed_rows(tmp_path) -
         ",-8,测序失败 浓度低,-,测序失败,-,,,-,-,-,",
     ]
     csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8-sig")
+    # 写入 .sangon_order_manifest.json 模拟生工页面已保存的原始编号映射
+    (order_dir / ".sangon_order_manifest.json").write_text(
+        json.dumps(
+            {
+                "samples": [
+                    {"sample_no": "-1", "original_code": "YB-01"},
+                    {"sample_no": "-8", "original_code": "质控"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
     store = ProjectStore(tmp_path / "storage")
     project = import_from_sangon_order(order_dir, store=store)
     assert project["source_sangon_order"] == "20261224_2140642333"
     assert len(project["rows"]) == 8
+    by_id = {r["id"]: r for r in project["rows"]}
+    assert by_id["-1"]["original_code"] == "YB-01"
+    assert by_id["-1"]["query"] == "-1"
+    assert by_id["-2"]["original_code"] == ""
+    assert by_id["-8"]["original_code"] == "质控"
     failed_rows = [r for r in project["rows"] if r["id"] in ("-5", "-7", "-8")]
     assert len(failed_rows) == 3
     for fr in failed_rows:
