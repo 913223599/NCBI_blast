@@ -216,16 +216,6 @@
   background: #f0fdf4;
 }
 
-.wb-dialog-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 9999;
-}
-
 .wb-dialog-content {
   background: #ffffff;
   border-radius: 12px;

@@ -1,37 +1,6 @@
 @import './shared.css';
 
-/* 分组配置模态弹窗 */
-.group-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.6);
-  backdrop-filter: blur(4px);
-  z-index: 10005;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.group-modal-card {
-  width: 90vw;
-  max-width: 760px;
-  max-height: 85vh;
-  background: white;
-  border-radius: 16px;
-  box-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.25);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid #e2e8f0;
-}
-.group-modal-header {
-  padding: 16px 22px;
-  border-bottom: 1px solid #e2e8f0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: #f8fafc;
-}
+/* 分组配置模态弹窗内部样式（外框由 BioDialog 接管） */
 .header-title-wrap {
   display: flex;
   align-items: center;

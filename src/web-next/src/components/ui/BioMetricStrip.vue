@@ -14,6 +14,7 @@ export interface BioMetricItem {
   clickable?: boolean
   active?: boolean
   testId?: string
+  valueTestId?: string
 }
 
 withDefaults(
@@ -48,8 +49,11 @@ const emit = defineEmits<{
         :class="[`tone-${item.tone || 'blue'}`, { 'is-active': item.active }]"
         @click="emit('select', item, idx)"
       >
-        <span class="bio-metric-label">{{ item.label }}</span>
-        <strong class="bio-metric-value">{{ item.value }}</strong>
+        <div class="bio-metric-head">
+          <slot name="icon" :item="item" />
+          <span class="bio-metric-label">{{ item.label }}</span>
+        </div>
+        <strong class="bio-metric-value" :data-testid="item.valueTestId">{{ item.value }}</strong>
         <small v-if="item.sub" class="bio-metric-sub">{{ item.sub }}</small>
       </button>
       <div
@@ -58,8 +62,11 @@ const emit = defineEmits<{
         class="bio-metric-card"
         :class="[`tone-${item.tone || 'blue'}`, { 'is-active': item.active }]"
       >
-        <span class="bio-metric-label">{{ item.label }}</span>
-        <strong class="bio-metric-value">{{ item.value }}</strong>
+        <div class="bio-metric-head">
+          <slot name="icon" :item="item" />
+          <span class="bio-metric-label">{{ item.label }}</span>
+        </div>
+        <strong class="bio-metric-value" :data-testid="item.valueTestId">{{ item.value }}</strong>
         <small v-if="item.sub" class="bio-metric-sub">{{ item.sub }}</small>
       </div>
     </template>
@@ -95,6 +102,11 @@ const emit = defineEmits<{
   text-align: left;
   min-width: 0;
   box-sizing: border-box;
+}
+.bio-metric-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .bio-metric-strip.is-compact .bio-metric-card {
   padding: 8px 10px;

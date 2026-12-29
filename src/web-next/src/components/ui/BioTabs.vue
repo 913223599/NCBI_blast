@@ -19,10 +19,14 @@ withDefaults(
     items: BioTabItem[]
     ariaLabel?: string
     variant?: 'underline' | 'pill'
+    size?: 'sm' | 'md'
+    tabClass?: string
   }>(),
   {
     ariaLabel: '选项切换',
     variant: 'underline',
+    size: 'md',
+    tabClass: '',
   }
 )
 
@@ -39,7 +43,7 @@ function selectTab(item: BioTabItem): void {
 </script>
 
 <template>
-  <div class="bio-tabs-bar" :class="`variant-${variant}`">
+  <div class="bio-tabs-bar" :class="[`variant-${variant}`, `size-${size}`]">
     <div class="bio-tablist" role="tablist" :aria-label="ariaLabel">
       <button
         v-for="item in items"
@@ -48,6 +52,7 @@ function selectTab(item: BioTabItem): void {
         role="tab"
         :data-testid="item.testId"
         class="bio-tab-btn"
+        :class="[tabClass, { active: modelValue === item.value }]"
         :aria-selected="modelValue === item.value ? 'true' : 'false'"
         :disabled="item.disabled"
         @click="selectTab(item)"
@@ -74,6 +79,10 @@ function selectTab(item: BioTabItem): void {
 }
 .bio-tabs-bar.variant-underline {
   border-bottom: 1px solid var(--border-color, #e2e8f0);
+}
+.bio-tabs-bar.size-sm .bio-tab-btn {
+  padding: 5px 10px;
+  font-size: 12px;
 }
 .bio-tablist {
   display: flex;

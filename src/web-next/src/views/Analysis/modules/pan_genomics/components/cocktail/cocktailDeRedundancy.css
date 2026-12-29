@@ -712,42 +712,10 @@
 }
 
 /* ========================================================================= */
-/* 4. 解释抽屉层 (Decision Drawer) */
+/* 4. 解释抽屉层内部样式（外框与遮罩由 BioDrawer 接管） */
 /* ========================================================================= */
-.drawer-overlay {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  background: rgba(15, 23, 42, 0.35);
-  z-index: 1000;
-  display: flex;
-  justify-content: flex-end;
-}
-
 .decision-drawer {
-  width: 420px;
-  max-width: 90vw;
-  background: #ffffff;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  box-shadow: -4px 0 20px rgba(0, 0, 0, 0.15);
-  animation: slideInRight 0.2s ease-out;
-}
-
-@keyframes slideInRight {
-  from { transform: translateX(100%); }
-  to { transform: translateX(0); }
-}
-
-.drawer-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 16px 20px;
-  border-bottom: 1px solid #e2e8f0;
+  width: 440px;
 }
 
 .drawer-title-box {

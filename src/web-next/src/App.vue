@@ -195,8 +195,8 @@ onUnmounted(() => {
 <style>
 #bio-station {
   display: flex;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: var(--bg-page);
   font-family: 'Inter', 'Segoe UI', -apple-system, sans-serif;

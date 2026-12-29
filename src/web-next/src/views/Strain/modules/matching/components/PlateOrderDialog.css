@@ -1,25 +1,4 @@
-.order-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  background: rgba(15, 23, 42, 0.42);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-
-.order-shell {
-  width: min(900px, 96vw);
-  max-height: 92vh;
-  background: #f8fafc;
-  border-radius: 10px;
-  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.3);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
+/* 外框与遮罩由 BioDialog 接管 */
 .order-header {
   display: flex;
   align-items: flex-start;

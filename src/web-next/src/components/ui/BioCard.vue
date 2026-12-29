@@ -12,6 +12,7 @@ const props = withDefaults(
     collapsible?: boolean
     defaultCollapsed?: boolean
     muted?: boolean
+    toggleClass?: string
   }>(),
   {
     title: '',
@@ -20,6 +21,7 @@ const props = withDefaults(
     collapsible: false,
     defaultCollapsed: false,
     muted: false,
+    toggleClass: '',
   }
 )
 
@@ -49,6 +51,7 @@ function toggleCollapsed(): void {
           v-if="collapsible"
           type="button"
           class="bio-card-toggle"
+          :class="toggleClass"
           :aria-expanded="!isCollapsed"
           @click="toggleCollapsed"
         >

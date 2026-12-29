@@ -347,11 +347,7 @@
   margin-left: 2px;
 }
 .spin-anim {
-  animation: spin-kf 1s linear infinite;
-}
-@keyframes spin-kf {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  animation: bio-spin 1s linear infinite;
 }
 .tag-dominant-star {
   background: #fef3c7;

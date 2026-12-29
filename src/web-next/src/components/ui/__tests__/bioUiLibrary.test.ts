@@ -7,6 +7,7 @@ import {
   BioDrawer,
   BioEmptyState,
   BioMetricStrip,
+  BioPagination,
   BioStatusBadge,
   BioTabs,
 } from '../index'
@@ -182,6 +183,28 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     expect(toggle.attributes('aria-expanded')).toBe('true')
   })
 
+  it('BioPagination 应支持页码切换、每页条数切换与全部显示模式', async () => {
+    const wrapper = mount(BioPagination, {
+      props: {
+        total: 120,
+        page: 2,
+        pageSize: 20,
+        pageSizeOptions: [20, 50, -1],
+        prevTestId: 'unit-pg-prev',
+        nextTestId: 'unit-pg-next',
+      },
+    })
+    expect(wrapper.text()).toContain('120')
+    expect(wrapper.text()).toContain('2 / 6')
+    await wrapper.find('[data-testid="unit-pg-next"]').trigger('click')
+    expect(wrapper.emitted('update:page')?.[0]).toEqual([3])
+
+    const sel = wrapper.find('select.bio-pg-select')
+    await sel.setValue('50')
+    expect(wrapper.emitted('update:pageSize')?.[0]).toEqual([50])
+    expect(wrapper.emitted('update:page')?.[1]).toEqual([1])
+  })
+
   it('架构守卫：components/ui 与 components/workbench 全部组件必须经 index.ts 注册导出，且全仓无冗余原生 dialog ARIA', async () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
@@ -205,18 +228,21 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     // 1. 原生 <dialog> 不含冗余 role="dialog" 或 aria-modal；
     // 2. 模板中无伪弹窗 role="dialog" / aria-modal；
     // 3. 禁止新增手写 modal-backdrop / modal-overlay / drawer-overlay / drawer-backdrop（唯一白名单：embedded 双态 DiversityAnalysisModal）
-    // 4. Vue SFC 禁重复声明 @keyframes spin
+    // 4. Vue SFC 与外部 CSS 禁重复声明 @keyframes spin / spin-kf，且外置 CSS 禁残留手写全屏遮罩类
     const srcRoot = path.resolve(__dirname, '../../..')
     const dialogTagRe = /<dialog\b[^>]*>/g
     const pseudoDialogRe = /<(?!dialog\b)[a-zA-Z0-9-]+\b[^>]*\b(?:role\s*=\s*["']dialog["']|aria-modal\s*=)[^>]*>/g
     const handOverlayRe = /<div\b[^>]*class\s*=\s*["'](?:[^"']*\s)?(?:modal-backdrop|modal-overlay|drawer-overlay|drawer-backdrop)(?:\s[^"']*)?["'][^>]*>/g
-    const dupSpinRe = /@keyframes\s+spin\b/
+    const dupSpinRe = /@keyframes\s+(?:spin|spin-kf)\b/
+    const deadCssOverlayRe = /\.(?:modal-backdrop|modal-overlay|drawer-overlay|drawer-backdrop|order-overlay|group-modal-backdrop|wb-dialog-overlay)\s*\{/
     const overlayAllowlist = new Set(['components/blast/DiversityAnalysisModal.vue'])
+    const cssOverlayAllowlist = new Set(['components/blast/diversity/styles/shell.css'])
 
     const violations: string[] = []
     const pseudoViolations: string[] = []
     const overlayViolations: string[] = []
     const spinViolations: string[] = []
+    const deadCssOverlayViolations: string[] = []
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === '__tests__' || entry.name === 'node_modules') continue
@@ -225,8 +251,19 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
           walk(full)
           continue
         }
-        if (!entry.name.endsWith('.vue')) continue
         const rel = path.relative(srcRoot, full).replace(/\\/g, '/')
+        if (entry.name.endsWith('.css')) {
+          if (rel === 'assets/styles/global.css') continue
+          const css = fs.readFileSync(full, 'utf-8')
+          if (dupSpinRe.test(css)) {
+            spinViolations.push(rel)
+          }
+          if (!cssOverlayAllowlist.has(rel) && deadCssOverlayRe.test(css)) {
+            deadCssOverlayViolations.push(rel)
+          }
+          continue
+        }
+        if (!entry.name.endsWith('.vue')) continue
         const content = fs.readFileSync(full, 'utf-8')
         const tplMatch = content.match(/<template\b[^>]*>([\s\S]*?)<\/template>/)
         const tpl = tplMatch?.[1] || ''
@@ -257,5 +294,6 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     expect(pseudoViolations).toEqual([])
     expect(overlayViolations).toEqual([])
     expect(spinViolations).toEqual([])
+    expect(deadCssOverlayViolations).toEqual([])
   })
 })

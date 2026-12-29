@@ -6,7 +6,7 @@
  * - 通过 closedby="any" + pointerdown/pointerup 坐标边界检测提供跨浏览器遮罩点击关闭
  * - 使用 overscroll-behavior: contain 阻断模态背景滚动链
  */
-import { nextTick, onMounted, onUnmounted, ref, useId, watch } from 'vue'
+import { computed, h, nextTick, onActivated, onMounted, onUnmounted, ref, Teleport, useId, watch, type Component, type SetupContext } from 'vue'
 import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 
 const props = withDefaults(
@@ -19,6 +19,8 @@ const props = withDefaults(
     showCloseButton?: boolean
     bodyPadding?: boolean
     teleport?: boolean
+    mountWhenClosed?: boolean
+    titleId?: string
     dialogTestId?: string
     closeTestId?: string
     dialogClass?: string
@@ -32,6 +34,8 @@ const props = withDefaults(
     showCloseButton: true,
     bodyPadding: true,
     teleport: false,
+    mountWhenClosed: false,
+    titleId: '',
     dialogTestId: undefined,
     closeTestId: undefined,
     dialogClass: '',
@@ -45,7 +49,8 @@ const emit = defineEmits<{
 }>()
 
 const dialogRef = ref<HTMLDialogElement | null>(null)
-const headingId = `bio-dlg-title-${useId()}`
+const fallbackHeadingId = `bio-dlg-title-${useId()}`
+const headingId = computed(() => props.titleId || fallbackHeadingId)
 let pressedOutside = false
 let boundDialog: HTMLDialogElement | null = null
 
@@ -127,7 +132,9 @@ watch(
     bindPointerListeners(dlg)
     if (dlg && props.open) {
       await nextTick()
-      safeShowModal(dlg)
+      if (props.open && dialogRef.value === dlg) {
+        safeShowModal(dlg)
+      }
     }
   },
   { flush: 'post' }
@@ -136,13 +143,17 @@ watch(
 watch(
   () => props.open,
   async (isOpen) => {
+    if (!isOpen) {
+      if (dialogRef.value) {
+        safeCloseDialog(dialogRef.value)
+      }
+      return
+    }
     await nextTick()
+    if (!props.open) return
     const dlg = dialogRef.value
-    if (!dlg) return
-    if (isOpen) {
+    if (dlg) {
       safeShowModal(dlg)
-    } else {
-      safeCloseDialog(dlg)
     }
   }
 )
@@ -155,6 +166,19 @@ onMounted(() => {
   }
 })
 
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && dialogRef.value && !dialogRef.value.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+const OptionalTeleport = (
+  tpProps: { enabled: boolean },
+  { slots }: SetupContext
+) => (tpProps.enabled ? h(Teleport as unknown as Component, { to: 'body' }, slots.default?.()) : slots.default?.())
+
 onUnmounted(() => {
   window.removeEventListener('keydown', handleFallbackEscape)
   if (dialogRef.value) {
@@ -165,9 +189,9 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <Teleport to="body" :disabled="!teleport">
+  <OptionalTeleport :enabled="teleport">
     <dialog
-      v-if="open"
+      v-if="open || mountWhenClosed"
       ref="dialogRef"
       :data-testid="dialogTestId"
       class="bio-dialog"
@@ -177,7 +201,7 @@ onUnmounted(() => {
       @close="handleNativeClose"
       @cancel="handleNativeCancel"
     >
-      <div class="bio-dialog-surface" :class="surfaceClass">
+      <div v-if="open || mountWhenClosed" class="bio-dialog-surface" :class="surfaceClass">
         <header v-if="title || $slots.header || showCloseButton" class="bio-dialog-header">
           <div class="bio-dialog-heading">
             <slot name="header">
@@ -209,7 +233,7 @@ onUnmounted(() => {
         </footer>
       </div>
     </dialog>
-  </Teleport>
+  </OptionalTeleport>
 </template>
 
 <style scoped>

@@ -118,11 +118,7 @@
   border: 2px solid #ffffff;
   border-top-color: transparent;
   border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
+  animation: bio-spin 0.8s linear infinite;
 }
 
 /* 2. 一体化样本库控制台 */
@@ -426,79 +422,7 @@
   cursor: pointer;
 }
 
-/* 4. 高级模态框 */
-.modal-backdrop {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
-  z-index: 2000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  backdrop-filter: blur(2px);
-}
-
-.modal-container {
-  background: #ffffff;
-  width: 800px;
-  max-width: 92vw;
-  max-height: 85vh;
-  border-radius: 12px;
-  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.2);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  animation: modalScaleUp 0.18s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-@keyframes modalScaleUp {
-  from { opacity: 0; transform: scale(0.95); }
-  to { opacity: 1; transform: scale(1); }
-}
-
-.modal-header {
-  padding: 14px 20px;
-  border-bottom: 1px solid #e2e8f0;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: #f8fafc;
-}
-
-.modal-title-group h3 {
-  margin: 0;
-  font-size: 16px;
-  color: #0f172a;
-}
-
-.modal-subtitle {
-  font-size: 12px;
-  color: #64748b;
-}
-
-.btn-close-modal {
-  border: none;
-  background: none;
-  font-size: 20px;
-  color: #94a3b8;
-  cursor: pointer;
-}
-
-.btn-close-modal:hover {
-  color: #ef4444;
-}
-
-.modal-body {
-  padding: 16px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  flex: 1;
-  min-height: 0;
-}
+/* 4. 高级模态框内部样式（外框由 BioDialog 接管） */
 
 .modal-toolbar {
   display: flex;

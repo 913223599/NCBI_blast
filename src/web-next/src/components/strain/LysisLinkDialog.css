@@ -1,27 +1,4 @@
-.lysis-dialog-overlay {
-  position: fixed;
-  inset: 0;
-  /* 高于样本详情弹窗（.wb-dialog-overlay 为 9999），保证叠层打开时登记弹窗始终可操作 */
-  z-index: 10000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(15, 23, 42, 0.5);
-  backdrop-filter: blur(2px);
-}
-
-.lysis-dialog {
-  width: min(1040px, 100%);
-  max-height: 90vh;
-  display: flex;
-  flex-direction: column;
-  background: #ffffff;
-  border-radius: 16px;
-  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.3);
-  overflow: hidden;
-}
-
+/* 外框与遮罩由 BioDialog 原生 <dialog> 接管，lysis-dialog-overlay 仅作为 dialogClass 测试锚点 */
 .lysis-dialog-header {
   display: flex;
   align-items: flex-start;
