@@ -8,7 +8,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from . import animal_knowledge as AK
-from .constants import HOSTS, NO_HIT_RE, TAGS, is_sequencing_failed, norm_text, normalize_tag
+from .constants import HOSTS, NO_HIT_RE, TAGS, is_no_hit, is_sequencing_failed, norm_text, normalize_tag
 from .paths import get_resource_dir, get_storage_root
 
 _LIB_CACHE: Optional[Dict[str, Any]] = None
@@ -330,7 +330,7 @@ def advice(
     if is_sequencing_failed(row):
         association = "测序失败"
         tag = "测序失败"
-        priority = "核查测序结果或重测"
+        priority = "核查测序峰图与原始记录"
     elif unmatched:
         association = "未匹配"
         tag = "未匹配"
@@ -462,7 +462,13 @@ def context(project: Dict[str, Any], store: Optional[AK.Store] = None) -> List[D
     result: List[Dict[str, Any]] = []
     for row in project["rows"]:
         latin = row.get("latin")
-        if latin in seen or project["groups"][row["group"]]["scope"] != "include" or not row.get("included", True):
+        if (
+            not latin
+            or is_no_hit(row)
+            or latin in seen
+            or project["groups"][row["group"]]["scope"] != "include"
+            or not row.get("included", True)
+        ):
             continue
         seen.add(latin)
         adv = advice(project, row, store=store)

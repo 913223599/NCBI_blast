@@ -1,8 +1,8 @@
-# 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.162）
+# 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.163）
 
 日期：2026-12-29
 
-本文档记录 `v2.7.156` – `v2.7.162` 的工程迭代与排错留档，涵盖 16S 检测报告工作台增强、生工 16S 跨设备订单明细同步修复、系统 LLM 配置解析统一、网页版 AI 发送回调全链路修复、提示词书面语校准、多模型协同审校异常修复及无菌落生长样本组与附图全链路优化。
+本文档记录 `v2.7.156` – `v2.7.163` 的工程迭代与排错留档，涵盖 16S 检测报告工作台增强、生工 16S 跨设备订单明细同步修复、系统 LLM 配置解析统一、网页版 AI 发送回调全链路修复、提示词书面语重构与防口语化静态校验、多模型协同审校异常修复及无菌落生长样本组与附图全链路优化。
 
 ## 1. v2.7.156（`0e01212`）：旧项目自愈、实时宿主识别与 6×6 cm 双栏附图裁切
 
@@ -100,4 +100,18 @@
   - `StepGroupingAndReview.vue` 与 `StepPhotoManager.vue`：双入口新增批量补录无菌落样本（支持逗号/顿号/空格一次填多个，回车过滤 IME），支持编辑培养说明、删除空手工组，胶囊带「无菌落」标识并优先读取 `photo.group_ids`。
   - `StepPhotoManager.vue` 与 `detectionReport.css`：文件选择器放行 `.jfif`，卡片文件名改为单行省略号截断并悬停显示完整名称。
 - **验证**：后端 `ruff` + `pyright`（0 errors）+ 4 份检测报告离线测试（31 passed）；前端 `vitest`（13 passed）+ `eslint`（0 errors）+ `vue-tsc -b && vite build` 通过。
+
+## 8. v2.7.163：检测报告提示词反口语化重构、上下文脱敏与静态口语校验
+
+- **根因诊断**：
+  1. 原 `knowledge_prompt.md`、`knowledge_template.json` 与协同审校角色指令中直接枚举十余个口语词及整段口语反例，触发大模型的负向举例反诱导效应（将生成语域锚定至日常对话分布）；
+  2. `pathogen_kb.py:context()` 与 `project_store.py:build_ai_prompt()` 将无匹配/测序失败记录以 `"测序失败"` 传入上下文 JSON，且 `ai_llm_client.py` 系统提示未设定正式检测报告角色；
+  3. 后置静态校验 `knowledge_contract.py` 未覆盖内部返工措辞拦截与口语化表达预警。
+- **改动**：
+  - `src/resources/detection_report/knowledge_prompt.md` 与 `knowledge_template.json`（升级至 `1.7`）：移除全部口语反例整句与口语词黑名单，提示词全文统一为正式科技检测报告书面语，改用 3 条涵盖检出解读、局限质控与后续建议的书面语正向句式示范，明确锁定第三方检测机构正式书面报告体与第三人称陈述句。
+  - `src/analysis/detection_report/ai_llm_client.py`：新增并导出正式书面语角色 `SYSTEM_PROMPT`。
+  - `src/backend/routes/other_tools_modules/detection_report_routes.py`：同步净化多模型协同审校 `dr_drafter` / `dr_reviewer` 角色指令。
+  - `src/analysis/detection_report/pathogen_kb.py` 与 `project_store.py`：`context()` 跳过无匹配/测序失败记录，`advice()` 优先级改写为「核查测序峰图与原始记录」，`build_ai_prompt()` 中质控无效序列脱敏为「未获得有效可读序列」。
+  - `src/analysis/detection_report/knowledge_contract.py`：`text_errors()` 新增拦截内部返工/自贬措辞（`重新送样`、`重新反应`、`重测质控`、`测序失败`、`已测序N次`）；`quality_warnings()` 新增口语化表达静态告警。
+- **验证**：后端 `ruff` + `pyright`（0 errors）+ 检测报告及网关离线单测（35 passed）；历史旧口语文本与最新上下文脱敏均完成离线核验。
 

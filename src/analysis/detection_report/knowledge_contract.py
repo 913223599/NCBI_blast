@@ -157,6 +157,14 @@ def normalize_text(value: str) -> str:
     return tidy_punctuation(text)
 
 
+_INTERNAL_LAB_JARGON_RE = re.compile(
+    r"重新送样|重新反应|重测质控|已测序\d+次|测序失败"
+)
+_COLLOQUIAL_STYLE_RE = re.compile(
+    r"没跑通|打折扣|还得|当线索|看吃料|留心观察|没啥|说不准|光靠|别按|别直接|先别|先看着|顺便|压根|挺接近|不太好分|对不上|跑出来|查一查|放一起看|先查一下"
+)
+
+
 def text_errors(text: Any, topic: str, allow_empty: bool = False) -> List[str]:
     if not isinstance(text, str):
         return [f"{topic}正文须为文本"]
@@ -174,6 +182,8 @@ def text_errors(text: Any, topic: str, allow_empty: bool = False) -> List[str]:
         issues.append(f"{topic}含额外标题、列表、标记或正文链接")
     if re.search(r"你好|您好|作为(?:一个)?AI|我认为|我建议|希望以上|综上所述", stripped, re.I):
         issues.append(f"{topic}含对话用语或套话，请改为报告书面语")
+    if _INTERNAL_LAB_JARGON_RE.search(stripped):
+        issues.append(f"{topic}含内部实验或返工措辞，请改为规范对外报告书面语（如「未获得有效可读序列」）")
     return issues
 
 
@@ -364,6 +374,10 @@ def quality_warnings(knowledge: Dict[str, Any]) -> List[str]:
     warnings: List[str] = []
     if re.search(r"采样日期|收样日期|委托方|报告编号|审核人|报告格式|基础信息", str(knowledge.get("recommendations", ""))):
         warnings.append("后续核实建议只讨论检测结果核实；报告基础信息请在项目信息页处理")
+    for topic, body in texts:
+        m = _COLLOQUIAL_STYLE_RE.search(body)
+        if m:
+            warnings.append(f"{topic}存在口语化表述（如「{m.group(0)}」），建议改写为正式检测报告书面语")
     for idx, (a, x) in enumerate(texts):
         for b, y in texts[idx + 1:]:
             if min(len(x), len(y)) > 30 and difflib.SequenceMatcher(None, x, y).ratio() > 0.8:

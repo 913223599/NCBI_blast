@@ -105,9 +105,12 @@ def test_photo_external_storage_and_no_prompt_leak(tmp_path) -> None:
     assert "base64" not in prompt.lower()
     assert "QCHI-KNOWLEDGE-1.1" in prompt
     assert "书面语" in prompt
-    assert "禁止口语化" in prompt
+    assert "第三人称" in prompt
     assert "要不要重测" not in prompt
     assert "未获得有效可读序列" in prompt
+    # 消除口语反例“粉红大象效应”：提示词中不应包含口语反例整句与具体口语词清单
+    for colloquial_example in ("吃料正常", "留心观察就行", "没跑通", "打折扣", "当线索用", "没啥要紧"):
+        assert colloquial_example not in prompt
     # 嵌入 JSON 使用紧凑格式，无多余缩进空白
     assert '{\n  "检测对象":' not in prompt
     assert '"检测对象":"鳜鱼"' in prompt
@@ -642,4 +645,57 @@ def test_no_growth_sample_photo_binding_report_and_ai_prompt(tmp_path) -> None:
         )
         assert "2205" not in snap_del["project"]["groups"]
         assert snap_del["project"]["photos"][0]["group_ids"] == ["2202"]
+
+
+def test_prompt_formal_register_context_sanitization_and_colloquial_warnings() -> None:
+    from src.analysis.detection_report import ai_llm_client as ALC
+    from src.analysis.detection_report import knowledge_contract as KC
+    from src.analysis.detection_report import project_store as PS
+    from src.analysis.detection_report.importer import build_project_from_table
+
+    # 1. 上下文 JSON 不应把「测序失败」作为候选菌名或质控首位匹配喂给 AI
+    header = "样本编号,查询序列,鉴定物种(中文翻译),鉴定概率分布(中文翻译),原始鉴定物种(拉丁文),相似度 (Identity),E值,访问号"
+    csv_bytes = (
+        "\n".join(
+            [
+                header,
+                "2201-1,q1,地衣芽孢杆菌,地衣芽孢杆菌(100%),Bacillus licheniformis,99.30%,0.00E+00,NR_1",
+                "2204-5,q2,测序失败 浓度低,-,测序失败,-,-,-",
+                "空白,q3,测序失败 浓度低,-,测序失败,-,-,-",
+            ]
+        )
+        + "\n"
+    ).encode("utf-8-sig")
+    project = build_project_from_table(csv_bytes, "seq_fail_ctx.csv")
+    prompt = PS.build_ai_prompt(project)
+    assert '"候选种":"测序失败"' not in prompt
+    assert '"首位匹配":"测序失败"' not in prompt
+    assert '"首位匹配":"未获得有效可读序列"' in prompt
+
+    # 2. LLM API 直连系统提示词明确锁定正式检测报告书面语角色
+    assert "书面语" in ALC.SYSTEM_PROMPT
+    assert "第三人称" in ALC.SYSTEM_PROMPT
+
+    # 3. 静态校验：内部重测措辞被 check_knowledge 拦截；口语表达被 quality_warnings 精准预警
+    formal_k = _valid_knowledge()
+    assert KC.quality_warnings(formal_k) == []
+
+    internal_k = dict(formal_k)
+    internal_k["limitations"] = (
+        "16S 鉴定局限：16S rRNA序列比对仅提供候选鉴定线索。\n\n"
+        "数量与对比说明：\n\n"
+        "质控情况说明：空白对照测序失败，建议重新送样并重测质控。"
+    )
+    errs = KC.check_knowledge(internal_k, include_references=False)
+    assert any("内部" in e or "书面语" in e for e in errs)
+
+    colloquial_k = dict(formal_k)
+    colloquial_k["recommendations"] = (
+        "建议优先核查：光靠这次结果说不准，先别急着下结论，还得查一查。\n\n"
+        "建议补充检查：\n\n"
+        "结果参考提醒："
+    )
+    warns = KC.quality_warnings(colloquial_k)
+    assert any("口语" in w and "建议优先核查" in w for w in warns)
+
 

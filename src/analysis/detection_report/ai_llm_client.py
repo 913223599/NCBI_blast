@@ -17,6 +17,13 @@ from .paths import load_report_config
 
 logger = logging.getLogger(__name__)
 
+SYSTEM_PROMPT = (
+    "你是第三方微生物检测实验室的正式检测报告撰写专家。"
+    "正文全程采用简明、客观、精确的中文科技检测报告书面语与第三人称陈述句，"
+    "保持专业严谨语域，不使用日常对话、口语缩略、第二人称祈使语气、空泛套话及内部实验返工措辞。"
+    "仅输出符合 QCHI-KNOWLEDGE-1.1 规范的 JSON 对象，不要包含代码围栏或额外说明。"
+)
+
 
 def _is_reasoning_model(model: str) -> bool:
     low = model.lower()
@@ -86,7 +93,7 @@ def _call_openai_compatible(prompt: str, api_key: str, model: str, base_url: str
     endpoint = f"{clean_base}/chat/completions"
     validate_http_url(endpoint)
     messages = [
-        {"role": "system", "content": "仅输出符合 QCHI-KNOWLEDGE-1.1 规范的 JSON 对象，不要包含代码围栏或额外说明。"},
+        {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
     ]
     try:

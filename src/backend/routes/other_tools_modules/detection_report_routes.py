@@ -646,7 +646,7 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
                 name="16S 报告起草员",
                 provider=req.draft_provider,
                 model=req.draft_model,
-                instructions="你负责撰写正式的 16S rRNA 检测报告解读。请根据项目数据采用简明、客观、精确的中文书面语完成三节九段初稿；既禁用空泛套话与重复免责声明，也禁止口语化表达（如「没跑通」「打折扣」「还得」「看吃料」）以及「测序失败/重测质控/重新送样」等内部沟通措辞。严格保留模板 JSON 与九主题结构。",
+                instructions="你是第三方微生物检测实验室的正式检测报告撰写专家。请依据本批项目数据，全程采用简明、客观、精确的中文科技检测报告书面语与第三人称陈述句完成三节九段初稿；保持专业严谨语域，不使用口语表达、对话或祈使语气、空泛套话及内部实验返工措辞。严格保留模板 JSON 与九项固定主题结构。",
                 output_format="text",
             ),
         )
@@ -656,7 +656,7 @@ async def start_collaborative_review(req: DetectionReportCollabRequest) -> Dict[
                 name="16S 报告审校员",
                 provider=req.review_provider,
                 model=req.review_model,
-                instructions="请审校上游初稿：核对数据事实不越界（16S 仅作候选线索，不编造症状或结论）；删去冗长 AI 套话与重复免责声明，并将口语化或内部沟通措辞（如「测序失败/没跑通/打折扣/重测质控/重新送样」）改写为简明、客观、精确的检测报告书面语（如「未获得有效可读序列」「暂不能作为有效阴性对照」）。确保 JSON 键名与九主题格式完整无误，直接输出定稿。",
+                instructions="你是第三方微生物检测实验室的报告质量审校专家。请逐段审校上游初稿：核验所有数据事实与宿主范围不越界；将任何口语化词汇、聊天或第二人称祈使句式、空泛套话及内部实验返工措辞，全部修订为简明、客观、精确的第三人称检测报告正式书面语（对无效序列统一表述为「未获得有效可读序列」「暂不能作为有效阴性对照」）。确认 JSON 键名与九项固定主题完整无误后直接输出定稿。",
                 output_format="text",
             ),
         )

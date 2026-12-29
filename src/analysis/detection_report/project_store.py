@@ -251,7 +251,11 @@ def build_ai_prompt(project: Dict[str, Any]) -> str:
             if any(flag in r.get("flags", []) for flag in ("候选种不确定", "相似度待复核"))
         ],
         "质控": [
-            {"编号": r["id"], "首位匹配": r["latin"], "相似度": r["identity"]}
+            {
+                "编号": r["id"],
+                "首位匹配": "未获得有效可读序列" if is_sequencing_failed(r) else r["latin"],
+                "相似度": r["identity"],
+            }
             for r in project["rows"]
             if project["groups"][r["group"]]["scope"] == "control"
         ],
