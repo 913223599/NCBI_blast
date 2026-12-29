@@ -1,17 +1,17 @@
 # NCBI Bio-Station 项目架构与契约
 
 ## 1. 核心目录与版本事实源
-- **后端 (`src/`)**：FastAPI `src/backend/api_server.py`、核心 `src/core/`、分析 `src/analysis/`、组装 `src/assembly/`、系统发育 `src/phylo/`。
+- **后端 (`src/`)**：FastAPI `src/backend/api_server.py`、核心 `src/core/`（含统一 AI 网关 `ai_gateway/`）、分析 `src/analysis/`（含 16S 检测报告 `detection_report/`）、组装 `src/assembly/`（含内置 NGCS 与 `ngcs/native/` C++20 核心）、系统发育 `src/phylo/`、科研绘图 `src/figure_studio/`、前噬菌体推理 `src/phage_discovery/`、远端运维 `src/ops/`。
 - **前端 (`src/web-next/`)**：Vue 3 + TS + Pinia + Router，桥接 `src/web-next/src/bridge/`，产物 `src/web-next/dist/`。
-- **桌面壳 (`electron-shell/`)**：`main.js`、`preload.js`、`dev-runner.js`、`electron-builder.config.js`。
+- **桌面壳 (`electron-shell/`)**：`main.js`、`preload.js`、`ai_helper_window.js`、`security_utils.js`、`dev-runner.js`、`electron-builder.config.js`。
 - **版本事实源**：[version.json](version.json)，通过 [scripts/sync_version.mjs](scripts/sync_version.mjs) 同步包清单与兜底常量。
 
 ## 2. 项目硬约束
 1. **单向依赖**：`src/core/` 禁导 `src/backend/`；`src/backend/routes/` 保持薄路由，禁导 `src.backend.api_server`。
 2. **安全守卫**：外部 HTTP 请求经 [src/core/http_guard.py](src/core/http_guard.py)；归档解压经 [src/utils/archive_guard.py](src/utils/archive_guard.py)。
-3. **离线 CI 兼容**：`playwright`、`openpyxl`、`torch`、`pyrodigal`、`scipy`、`pandas` 函数内延迟导入并提供降级路径，保证 `pytest -m offline` 独立通过。
+3. **离线 CI 兼容**：`playwright`、`openpyxl`、`xlrd`、`lxml`、`PIL`、`openai`、`torch`、`pyrodigal`、`scipy`、`pandas` 函数内延迟导入并提供降级路径，保证 `pytest -m offline` 独立通过。
 4. **依赖同步**：新增 Python 第三方库须同步至 `requirements.txt`（或 `requirements-optional.txt`）及 [src/utils/dependency_manifest.py](src/utils/dependency_manifest.py)。
-5. **敏感数据**：禁将 `config.json`、`mail_config.json`、真实企业文档 URL/File ID 或个人邮箱写入示例、测试或提交历史。
+5. **敏感数据**：禁将 `config.json`、`mail_config.json`、`detection_report_config.json`、`sangon_16s_config.json`、`.mail_auth`、`.sangon_auth`、AI 网关运行期凭据/日志、真实云库或企业文档 URL/File ID 及个人邮箱写入示例、测试或提交历史。
 6. **按影响面定向验证**：日常开发提交与推送 Git 仅针对本次改动及直接关联模组执行静态检查、定向单测与对应端构建，不对未涉及模组执行全量回归（详见 [project-standards](.agents/skills/project-standards/SKILL.md)）；仅在改动公共底座（`src/core/`、全局配置/依赖）或正式打包发版前执行全量 `npm run verify`。
 7. **文案去黑话与注释精炼**：界面文案、按钮与提示面向用户直白表达，禁止暴露阶段代号（如 Phase 2A）或工程黑话（如 shadow、Dry-Run、L0 水位），低频维护工具收纳至折叠区并配一句话说明；代码注释简明精确，直指意图与边界约束。
 8. **Git 提交分步留痕**：每次 `git commit` 须在提交说明正文按功能模块或执行步骤分条写明具体改动内容（含行为变化与关键影响面），禁止仅写单行泛泛标题。
@@ -20,8 +20,9 @@
 ## 3. `docs/` 目录规范
 - 根目录仅留 [docs/INDEX.md](docs/INDEX.md) 与 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)（`docs/INDEX.md` 与 `docs/archive/label_display_mode_fix_report.md` 不可移动）；新文档归入 `specs/`、`plans/`、`records/{biobank,phage_and_bio,engineering}/`、`troubleshooting/`、`archive/` 并更新索引。
 
-## 4. 工作区 Skills 路由
+## 4. 工作区 Skills 与核心规范路由
 - **开发规范与门禁**：[project-standards](.agents/skills/project-standards/SKILL.md)
 - **版本与桌面打包**：[release-and-versioning](.agents/skills/release-and-versioning/SKILL.md)
 - **菌毒种库与连接器**：[biobank-domain-workflow](.agents/skills/biobank-domain-workflow/SKILL.md)
 - **云端数据库与用户集群**：[cloud-db-tidb-workflow](.agents/skills/cloud-db-tidb-workflow/SKILL.md)
+- **核心架构规范**：[统一 AI 网关规范](docs/specs/ai_gateway_spec.md) | [16S 检测报告流水线规范](docs/specs/detection_report_pipeline_spec.md) | [文档总索引](docs/INDEX.md)

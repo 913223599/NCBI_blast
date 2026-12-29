@@ -54,6 +54,7 @@ def test_rule0_no_emoji_in_core_code_and_locales():
         PROJECT_ROOT / "scripts" / "setup_pharokka.sh",
         PROJECT_ROOT / "scripts" / "verify_label_display_mode.js",
         PROJECT_ROOT / "README.md",
+        PROJECT_ROOT / "AGENTS.md",
     ]
     all_files = list(_iter_core_source_files()) + [p for p in extra_files if p.exists()]
     for p in all_files:
@@ -246,12 +247,29 @@ def test_readme_license_help_and_citations_integrity():
     from src.utils.help_manager import get_help_manager
 
     assert (PROJECT_ROOT / "LICENSE").is_file()
+    assert (PROJECT_ROOT / "AGENTS.md").is_file()
     assert (PROJECT_ROOT / "docs" / "INDEX.md").is_file()
 
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TailwindCSS" not in readme
     assert "Phylotree.js" not in readme
     assert "src/analysis/protein_compare" not in readme
+    assert "菌毒种库 6 大功能" not in readme
+    assert "13 篇 Markdown 帮助文档" not in readme
+
+    # 校验根目录 MD 文档中的本地相对路径链接均指向真实存在的文件或目录
+    md_link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+    broken_links = []
+    for root_md in ("README.md", "AGENTS.md"):
+        md_text = (PROJECT_ROOT / root_md).read_text(encoding="utf-8")
+        for target in md_link_re.findall(md_text):
+            target = target.strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (PROJECT_ROOT / target).resolve()
+            if not resolved.exists():
+                broken_links.append(f"{root_md} -> {target}")
+    assert not broken_links, "根目录 MD 文档存在失效相对链接:\n" + "\n".join(broken_links)
 
     citations = json.loads((PROJECT_ROOT / "src" / "resources" / "citations.json").read_text(encoding="utf-8"))
     assert len(citations.get("tools", [])) >= 10

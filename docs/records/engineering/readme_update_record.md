@@ -44,3 +44,23 @@
 - 已使用专用正则脚本全面检测 `README.md`，确认字符集中无任何 Emoji 或特殊符号违规。
 - 全文已规范声明并采用 UTF-8 编码，完全符合系统规则与跨平台要求。
 - 完整反映了当前系统的 Electron 跨平台桌面壳、Vue 3 现代化前端、FastAPI 异步微服务、NGCS 核心基因组拼接流水线、全基因组功能注释、Sanger 峰图分析、泛基因组分析与局域网协同共享等全量模块。
+
+---
+
+## 5. 二次同步更新记录（v2.5.1 -> v2.7.164）
+
+### 5.1 更新背景
+- `README.md` 上次更新停留在 `v2.5.1`，未覆盖后续新增的核心架构与模块；`AGENTS.md` 亦需补齐新目录、延迟导入清单、敏感运行产物与核心架构规范入口。
+
+### 5.2 核心改动摘要
+1. **`tests/test_repo_hygiene.py`（先写测试后执行）**：
+   - 将 `AGENTS.md` 纳入规则 0 无 Emoji 自动守卫；
+   - 在 `test_readme_license_help_and_citations_integrity` 中补充对根目录 `README.md`、`AGENTS.md` 本地相对路径链接有效性的校验，以及防止旧版过期表述（如「菌毒种库 6 大功能」「13 篇 Markdown 帮助文档」）回流的断言。
+2. **`README.md`**：
+   - 版本同步至 `v2.7.164`（单一事实源 `version.json`）；
+   - 重构业务功能矩阵：更新内置 NGCS 全模态引擎及 `src/assembly/ngcs/native/` C++20 短读长核心、组装后分析 6 大模块与 Phold GPU 常驻复用/PhageScope v2.1 联动、系统发育与科研绘图工坊（含交互修剪与 24 项引文库）、菌毒种库 8 卡片工作台（含细菌/噬菌体分离台账、实验-板-点位配型谱、RBP+防御融合预测、3D 冰箱与斑马标签打印）、自动化流水线 3 卡片（含 16S 检测报告工作台与 11 项确认稿门禁）、统一 AI 网关四通道与多智能体 DAG 编排、TiDB Cloud 双库与独立用户集群同步、本地数据库备份恢复及设置页 9 大面板；
+   - 同步技术选型表、最新项目目录树（含 `resources/help/` 14 篇帮助文档、`src/ops/`、`src/core/ai_gateway/`、`src/analysis/detection_report/`、`src/backend/services/{cloud_db,db_backup}/`、`electron-shell/ai_helper_window.js` 等）与最新构建/编译/校验命令（`npm run build:ngcs`、`npm run version:check`、`npm run verify`）。
+3. **`AGENTS.md`**：
+   - 补充 `src/core/ai_gateway/`、`src/analysis/detection_report/`、`src/assembly/ngcs/native/`、`src/figure_studio/`、`src/phage_discovery/`、`src/ops/` 与 `electron-shell/{ai_helper_window.js,security_utils.js}`；
+   - 补齐离线 CI 延迟导入库（`xlrd`、`lxml`、`PIL`、`openai`）与敏感运行产物黑名单（`detection_report_config.json`、`sangon_16s_config.json`、`.mail_auth`、`.sangon_auth` 及 AI 网关运行期凭据/日志）；
+   - 在第 4 节增加核心架构规范快速入口（统一 AI 网关规范、16S 检测报告流水线规范、文档总索引）。

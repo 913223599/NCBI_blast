@@ -89,7 +89,7 @@ docs/
 
 - [records/engineering/engineering_optimization_record.md](records/engineering/engineering_optimization_record.md) — 全仓库工程化优化改造记录
 - [records/engineering/code_quality_governance_p2_record.md](records/engineering/code_quality_governance_p2_record.md) — 代码质量 P2 级治理与结构收口留档
-- [records/engineering/readme_update_record.md](records/engineering/readme_update_record.md) — README 文档重构与目录更新留档
+- [records/engineering/readme_update_record.md](records/engineering/readme_update_record.md) — 根目录 README.md 与 AGENTS.md 重构同步留档
 - [records/engineering/storage_maintenance_panel.md](records/engineering/storage_maintenance_panel.md) — 设置页存储空间管理维护功能研发记录
 - [records/engineering/cloud_db_settings_config.md](records/engineering/cloud_db_settings_config.md) — 设置页云端数据库配置与只读连通性检测研发记录
 - [records/engineering/cloud_db_phase1_migrator.md](records/engineering/cloud_db_phase1_migrator.md) — TiDB Cloud 单集群双库 Phase 1 幂等迁移器、逻辑备份与一致性巡检研发记录
