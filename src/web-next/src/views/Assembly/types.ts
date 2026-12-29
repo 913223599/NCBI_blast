@@ -2,6 +2,37 @@
  * 基因组组装 (Assembly) TypeScript 类型定义
  */
 
+export type AssemblyEngineId = 'ngcs' | 'spades';
+
+export type SpadesAssemblyMode =
+  | 'isolate'
+  | 'careful'
+  | 'meta'
+  | 'plasmid'
+  | 'metaplasmid'
+  | 'metaviral'
+  | 'rnaviral'
+  | 'default';
+
+export type SpadesLongReadType = 'auto' | 'nanopore' | 'pacbio';
+
+export interface AssemblyEngineOption {
+  id: AssemblyEngineId;
+  name: string;
+  label: string;
+  ready: boolean;
+  installed: boolean;
+  version: string;
+  recommended_version?: string;
+  source?: string;
+  exec_mode?: string;
+  supports_frugal?: boolean;
+  wsl_available?: boolean;
+  hint?: string;
+  supported_techs: string[];
+  description: string;
+}
+
 export interface AssemblyStats {
   total_length: number;
   contigs: number;
@@ -11,6 +42,8 @@ export interface AssemblyStats {
   avg_depth: number;
   max_contig_length?: number;
   is_circular: boolean;
+  engine?: string;
+  engine_version?: string;
 }
 
 export interface AssemblyTaskItem {
@@ -38,9 +71,18 @@ export interface AssemblyTaskItem {
 
 export interface AssemblyRunParams {
   name: string;
+  engine?: AssemblyEngineId;
   sample_type: 'BACTERIA' | 'PHAGE' | 'VIRUS' | 'METAGENOME';
   tech: 'ILLUMINA' | 'NANOPORE' | 'PACBIO_HIFI' | 'HYBRID';
   mode: 'isolate' | 'metagenome' | 'metagenome_deep' | 'unconstrained' | 'hybrid';
+  spades_mode?: SpadesAssemblyMode;
+  spades_frugal?: boolean;
+  spades_k_list?: string;
+  spades_memory_gb?: number | null;
+  spades_cov_cutoff?: string;
+  spades_only_assembler?: boolean;
+  spades_use_scaffolds?: boolean;
+  spades_long_read_type?: SpadesLongReadType;
   r1_path: string;
   r2_path?: string;
   r1_name?: string;

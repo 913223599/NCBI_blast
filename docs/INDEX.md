@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 107 份文档，含发布清单与 106 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 108 份文档，含发布清单与 107 份分类子文档）。
 
 ## 目录结构
 
@@ -123,6 +123,7 @@ docs/
 - [records/engineering/ngcs_wave16_local_read_graph_and_polisher_report.md](records/engineering/ngcs_wave16_local_read_graph_and_polisher_report.md) — NGCS Wave 16 局部读段图桥接、零双重计数合并池与抛光/超级气泡升级验收报告（2-hop 会师死端桥接、`zero_dup_merged` 与 `resolvable_branches` 动态高 `k` 门控、`clip_tips` 重复锚点守卫、高 Q 原值恢复与全集多轮 `ContigPolisher`、`PeOverlapMerger` 高质相位保护与 `hh_mm>=2` 拒绝、`pop_superbubbles` 泊松左尾非单拷贝捷径判定，100/100 绿灯，`ecoli_k12_pe100` 197 contigs/N50 40.7k/MM 2.26 及高深度 4 样本回归通过）
 - [records/engineering/ai_gateway_migration_and_sangon_fix_record.md](records/engineering/ai_gateway_migration_and_sangon_fix_record.md) — 统一 AI 网关迁移（替代独立 C# WebView2 桥接）与生工 16S 向检测报告流转 400 修复研发留档
 - [records/engineering/automation_detection_report_and_sangon_fixes_record.md](records/engineering/automation_detection_report_and_sangon_fixes_record.md) — 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.163：旧项目自愈、6×6 cm 裁切旋转选样、生工明细同步、网页版/LLM AI 全链路、协同审校修复、无菌落样本联动与提示词反口语化重构）
+- [records/engineering/spades_v4_3_integration_and_updater_record.md](records/engineering/spades_v4_3_integration_and_updater_record.md) — SPAdes v4.3.0 拼接引擎全栈整合（NGCS/SPAdes 引擎切换、`--frugal` 等 4.3 参数、WSL 沙盒与产物规范化）与软件更新跟踪升级研发留档
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

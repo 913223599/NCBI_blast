@@ -79,7 +79,13 @@ class AssemblyManager:
         task_dir = self.results_base / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
 
-        self.logger.info(f"启动 NGCS 基因组组装任务: {task_id} | 样本类型: {sample_type}")
+        engine_name = str(
+            (config.get("params") or {}).get("engine")
+            if isinstance(config.get("params"), dict)
+            else ""
+        ).strip().lower() or str(config.get("engine") or "ngcs").strip().lower()
+        engine_tag = "SPAdes" if engine_name == "spades" else "NGCS"
+        self.logger.info(f"启动 {engine_tag} 基因组组装任务: {task_id} | 样本类型: {sample_type}")
 
         # 1. 确保数据库初始任务记录存在；若在派发前已被取消则直接中止
         existing = assembly_db.get_task(task_id)
@@ -140,7 +146,7 @@ class AssemblyManager:
 
         # 实时底层输出日志广播回调
         def on_step_log(log_line: str):
-            print(f"[NGCS] {log_line}", flush=True)
+            print(f"[{engine_tag}] {log_line}", flush=True)
             broadcaster.broadcast_sync("assembly_log", {
                 "task_id": task_id,
                 "line": log_line,
@@ -288,7 +294,7 @@ class AssemblyManager:
                 }
             else:
                 is_finalized = True
-                err_msg = assembler.last_error or "NGCS 组装未产生有效产物"
+                err_msg = assembler.last_error or f"{engine_tag} 组装未产生有效产物"
                 self.logger.error(f"任务 {task_id} 组装失败: {err_msg}")
                 assembly_db.update_task_progress(task_id, "FAILED", 0, "failed", error=err_msg)
                 

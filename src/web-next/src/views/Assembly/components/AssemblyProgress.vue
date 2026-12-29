@@ -27,6 +27,15 @@ watch(() => props.logs.length, async () => {
   }
 });
 
+const isSpadesTask = computed(() => {
+  const eng = String(
+    props.task.config?.params?.engine || props.task.config?.engine || ''
+  ).toLowerCase();
+  return eng === 'spades';
+});
+
+const engineDisplayName = computed(() => (isSpadesTask.value ? 'SPAdes' : 'NGCS'));
+
 // 计算阶段状态 (区分混合组装、三代长读长与二代短读长，使用互斥的 [start, doneAt] 区间)
 const phases = computed(() => {
   const isHybrid = props.task.tech === 'HYBRID' || props.task.config?.params?.mode === 'hybrid';
@@ -72,7 +81,9 @@ function getPhaseClass(phase: { startAt: number; doneAt: number }, progress: num
       <div class="header-row">
         <div class="task-meta">
           <span class="pulse-indicator"></span>
-          <span class="task-title">{{ t('assembly.progress.title_prefix') }} <b>{{ task.name }}</b></span>
+          <span class="task-title">
+            {{ isSpadesTask ? 'SPAdes 组装计算中:' : t('assembly.progress.title_prefix') }} <b>{{ task.name }}</b>
+          </span>
         </div>
         <button type="button" class="stop-btn" @click="emit('cancel')" :title="t('assembly.progress.stop_title')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
@@ -117,7 +128,7 @@ function getPhaseClass(phase: { startAt: number; doneAt: number }, progress: num
             <span class="c-dot yellow"></span>
             <span class="c-dot green"></span>
           </div>
-          <span class="console-title">NGCS Pipeline Telemetry Terminal</span>
+          <span class="console-title">{{ engineDisplayName }} Pipeline Telemetry Terminal</span>
           <span class="log-count">{{ logs.length }} lines</span>
         </div>
         <div ref="logContainer" class="console-body scroll-v">

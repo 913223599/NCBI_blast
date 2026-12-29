@@ -154,6 +154,12 @@ class PullUpdateRequest(BaseModel):
     auto_stash: bool = True
     resolve_conflicts: bool = False
 
+
+class SpadesUpgradeRequest(BaseModel):
+    target_version: Optional[str] = None
+    wait: bool = False
+
+
 @router.get("/api/settings/update/status")
 async def get_update_status():
     """获取本地 Git 版本与分支状态"""
@@ -187,6 +193,49 @@ async def pull_update(req: PullUpdateRequest):
         auto_stash=req.auto_stash,
         resolve_conflicts=req.resolve_conflicts,
     )
+
+
+@router.get("/api/settings/update/spades/status")
+async def get_spades_update_status(probe: bool = True):
+    """获取本地/托管 SPAdes 拼接引擎安装状态与版本信息"""
+    from starlette.concurrency import run_in_threadpool
+    from ...assembly.spades.manager import get_spades_manager
+
+    return await run_in_threadpool(get_spades_manager().get_status, probe_version=probe)
+
+
+@router.get("/api/settings/update/spades/check")
+async def check_spades_update():
+    """检查 GitHub ablab/spades 最新正式发行版并与本机版本比对"""
+    from starlette.concurrency import run_in_threadpool
+    from ...assembly.spades.manager import get_spades_manager
+
+    return await run_in_threadpool(get_spades_manager().check_latest_release)
+
+
+@router.post("/api/settings/update/spades/upgrade")
+async def upgrade_spades(req: Optional[SpadesUpgradeRequest] = None):
+    """下载并原子升级项目托管的 SPAdes 运行时（默认异步后台执行并返回进度快照）"""
+    from starlette.concurrency import run_in_threadpool
+    from ...assembly.spades.manager import get_spades_manager
+
+    params = req or SpadesUpgradeRequest()
+    mgr = get_spades_manager()
+    if params.wait:
+        return await run_in_threadpool(mgr.install_or_upgrade, target_version=params.target_version)
+    return mgr.start_upgrade_async(target_version=params.target_version)
+
+
+@router.get("/api/settings/update/spades/progress")
+async def get_spades_upgrade_progress():
+    """查询 SPAdes 后台安装/升级任务的实时进度与日志"""
+    from ...assembly.spades.manager import get_spades_manager
+
+    mgr = get_spades_manager()
+    return {
+        "progress": mgr.get_upgrade_progress(),
+        "current_info": mgr.get_status(probe_version=False, use_cache=True),
+    }
 
 
 # ─── 无头浏览器环境检查与自修复 ─────────────────────────

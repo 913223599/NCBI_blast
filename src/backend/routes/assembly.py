@@ -130,6 +130,48 @@ async def run_assembly_job(payload: Dict[str, Any]):
     })
 
 
+@router.get("/engines")
+async def get_assembly_engines():
+    """查询可用基因组拼接引擎清单（NGCS 内置引擎与 SPAdes 托管/系统引擎状态）"""
+    from ...assembly.spades.manager import get_spades_manager
+    from ...assembly.utils.path_resolver import resolve_ngcs_native_binary
+
+    spades_status = await asyncio.to_thread(get_spades_manager().get_status, probe_version=True, use_cache=True)
+    native_bin = resolve_ngcs_native_binary("ngcs_cxx_engine")
+    return BioResponse.ok({
+        "default_engine": "ngcs",
+        "engines": [
+            {
+                "id": "ngcs",
+                "name": "NGCS",
+                "label": "NGCS 内置引擎",
+                "ready": True,
+                "installed": True,
+                "version": "C++20" if native_bin is not None else "Python",
+                "native_ready": native_bin is not None,
+                "supported_techs": ["ILLUMINA", "NANOPORE", "PACBIO_HIFI", "HYBRID"],
+                "description": "项目内置高速拼接引擎，全面支持二代短读长、三代长读长与混合组装。",
+            },
+            {
+                "id": "spades",
+                "name": "SPAdes",
+                "label": "SPAdes 拼接引擎",
+                "ready": bool(spades_status.get("ready")),
+                "installed": bool(spades_status.get("installed")),
+                "version": str(spades_status.get("version") or ""),
+                "recommended_version": str(spades_status.get("recommended_version") or "4.3.0"),
+                "source": str(spades_status.get("source") or "none"),
+                "exec_mode": str(spades_status.get("exec_mode") or "none"),
+                "supports_frugal": bool(spades_status.get("supports_frugal")),
+                "wsl_available": bool(spades_status.get("wsl_available")),
+                "hint": str(spades_status.get("hint") or ""),
+                "supported_techs": ["ILLUMINA", "HYBRID"],
+                "description": "经典多 K-mer De Bruijn 拼接引擎（推荐 v4.3.0+，支持 isolate/careful/meta/plasmid 与 --frugal 省内存模式）。",
+            },
+        ],
+    })
+
+
 @router.get("/history")
 async def get_assembly_history():
     """获取拼接任务历史列表 (带自动健康检查与历史数据自愈)"""

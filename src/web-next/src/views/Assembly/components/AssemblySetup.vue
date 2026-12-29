@@ -2,11 +2,18 @@
 /**
  * AssemblySetup - 基因组拼接配置与数据上传面板 (纯净智能识别版)
  */
-import { ref, computed } from 'vue';
+import { ref, computed, onMounted, getCurrentInstance } from 'vue';
 import { getBridge } from '../../../bridge';
+import { apiGet } from '../../../bridge/electron-bridge';
 import { useAppStore } from '../../../stores/app';
 import { useI18n } from '../../../locales';
-import type { AssemblyRunParams } from '../types';
+import type {
+  AssemblyEngineId,
+  AssemblyEngineOption,
+  AssemblyRunParams,
+  SpadesAssemblyMode,
+  SpadesLongReadType,
+} from '../types';
 import {
   extractCleanSampleName,
   inferTechAndType,
@@ -31,10 +38,88 @@ const emit = defineEmits<{
 
 // 基础参数
 const taskName = ref<string>(`Assembly_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`);
+const engine = ref<AssemblyEngineId>('ngcs');
 const sampleType = ref<SampleBioType>('BACTERIA');
 const tech = ref<SequencingTech>('ILLUMINA');
 const mode = ref<AssemblyMode>('isolate');
 const threads = ref<number>(Math.max(2, (navigator.hardwareConcurrency || 8) - 2));
+
+// SPAdes 4.3 专属参数
+const spadesMode = ref<SpadesAssemblyMode>('isolate');
+const spadesFrugal = ref<boolean>(false);
+const spadesKList = ref<string>('auto');
+const spadesMemoryGb = ref<number>(16);
+const spadesCovCutoff = ref<string>('off');
+const spadesOnlyAssembler = ref<boolean>(false);
+const spadesUseScaffolds = ref<boolean>(true);
+const spadesLongReadType = ref<SpadesLongReadType>('auto');
+
+const engineOptions = ref<AssemblyEngineOption[]>([
+  {
+    id: 'ngcs',
+    name: 'NGCS',
+    label: 'NGCS 内置引擎',
+    ready: true,
+    installed: true,
+    version: 'C++20',
+    supported_techs: ['ILLUMINA', 'NANOPORE', 'PACBIO_HIFI', 'HYBRID'],
+    description: '支持二代短读长、三代长读长与混合组装',
+  },
+  {
+    id: 'spades',
+    name: 'SPAdes',
+    label: 'SPAdes 拼接引擎',
+    ready: false,
+    installed: false,
+    version: '',
+    recommended_version: '4.3.0',
+    supports_frugal: false,
+    supported_techs: ['ILLUMINA', 'HYBRID'],
+    description: '支持二代短读长与混合组装（含 --frugal 省内存模式）',
+  },
+]);
+
+const spadesEngineInfo = computed(
+  () => engineOptions.value.find((item) => item.id === 'spades') || null
+);
+
+const isSpades = computed(() => engine.value === 'spades');
+const isSpadesUnsupportedTech = computed(
+  () => isSpades.value && (tech.value === 'NANOPORE' || tech.value === 'PACBIO_HIFI')
+);
+const isSpadesMetaFamily = computed(() =>
+  ['meta', 'metaplasmid', 'metaviral', 'rnaviral'].includes(spadesMode.value)
+);
+
+const vueInstance = getCurrentInstance();
+
+function goToSpadesUpdater() {
+  const router = vueInstance?.appContext?.config?.globalProperties?.$router as
+    | { push?: (target: { path: string; query?: Record<string, string> }) => void }
+    | undefined;
+  if (router?.push) {
+    router.push({ path: '/settings', query: { panel: 'update' } });
+  }
+}
+
+async function loadAvailableEngines() {
+  try {
+    const res = await apiGet<{
+      engines?: AssemblyEngineOption[];
+      data?: { engines?: AssemblyEngineOption[] };
+    }>('/api/assembly/engines');
+    const list = res?.data?.engines || res?.engines;
+    if (Array.isArray(list) && list.length > 0) {
+      engineOptions.value = list;
+    }
+  } catch (err) {
+    logger.debug('获取可用拼接引擎列表失败，保留默认配置:', err);
+  }
+}
+
+onMounted(() => {
+  void loadAvailableEngines();
+});
 
 const showAdvanced = ref<boolean>(false);
 const minContigLength = ref<number>(500);
@@ -72,6 +157,8 @@ const autoDetectedSummary = ref<string | null>(null);
 // 是否可以提交
 const canSubmit = computed(() => {
   if (isSubmitting.value || !taskName.value.trim()) return false;
+  if (isSpadesUnsupportedTech.value) return false;
+  if (isSpades.value && spadesEngineInfo.value && !spadesEngineInfo.value.ready) return false;
   if (tech.value === 'HYBRID') {
     return !!r1File.value && !!longReadsFile.value;
   }
@@ -326,6 +413,16 @@ function onTechChange() {
   }
 }
 
+function onSampleTypeChange() {
+  if (isSpades.value) {
+    if (sampleType.value === 'METAGENOME') {
+      spadesMode.value = 'meta';
+    } else if (spadesMode.value === 'meta') {
+      spadesMode.value = 'isolate';
+    }
+  }
+}
+
 function onModeChange() {
   if (mode.value === 'hybrid') {
     tech.value = 'HYBRID';
@@ -403,9 +500,18 @@ async function onStartAssembly() {
 
   const params: AssemblyRunParams = {
     name: taskName.value.trim(),
+    engine: engine.value,
     sample_type: sampleType.value,
     tech: tech.value,
     mode: mode.value,
+    spades_mode: spadesMode.value,
+    spades_frugal: isSpades.value ? spadesFrugal.value : false,
+    spades_k_list: isSpades.value ? (spadesKList.value.trim() || 'auto') : undefined,
+    spades_memory_gb: isSpades.value ? spadesMemoryGb.value : undefined,
+    spades_cov_cutoff: isSpades.value ? spadesCovCutoff.value : undefined,
+    spades_only_assembler: isSpades.value ? spadesOnlyAssembler.value : false,
+    spades_use_scaffolds: isSpades.value ? spadesUseScaffolds.value : true,
+    spades_long_read_type: isSpades.value && tech.value === 'HYBRID' ? spadesLongReadType.value : 'auto',
     r1_path: r1File.value ? r1File.value.path : (longReadsFile.value?.path || ''),
     r2_path: r2File.value ? r2File.value.path : undefined,
     r1_name: r1File.value ? r1File.value.name : (longReadsFile.value?.name || ''),
@@ -418,9 +524,10 @@ async function onStartAssembly() {
     min_containment_identity: minContainmentIdentity.value ?? undefined,
     max_reads: maxReads.value || undefined,
     enable_qc: enableQC.value,
-    scaffold_gaps: tech.value === 'ILLUMINA' ? scaffoldGaps.value : false,
-    enable_polypolish: tech.value === 'ILLUMINA' ? enablePolypolish.value : false,
+    scaffold_gaps: !isSpades.value && tech.value === 'ILLUMINA' ? scaffoldGaps.value : false,
+    enable_polypolish: !isSpades.value && tech.value === 'ILLUMINA' ? enablePolypolish.value : false,
     meta_consensus: (
+      !isSpades.value &&
       tech.value === 'ILLUMINA' &&
       (mode.value === 'metagenome' || mode.value === 'metagenome_deep' || mode.value === 'unconstrained')
     ) ? metaConsensus.value : false,
@@ -448,13 +555,68 @@ async function onStartAssembly() {
     <!-- 顶部标题 -->
     <div class="setup-header">
       <div class="title-row">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.2">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.2" aria-hidden="true">
           <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
         </svg>
-        <span class="main-title">{{ t('assembly.setup.title') }}</span>
+        <span class="main-title">{{ t('assembly.setup.title') }} ({{ isSpades ? 'SPAdes' : 'NGCS' }})</span>
       </div>
       <p class="sub-title">{{ t('assembly.setup.subtitle') }}</p>
     </div>
+
+    <!-- 拼接引擎选择 (语义化 fieldset + radio 双卡片，符合表单单选规范) -->
+    <fieldset class="engine-fieldset">
+      <legend class="engine-legend">{{ t('assembly.setup.engine') }}</legend>
+      <div class="engine-cards-row">
+        <label
+          v-for="opt in engineOptions"
+          :key="opt.id"
+          :for="`assembly-engine-${opt.id}`"
+          class="engine-card"
+          :class="{ 'is-selected': engine === opt.id, 'is-not-ready': !opt.ready }"
+        >
+          <input
+            :id="`assembly-engine-${opt.id}`"
+            v-model="engine"
+            type="radio"
+            name="assembly-engine"
+            :value="opt.id"
+            :data-testid="`engine-radio-${opt.id}`"
+            class="engine-radio-input"
+          />
+          <div class="engine-card-content">
+            <div class="engine-card-top">
+              <span class="engine-card-name">{{ opt.name }}</span>
+              <span class="engine-ver-badge" :class="opt.ready ? 'is-ready' : 'is-warn'">
+                <template v-if="opt.id === 'spades'">
+                  {{ opt.ready ? (opt.version ? `v${opt.version} 就绪` : '已就绪') : '未安装' }}
+                </template>
+                <template v-else>
+                  {{ opt.version ? `${opt.version} 内置` : '内置' }}
+                </template>
+              </span>
+            </div>
+            <span class="engine-card-desc">{{ opt.description }}</span>
+          </div>
+        </label>
+      </div>
+
+      <!-- SPAdes 未就绪或旧版提示 -->
+      <div v-if="isSpades && spadesEngineInfo && !spadesEngineInfo.ready" class="engine-notice-bar is-warn" role="alert">
+        <span>{{ spadesEngineInfo.hint || 'SPAdes 尚未安装，无法提交任务。' }}</span>
+        <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
+          前往「软件更新」安装 SPAdes
+        </button>
+      </div>
+      <div
+        v-else-if="isSpades && spadesEngineInfo && spadesEngineInfo.ready && !spadesEngineInfo.supports_frugal"
+        class="engine-notice-bar is-info"
+      >
+        <span>当前检测为 SPAdes v{{ spadesEngineInfo.version }}，升级至 v4.3.0+ 可启用 --frugal 省内存模式与新版错误码诊断。</span>
+        <button type="button" class="engine-link-btn" @click="goToSpadesUpdater">
+          前往升级
+        </button>
+      </div>
+    </fieldset>
 
     <!-- 上传区域 -->
     <div class="upload-dropzone" :class="{ 'is-dragging': isDragging, 'has-files': r1File || longReadsFile }"
@@ -563,8 +725,8 @@ async function onStartAssembly() {
 
       <!-- 样本生物类型 -->
       <div class="form-group">
-        <label class="form-label">{{ t('assembly.setup.sample_type') }}</label>
-        <select v-model="sampleType" class="form-select">
+        <label class="form-label" for="assembly-sample-type">{{ t('assembly.setup.sample_type') }}</label>
+        <select id="assembly-sample-type" v-model="sampleType" class="form-select" @change="onSampleTypeChange">
           <option value="BACTERIA">细菌 (Bacteria / Archaea)</option>
           <option value="PHAGE">噬菌体 (Bacteriophage)</option>
           <option value="VIRUS">病毒 (Virus)</option>
@@ -572,10 +734,10 @@ async function onStartAssembly() {
         </select>
       </div>
 
-      <!-- NGCS 原生组装模式 -->
-      <div class="form-group">
-        <label class="form-label">{{ t('assembly.setup.mode') }}</label>
-        <select v-model="mode" class="form-select" @change="onModeChange">
+      <!-- 组装模式：按引擎切换 NGCS / SPAdes -->
+      <div v-if="!isSpades" class="form-group">
+        <label class="form-label" for="assembly-ngcs-mode">{{ t('assembly.setup.mode') }}</label>
+        <select id="assembly-ngcs-mode" v-model="mode" class="form-select" @change="onModeChange">
           <option value="isolate">单菌分离株模式 (Isolate - 高深度单菌精修)</option>
           <option value="metagenome">宏基因组模式 (Metagenome - 复杂多丰度群落)</option>
           <option value="metagenome_deep">宏基因组深度模式 (Metagenome Deep - 超低丰度深度挖掘)</option>
@@ -584,28 +746,66 @@ async function onStartAssembly() {
         </select>
       </div>
 
+      <div v-else class="form-group">
+        <label class="form-label" for="assembly-spades-mode">{{ t('assembly.setup.spades_mode') }}</label>
+        <select
+          id="assembly-spades-mode"
+          v-model="spadesMode"
+          class="form-select"
+          data-testid="spades-mode-select"
+        >
+          <option value="isolate">单菌分离株 (--isolate - 高覆盖单菌/噬菌体推荐)</option>
+          <option value="careful">精细纠错 (--careful - 降低错配与短 Indel)</option>
+          <option value="meta">宏基因组 (--meta - metaSPAdes 双端群落)</option>
+          <option value="plasmid">质粒提取 (--plasmid - plasmidSPAdes)</option>
+          <option value="metaplasmid">宏基因组质粒 (--metaplasmid)</option>
+          <option value="metaviral">宏基因组病毒 (--metaviral - 病毒/噬菌体挖掘)</option>
+          <option value="rnaviral">RNA 病毒 (--rnaviral)</option>
+          <option value="default">标准默认模式 (含 BayesHammer 纠错)</option>
+        </select>
+      </div>
+
       <!-- 线程数 -->
       <div class="form-group">
-        <label class="form-label">{{ t('assembly.setup.threads') }}</label>
-        <input v-model.number="threads" type="number" min="1" max="64" class="form-input" />
+        <label class="form-label" for="assembly-threads">{{ t('assembly.setup.threads') }}</label>
+        <input id="assembly-threads" v-model.number="threads" type="number" min="1" max="64" class="form-input" />
       </div>
     </div>
 
-    <!-- 高级调优参数折叠面板 (NGCS 原生算法参数) -->
+    <!-- SPAdes 不支持纯三代长读拦截提示 -->
+    <div
+      v-if="isSpadesUnsupportedTech"
+      data-testid="spades-unsupported-tech-banner"
+      class="engine-notice-bar is-warn"
+      role="alert"
+    >
+      <span>SPAdes 仅支持二代短读长及二代+三代混合组装，不支持纯三代长读长单独拼接。</span>
+      <div class="notice-actions">
+        <button type="button" class="engine-link-btn" @click="engine = 'ngcs'">
+          切换回 NGCS 引擎
+        </button>
+        <button type="button" class="engine-link-btn" @click="tech = 'HYBRID'">
+          改为混合组装
+        </button>
+      </div>
+    </div>
+
+    <!-- 高级调优参数折叠面板 (随引擎切换 NGCS / SPAdes) -->
     <div class="advanced-panel-wrapper">
       <div class="advanced-toggle" @click="showAdvanced = !showAdvanced">
         <div class="adv-left">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
             <path
               d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
-          <span class="adv-title">{{ t('assembly.setup.advanced_title') }}</span>
+          <span class="adv-title">{{ isSpades ? t('assembly.setup.spades_advanced_title') : t('assembly.setup.advanced_title') }}</span>
         </div>
         <span class="adv-arrow" :class="{ 'is-open': showAdvanced }">▼</span>
       </div>
 
-      <div v-show="showAdvanced" class="advanced-form-grid">
+      <!-- NGCS 高级参数 -->
+      <div v-show="showAdvanced && !isSpades" class="advanced-form-grid">
         <!-- 最小 Contig 长度 -->
         <div class="form-group">
           <label class="form-label">{{ t('assembly.setup.min_contig') }}</label>
@@ -673,6 +873,109 @@ async function onStartAssembly() {
             <span>宏基因组保守气泡合并（输出变异图）</span>
           </label>
           <span class="field-hint">合并极高相似的单点微气泡以提升片段连续度，同时保留结构差异并导出 strain_variants.gfa；默认关闭以独立保留相近菌株</span>
+        </div>
+      </div>
+
+      <!-- SPAdes 4.3 高级参数 -->
+      <div v-show="showAdvanced && isSpades" class="advanced-form-grid">
+        <div class="form-group">
+          <label class="form-label" for="spades-min-contig">{{ t('assembly.setup.min_contig') }}</label>
+          <input id="spades-min-contig" v-model.number="minContigLength" type="number" min="100" step="100" class="form-input"
+            placeholder="默认: 500" />
+          <span class="field-hint">过滤短于此长度的碎片，原始完整产物同步归档保留</span>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="spades-klist">K-mer 阶梯列表 (-k)</label>
+          <input
+            id="spades-klist"
+            v-model="spadesKList"
+            type="text"
+            class="form-input"
+            data-testid="input-spades-klist"
+            placeholder="auto（或 21,33,55,77）"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+          <span class="field-hint">填 auto 自动推断，或填 15–127 之间逗号分隔的奇数</span>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="spades-mem-gb">内存上限 (-m, GB)</label>
+          <input id="spades-mem-gb" v-model.number="spadesMemoryGb" type="number" min="2" max="512" step="2" class="form-input" />
+          <span class="field-hint">超出内存上限时 SPAdes 4.3 返回错误码 68 以便快速定位</span>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="spades-cov-cutoff">覆盖度截断 (--cov-cutoff)</label>
+          <select
+            id="spades-cov-cutoff"
+            v-model="spadesCovCutoff"
+            class="form-select"
+            :disabled="isSpadesMetaFamily"
+          >
+            <option value="off">关闭 (off - 默认)</option>
+            <option value="auto">自动估算 (auto)</option>
+            <option value="2">2x</option>
+            <option value="5">5x</option>
+            <option value="10">10x</option>
+          </select>
+          <span class="field-hint">
+            {{ isSpadesMetaFamily ? '宏基因组/病毒模式下 SPAdes 不支持 --cov-cutoff' : '剔除极低覆盖噪声边' }}
+          </span>
+        </div>
+
+        <div v-if="tech === 'HYBRID'" class="form-group">
+          <label class="form-label" for="spades-lr-type">混合三代长读类型</label>
+          <select id="spades-lr-type" v-model="spadesLongReadType" class="form-select">
+            <option value="auto">自动识别文件名 (PacBio / Nanopore)</option>
+            <option value="nanopore">Oxford Nanopore (--nanopore)</option>
+            <option value="pacbio">PacBio (--pacbio)</option>
+          </select>
+          <span class="field-hint">指定混合拼接传入 SPAdes 的长读长参数类型</span>
+        </div>
+
+        <div class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input v-model="enableQC" type="checkbox" class="form-checkbox" />
+            <span>{{ t('assembly.setup.enable_qc') }}</span>
+          </label>
+          <span class="field-hint">拼接前先执行 Fastp 去接头与低质量修剪</span>
+        </div>
+
+        <div class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input
+              v-model="spadesFrugal"
+              type="checkbox"
+              class="form-checkbox"
+              data-testid="toggle-spades-frugal"
+            />
+            <span>启用省内存模式 (--frugal, SPAdes 4.3+)</span>
+          </label>
+          <span class="field-hint">显著降低高菌株变异复杂宏基因组内存占用，可能轻微影响连续性</span>
+        </div>
+
+        <div class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input
+              v-model="spadesOnlyAssembler"
+              type="checkbox"
+              class="form-checkbox"
+              :disabled="spadesMode === 'isolate'"
+            />
+            <span>仅执行拼接，跳过读段纠错 (--only-assembler)</span>
+          </label>
+          <span class="field-hint">isolate 模式默认跳过纠错；上游已完成纠错时可勾选提速</span>
+        </div>
+
+        <div class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input v-model="spadesUseScaffolds" type="checkbox" class="form-checkbox" />
+            <span>主结果优先采用 Scaffolds 支架序列</span>
+          </label>
+          <span class="field-hint">关闭时以无 N 的 contigs.fasta 作为主输出，两份文件均同步保留</span>
         </div>
       </div>
     </div>
@@ -1286,5 +1589,156 @@ async function onStartAssembly() {
   font-size: 0.74rem;
   color: #64748b;
   white-space: nowrap;
+}
+
+.engine-fieldset {
+  margin: 0;
+  padding: 14px 18px 16px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.engine-legend {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #475569;
+  padding: 0 6px;
+}
+
+.engine-cards-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.engine-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.engine-card:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+
+.engine-card.is-selected {
+  border-color: #2563eb;
+  background: #eff6ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+
+.engine-card:has(.engine-radio-input:focus-visible) {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.engine-radio-input {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: #2563eb;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.engine-card-content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.engine-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.engine-card-name {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.engine-ver-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.engine-ver-badge.is-ready {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.engine-ver-badge.is-warn {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.engine-card-desc {
+  font-size: 0.74rem;
+  color: #64748b;
+  line-height: 1.4;
+}
+
+.engine-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+}
+
+.engine-notice-bar.is-warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.engine-notice-bar.is-info {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+}
+
+.notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.engine-link-btn {
+  border: 1px solid currentColor;
+  background: #ffffff;
+  color: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.engine-link-btn:hover {
+  background: rgba(255, 255, 255, 0.75);
 }
 </style>

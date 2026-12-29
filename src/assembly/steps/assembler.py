@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ...core.resource_guard import get_safe_cpu_budget
 from ..core.base import BaseAssemblyStep
+from ..spades.runner import run_spades_assembly
 from ..utils.file_handler import AssemblyFileHandler
 from ..utils.path_resolver import (
     is_builtin_ngcs_cli,
@@ -450,6 +451,76 @@ class AssemblerStep(BaseAssemblyStep):
         if qc_dir.exists():
             shutil.copytree(qc_dir, out_dir / "qc", dirs_exist_ok=True)
 
+    async def _execute_spades(
+        self,
+        *,
+        tech: str,
+        sample_type: str,
+        optimal_threads: int,
+        params: Dict[str, Any],
+        r1_raw: Any,
+        r2_raw: Any,
+        lr_raw: Any,
+    ) -> bool:
+        """调度 SPAdes 拼接引擎执行短读或二代+三代混合组装。"""
+        is_pure_long_read = (tech in _LONG_READ_TECHS) and (not r2_raw) and (not lr_raw)
+        if is_pure_long_read:
+            err_msg = "SPAdes 仅支持二代短读长及二代+三代混合组装，纯三代长读长请选择 NGCS 引擎"
+            self.last_error = err_msg
+            self.logger.error(err_msg)
+            if self.on_progress:
+                self.on_progress(0, f"Error: {err_msg}")
+            self.status = "failed"
+            return False
+
+        out_dir = self.get_working_dir() / "assembly_run"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        assembly_fasta = out_dir / "assembly.fasta"
+        safe_work_dir = resolve_safe_work_dir(self.context.task_id, create=True)
+
+        active_r1 = await self._prepare_safe_input(str(r1_raw), "r1", safe_work_dir)
+        active_r2 = (await self._prepare_safe_input(str(r2_raw), "r2", safe_work_dir)) if r2_raw else None
+        active_lr = (await self._prepare_safe_input(str(lr_raw), "lr", safe_work_dir)) if lr_raw else None
+
+        ok, err_msg, stats = await run_spades_assembly(
+            runner=self.runner,
+            active_r1=active_r1,
+            active_r2=active_r2,
+            active_lr=active_lr,
+            tech=tech,
+            sample_type=sample_type,
+            threads=optimal_threads,
+            params=params,
+            safe_work_dir=safe_work_dir,
+            out_dir=out_dir,
+            on_progress=self.on_progress,
+            on_log=self.on_log,
+            is_aborted_fn=lambda: bool(getattr(self.context, "is_aborted", False)),
+        )
+
+        if getattr(self.context, "is_aborted", False):
+            self.logger.warning("SPAdes 组装已被用户中止，跳过失败诊断")
+            self.status = "aborted"
+            return False
+
+        if ok and assembly_fasta.exists() and assembly_fasta.stat().st_size > 0:
+            self.logger.info("SPAdes 组装成功生成 FASTA 产物: %s", assembly_fasta)
+            self.context.update("assembly_fasta", assembly_fasta)
+            final_stats = stats if stats else self._parse_assembly_stats(assembly_fasta, out_dir)
+            self.context.update("assembly_stats", final_stats)
+            self.status = "completed"
+            if self.on_progress:
+                self.on_progress(98, "SPAdes 组装完成，正在校验产物并统计指标...")
+            return True
+
+        reason = err_msg or self._diagnose_failure(out_dir)
+        self.last_error = reason
+        self.logger.error("SPAdes 组装未产生有效结果: %s", reason)
+        if self.on_progress:
+            self.on_progress(0, f"Error: {reason}")
+        self.status = "failed"
+        return False
+
     async def execute(self) -> bool:
         if self.is_completed():
             self.logger.info("检测到已存在的组装产物，跳过该步骤")
@@ -463,7 +534,33 @@ class AssemblerStep(BaseAssemblyStep):
         optimal_threads = get_safe_cpu_budget(requested=params.get("threads") or 0, reserve_cores=2)
         tech = (self.context.config.get("tech") or "ILLUMINA").upper()
         sample_type = (self.context.config.get("sample_type") or "PHAGE").upper()
-        self.logger.info(f"启动 NGCS 组装调度: 平台={tech}, 样本类型={sample_type}, 分配线程={optimal_threads}")
+        engine = str(params.get("engine") or self.context.config.get("engine") or "ngcs").strip().lower()
+        self.logger.info(
+            "启动基因组组装调度: 引擎=%s, 平台=%s, 样本类型=%s, 分配线程=%s",
+            engine.upper(),
+            tech,
+            sample_type,
+            optimal_threads,
+        )
+
+        r1_raw = self.context.get("unmerged_r1") or self.context.get("clean_r1") or self.context.get("r1")
+        r2_raw = self.context.get("unmerged_r2") or self.context.get("clean_r2") or self.context.get("r2")
+        lr_raw = self.context.get("long_reads") or self.context.config.get("long_reads") or params.get("long_reads")
+        if not r1_raw:
+            self.logger.error("未找到有效的输入数据路径")
+            self.status = "failed"
+            return False
+
+        if engine == "spades":
+            return await self._execute_spades(
+                tech=tech,
+                sample_type=sample_type,
+                optimal_threads=optimal_threads,
+                params=params,
+                r1_raw=r1_raw,
+                r2_raw=r2_raw,
+                lr_raw=lr_raw,
+            )
 
         ngcs_cli = self._resolve_ngcs_cli()
         if not ngcs_cli.exists():
@@ -478,14 +575,6 @@ class AssemblerStep(BaseAssemblyStep):
             return False
 
         self._log_ngcs_engine_source(ngcs_cli)
-
-        r1_raw = self.context.get("unmerged_r1") or self.context.get("clean_r1") or self.context.get("r1")
-        r2_raw = self.context.get("unmerged_r2") or self.context.get("clean_r2") or self.context.get("r2")
-        lr_raw = self.context.get("long_reads") or self.context.config.get("long_reads") or params.get("long_reads")
-        if not r1_raw:
-            self.logger.error("未找到有效的输入数据路径")
-            self.status = "failed"
-            return False
 
         out_dir = self.get_working_dir() / "assembly_run"
         out_dir.mkdir(parents=True, exist_ok=True)

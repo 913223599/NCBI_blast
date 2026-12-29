@@ -15,6 +15,12 @@ vi.mock('../../../locales', () => ({
   }),
 }))
 
+vi.mock('../../../bridge/electron-bridge', () => ({
+  apiGet: vi.fn().mockResolvedValue({}),
+  apiPost: vi.fn().mockResolvedValue({}),
+  onEvent: () => () => {},
+}))
+
 vi.mock('../../../bridge', () => ({
   API_BASE: 'http://127.0.0.1:8765',
   apiGet: vi.fn().mockResolvedValue({}),

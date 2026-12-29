@@ -235,6 +235,8 @@ export function useAssembly() {
   async function submitTask(params: AssemblyRunParams) {
     error.value = null
     const taskId = `Assembly_${Date.now()}`
+    const selectedEngine = params.engine === 'spades' ? 'spades' : 'ngcs'
+    const engineLabel = selectedEngine === 'spades' ? 'SPAdes' : 'NGCS'
     const payload = {
       task_id: taskId,
       name: params.name || `Task_${taskId.slice(-6)}`,
@@ -245,6 +247,7 @@ export function useAssembly() {
       long_reads: params.long_reads_path || null,
       config: {
         name: params.name,
+        engine: selectedEngine,
         sample_type: params.sample_type,
         tech: params.tech,
         r1: params.r1_path,
@@ -254,8 +257,17 @@ export function useAssembly() {
         r2_name: params.r2_name,
         long_reads_name: params.long_reads_name,
         params: {
+          engine: selectedEngine,
           threads: params.threads || 8,
           mode: params.mode || 'isolate',
+          spades_mode: params.spades_mode || 'isolate',
+          spades_frugal: params.spades_frugal ?? false,
+          spades_k_list: params.spades_k_list || 'auto',
+          spades_memory_gb: params.spades_memory_gb ?? 16,
+          spades_cov_cutoff: params.spades_cov_cutoff || 'off',
+          spades_only_assembler: params.spades_only_assembler ?? false,
+          spades_use_scaffolds: params.spades_use_scaffolds ?? true,
+          spades_long_read_type: params.spades_long_read_type || 'auto',
           min_read_length: params.min_read_length || 1000,
           min_contig_length: params.min_contig_length || 500,
           min_containment_identity: params.min_containment_identity ?? null,
@@ -282,7 +294,7 @@ export function useAssembly() {
       tech: payload.tech,
       status: isQueued ? 'queued' : 'running',
       progress: 0,
-      last_step: isQueued ? '等待排队调度中...' : '正在启动 NGCS 组装调度...',
+      last_step: isQueued ? '等待排队调度中...' : `正在启动 ${engineLabel} 组装调度...`,
       created_at: Date.now() / 1000,
       updated_at: Date.now() / 1000,
       config: payload.config,
@@ -296,9 +308,9 @@ export function useAssembly() {
     isRunning.value = !isQueued
     resultData.value = null
 
-    wb.appendLog(`[${new Date().toLocaleTimeString()}] 拼接任务已派发: ${taskId}`)
+    wb.appendLog(`[${new Date().toLocaleTimeString()}] 拼接任务已派发: ${taskId} (引擎: ${engineLabel})`)
     wb.appendLog(
-      `[${new Date().toLocaleTimeString()}] 测序平台: ${params.tech} | 模式: ${params.mode} | R1: ${params.r1_path}`
+      `[${new Date().toLocaleTimeString()}] 测序平台: ${params.tech} | 模式: ${selectedEngine === 'spades' ? (params.spades_mode || 'isolate') : params.mode} | R1: ${params.r1_path}`
     )
     if (params.r2_path) wb.appendLog(`[${new Date().toLocaleTimeString()}] 双端 R2: ${params.r2_path}`)
     if (params.long_reads_path) {
@@ -333,7 +345,7 @@ export function useAssembly() {
         if (shouldWaitInQueue) {
           currentTask.value.last_step = `排队中 (#${Math.max(1, queuePos)})`
         } else if (!currentTask.value.last_step || currentTask.value.last_step.includes('排队')) {
-          currentTask.value.last_step = '正在启动 NGCS 组装调度...'
+          currentTask.value.last_step = `正在启动 ${engineLabel} 组装调度...`
         }
       }
       if (!alreadyTerminal) isRunning.value = !shouldWaitInQueue

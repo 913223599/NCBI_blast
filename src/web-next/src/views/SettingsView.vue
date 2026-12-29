@@ -3,7 +3,8 @@
  * SettingsView - 应用设置容器
  * 遵循单一职责原则，将复杂业务解耦至独立 Panel 组件中
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { APP_NAME, APP_VERSION } from '../utils/appMeta'
 import { useI18n } from '../locales'
 
@@ -33,7 +34,31 @@ const panels = computed(() => [
   { id: 'update', label: t('settings.panel.update') },
 ])
 
-const activePanel = ref('ai-translation')
+const route = useRoute()
+const validPanelIds = new Set([
+  'ai-translation',
+  'local-db',
+  'cloud-db',
+  'db-backup',
+  'storage',
+  'system-params',
+  'user-interface',
+  'dictionary',
+  'update',
+])
+const initialPanel = typeof route.query.panel === 'string' && validPanelIds.has(route.query.panel)
+  ? route.query.panel
+  : 'ai-translation'
+const activePanel = ref(initialPanel)
+
+watch(
+  () => route.query.panel,
+  (panelQuery) => {
+    if (typeof panelQuery === 'string' && validPanelIds.has(panelQuery)) {
+      activePanel.value = panelQuery
+    }
+  }
+)
 </script>
 
 <template>

@@ -13,6 +13,7 @@ import { apiGet, apiPost } from '../../bridge/electron-bridge'
 import { useAppStore } from '../../stores/app'
 import { APP_VERSION } from '../../utils/appMeta'
 import { createLogger } from '../../utils/logger'
+import SpadesUpdateCard from './SpadesUpdateCard.vue'
 const logger = createLogger('UpdatePanel')
 
 const appStore = useAppStore()
@@ -448,6 +449,9 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <!-- 3.5 SPAdes 拼接引擎跟踪升级卡片 -->
+    <SpadesUpdateCard />
 
     <!-- 4. 重启提示对话框 (Modal) -->
     <div v-if="showRestartModal" class="modal-overlay">

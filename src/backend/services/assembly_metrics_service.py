@@ -317,6 +317,10 @@ def _parse_manifest_payload(manifest_data: Dict[str, Any]) -> Tuple[Dict[str, An
         "avg_depth": float(manifest_data.get("avg_depth") or 0.0),
         "max_contig_length": manifest_data.get("max_contig_length", 0),
     }
+    if manifest_data.get("engine"):
+        stats["engine"] = str(manifest_data.get("engine"))
+    if manifest_data.get("engine_version"):
+        stats["engine_version"] = str(manifest_data.get("engine_version"))
     return stats, contig_list
 
 

@@ -54,6 +54,15 @@ function getStatusText(status: string) {
     default: return status || t('assembly.history.status.waiting');
   }
 }
+function getTaskEngineLabel(item: AssemblyTaskItem): string {
+  const eng = String(
+    item.results?.engine ||
+    item.config?.params?.engine ||
+    item.config?.engine ||
+    ''
+  ).toLowerCase();
+  return eng.includes('spades') ? 'SPAdes' : '';
+}
 </script>
 
 <template>
@@ -97,6 +106,7 @@ function getStatusText(status: string) {
         </div>
 
         <div class="card-tags">
+          <span v-if="getTaskEngineLabel(item)" class="engine-tag">{{ getTaskEngineLabel(item) }}</span>
           <span class="tech-tag">{{ item.tech || 'NGS' }}</span>
           <span v-if="item.sample_type" class="type-tag">{{ item.sample_type }}</span>
           <span class="time-text">{{ formatTime(item.created_at) }}</span>
@@ -248,6 +258,14 @@ function getStatusText(status: string) {
   background: #2563eb;
   border-radius: 50%;
   animation: pulse 1.5s infinite;
+}
+.engine-tag {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #ede9fe;
+  color: #6d28d9;
 }
 @keyframes pulse {
   0% { transform: scale(0.9); opacity: 0.6; }

@@ -107,7 +107,15 @@ class BayesHammerFilter:
         self.spades_runner, self.is_wsl = self._find_spades_executable()
 
     def _find_spades_executable(self) -> Tuple[Optional[List[str]], bool]:
-        """探测 spades.py / spades 可执行路径（原生 PATH 或 WSL2）。"""
+        """探测 spades.py / spades 可执行路径（优先项目托管 SPAdes 运行时，次选原生 PATH / WSL2）。"""
+        try:
+            from src.assembly.spades.manager import resolve_spades_runner
+
+            managed_runner, managed_wsl = resolve_spades_runner()
+            if managed_runner:
+                return managed_runner, managed_wsl
+        except Exception as exc:
+            logger.debug("从托管 SPAdes 管理器解析失败，回退常规探测: %s", exc)
         for tool in ("spades.py", "spades"):
             runner, use_wsl = resolve_tool_runner(tool, allow_wsl=True)
             if runner:
@@ -210,7 +218,8 @@ class BayesHammerFilter:
             print(f"[*] [BayesHammer] 纠错完成! 耗时: {dt:.2f} s")
             print(f"    高置信修正碱基数: {mod_bases} | 涉及读段: {mod_reads}")
             print(f"    清洗输出 R1: {os.path.basename(corr_r1)}")
-            print(f"    清洗输出 R2: {os.path.basename(corr_r2)}")
+            if corr_r2:
+                print(f"    清洗输出 R2: {os.path.basename(corr_r2)}")
             if unpaired_r:
                 print(f"    孤儿读段剥离: {os.path.basename(unpaired_r)} (保障双端配对 100% 纯净)")
 

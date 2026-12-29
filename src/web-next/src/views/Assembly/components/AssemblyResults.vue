@@ -311,6 +311,19 @@ function onSampleLinksChanged(links: SampleAnalysisLink[]): void {
   linkedSampleId.value = links[0]?.sample_id || '';
 }
 
+const engineDisplayLabel = computed<string>(() => {
+  const statsEng = props.result?.stats?.engine || props.task?.results?.engine;
+  const statsVer = props.result?.stats?.engine_version || props.task?.results?.engine_version;
+  const cfgEng = String(props.task?.config?.params?.engine || props.task?.config?.engine || '').toLowerCase();
+  if (statsEng && statsEng.toLowerCase().includes('spades')) {
+    return statsVer ? `SPAdes v${statsVer}` : 'SPAdes';
+  }
+  if (cfgEng === 'spades') {
+    return statsVer ? `SPAdes v${statsVer}` : 'SPAdes';
+  }
+  return 'NGCS';
+});
+
 const assemblyFastaArtifact = computed<ArtifactInput>(() => {
   const fastaPath =
     (props.result?.standardized_fasta_exists && props.result?.standardized_fasta_path) ||
@@ -384,6 +397,8 @@ const canSendAssemblyFasta = computed(() =>
             />
           </div>
           <div class="meta-line">
+            <span>{{ t('assembly.results.engine') }}: <b>{{ engineDisplayLabel }}</b></span>
+            <span class="dot">·</span>
             <span>{{ t('assembly.results.platform') }}: <b>{{ task.tech || 'NGS' }}</b></span>
             <span class="dot">·</span>
             <span>{{ t('assembly.results.type') }}: <b>{{ task.sample_type || 'BACTERIA' }}</b></span>
