@@ -158,6 +158,7 @@ def add_photo_bytes(
         raise ValueError("无效的图片类型")
     if not isinstance(sample_ids, list) or any(not isinstance(x, str) or x not in project["groups"] for x in sample_ids):
         raise ValueError("附图关联的样本不存在，请重新选择")
+    clean_group_ids = list(dict.fromkeys(sample_ids))
 
     jpeg_bytes, width, height = compress_to_jpeg(raw)
     current_total = sum(int(x.get("size_bytes") or len(str(x.get("data") or ""))) for x in photos)
@@ -176,7 +177,8 @@ def add_photo_bytes(
         "width": width,
         "height": height,
         "sha256": hashlib.sha256(jpeg_bytes).hexdigest(),
-        "record_ids": [r["id"] for r in project["rows"] if r["group"] in sample_ids],
+        "group_ids": clean_group_ids,
+        "record_ids": [r["id"] for r in project["rows"] if r["group"] in clean_group_ids],
         "kind": kind,
         "caption": clean_caption,
         "included": True,
@@ -347,6 +349,7 @@ def validate_photos(project: Dict[str, Any], storage_root: Optional[Path] = None
         raise ValueError("项目附图格式或数量无效")
     seen: set[str] = set()
     valid_rows = {r["id"] for r in project["rows"]}
+    valid_groups = set(project["groups"])
     total = 0
     for photo in photos:
         if not isinstance(photo, dict):
@@ -362,6 +365,14 @@ def validate_photos(project: Dict[str, Any], storage_root: Optional[Path] = None
         ids = photo.get("record_ids")
         if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or len(set(ids)) != len(ids) or set(ids) - valid_rows:
             raise ValueError("附图的样本关联已失效")
+        gids = photo.get("group_ids")
+        if gids is not None and (
+            not isinstance(gids, list)
+            or any(not isinstance(x, str) for x in gids)
+            or len(set(gids)) != len(gids)
+            or set(gids) - valid_groups
+        ):
+            raise ValueError("附图的样本关联已失效")
         raw = read_photo_bytes(project["project_id"], photo, storage_root=storage_root)
         total += len(raw)
         if total > MAX_PHOTO_TOTAL_BYTES:
@@ -375,8 +386,11 @@ def validate_photos(project: Dict[str, Any], storage_root: Optional[Path] = None
 
 
 def sample_ids(project: Dict[str, Any], photo: Dict[str, Any]) -> List[str]:
+    gids = photo.get("group_ids")
+    if isinstance(gids, list):
+        return [gid for gid in dict.fromkeys(gids) if gid in project["groups"]]
     records = set(photo.get("record_ids") or [])
-    return list(dict.fromkeys(r["group"] for r in project["rows"] if r["id"] in records))
+    return list(dict.fromkeys(r["group"] for r in project["rows"] if r["id"] in records and r["group"] in project["groups"]))
 
 
 def sample_name(project: Dict[str, Any], gid: str) -> str:

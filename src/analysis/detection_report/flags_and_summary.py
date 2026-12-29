@@ -161,11 +161,28 @@ def build_result_summary(project: Dict[str, Any]) -> Dict[str, Any]:
     marked = [x for x in focus if x["priority"]]
     focus = marked + [x for x in focus if not x["priority"]][: max(0, 2 - len(marked))]
 
+    no_growth_ids = [
+        gid
+        for gid, g in project.get("groups", {}).items()
+        if g.get("scope") == "include"
+        and g.get("culture_result") == "no_growth"
+        and not any(r["group"] == gid and r.get("included", True) for r in project.get("rows", []))
+    ]
     if focus:
-        headline = "；".join(f"{x['name']}（{x['samples']}）" for x in focus) + "。"
+        headline = "；".join(f"{x['name']}（{x['samples']}）" for x in focus)
+        if no_growth_ids:
+            headline += f"；另 {'、'.join(no_growth_ids)} 平板分离培养未见菌落生长，未进行 16S 测序"
+        headline += "。"
         impacts = [f"{x['name']}：{x['impact']}" for x in focus if x["impact"]]
     else:
-        headline = "未获得匹配结果。" if not grouped else "本次未列出重点关注菌，具体结果见 3.1。"
+        if not grouped and no_growth_ids:
+            headline = f"{'、'.join(no_growth_ids)} 平板分离培养未见菌落生长，未进行 16S 测序。"
+        elif not grouped:
+            headline = "未获得匹配结果。"
+        elif no_growth_ids:
+            headline = f"本次未列出重点关注菌，具体结果见 3.1；另 {'、'.join(no_growth_ids)} 平板分离培养未见菌落生长，未进行 16S 测序。"
+        else:
+            headline = "本次未列出重点关注菌，具体结果见 3.1。"
         impacts = []
 
     flagged = [
@@ -191,6 +208,8 @@ def build_result_summary(project: Dict[str, Any]) -> Dict[str, Any]:
         actions.append("补充同批质控记录")
 
     all_kinds = {material_kind(project["groups"][r["group"]]["category"]) for r in rows}
+    if not all_kinds and no_growth_ids:
+        all_kinds = {material_kind(project["groups"][gid]["category"]) for gid in no_growth_ids}
     interpretation = (
         "水样检出仅作为环境线索，不能据此确认动物感染。"
         if all_kinds == {"environment"}

@@ -1,8 +1,8 @@
-# 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.161）
+# 自动化流水线与检测报告迭代修复留档（v2.7.156 – v2.7.162）
 
 日期：2026-12-29
 
-本文档记录 `v2.7.156` – `v2.7.161` 的工程迭代与排错留档，涵盖 16S 检测报告工作台增强、生工 16S 跨设备订单明细同步修复、系统 LLM 配置解析统一、网页版 AI 发送回调全链路修复、提示词书面语校准及多模型协同审校异常修复。
+本文档记录 `v2.7.156` – `v2.7.162` 的工程迭代与排错留档，涵盖 16S 检测报告工作台增强、生工 16S 跨设备订单明细同步修复、系统 LLM 配置解析统一、网页版 AI 发送回调全链路修复、提示词书面语校准、多模型协同审校异常修复及无菌落生长样本组与附图全链路优化。
 
 ## 1. v2.7.156（`0e01212`）：旧项目自愈、实时宿主识别与 6×6 cm 双栏附图裁切
 
@@ -88,4 +88,16 @@
   - `src/backend/routes/other_tools_modules/detection_report_routes.py`：`GET /ai/collaborative-review/{run_id}` 先执行 `store.expire()` + `orchestrator.tick()`；新增 `POST /ai/collaborative-review/{run_id}/cancel`。
   - 前端 `detectionReportApi.ts`、`useDetectionReport.ts`、`detectionReportTypes.ts`、`StepAiKnowledgeReview.vue`、`DetectionReportPipelineModule.vue`：接入取消任务接口与「取消任务」按钮；运行步骤对应 `web_*` 执行器已停止时展示停机警告；`cancelled` 状态同样支持「从断点续跑」。
 - **验证**：Electron/网页脚本 `node --check`、后端 `ruff` + `pyright`（0 errors）+ 离线单测（23 passed）、前端 `vitest`（12 passed）+ `eslint`（0 errors）+ `vue-tsc -b && vite build` 均通过。
+
+## 7. v2.7.162：无菌落生长样本组全链路支持与附图卡片优化
+
+- **背景**：部分送检样本平板分离培养未见菌落生长、未进行 16S 测序，但留有平板照片；此前附图仅通过 `record_ids` 关联 16S 记录，导致此类样本既无法在附图页归属到对应样本组，也未在报告表 1 / 表 3.1 / 表 3.2 / 摘要 / AI 解读中体现；此外微信保存的 `.jfif` 超长文件名会撑爆卡片排版。
+- **后端改动**：
+  - `src/analysis/detection_report/grouping.py`：新增 `add_no_growth_groups()` 与 `remove_manual_group()`，以 `culture_result="no_growth"`、`manual_group=True` 补录无菌落样本组（严禁伪造 16S `rows`），默认排在质控组之前，且在 `plan_groups`/`apply_groups` 重命名合并其他组时自动保留并同步刷新附图 `group_ids`。
+  - `src/analysis/detection_report/photos.py` 与 `detection_report_routes.py` / `detection_report_schemas.py`：为附图新增向后兼容字段 `group_ids`，`sample_ids()` 优先读 `group_ids`（旧项目回退 `record_ids`），新增 `POST /groups/add-no-growth` 与 `POST /groups/remove`。
+  - `src/analysis/detection_report/project_store.py`、`content_tree.py`、`flags_and_summary.py`、`src/resources/detection_report/knowledge_prompt.md`：`compute_stats` 将无菌落组计入 `sample_groups` 并输出 `no_growth_groups`；放行全批无菌落样本的发布门禁；报告摘要、范围说明、表 1、表 3.1、表 3.2、附录 C 与 AI 提示词完整体现「平板分离培养未见菌落生长，未进行 16S 测序」并约束 AI 区分培养未见菌落与测序未获有效序列。
+- **前端改动**：
+  - `StepGroupingAndReview.vue` 与 `StepPhotoManager.vue`：双入口新增批量补录无菌落样本（支持逗号/顿号/空格一次填多个，回车过滤 IME），支持编辑培养说明、删除空手工组，胶囊带「无菌落」标识并优先读取 `photo.group_ids`。
+  - `StepPhotoManager.vue` 与 `detectionReport.css`：文件选择器放行 `.jfif`，卡片文件名改为单行省略号截断并悬停显示完整名称。
+- **验证**：后端 `ruff` + `pyright`（0 errors）+ 4 份检测报告离线测试（31 passed）；前端 `vitest`（13 passed）+ `eslint`（0 errors）+ `vue-tsc -b && vite build` 通过。
 

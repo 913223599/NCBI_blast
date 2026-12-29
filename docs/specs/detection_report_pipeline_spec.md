@@ -17,14 +17,14 @@
   - `browser_extension/` 与 `driver.js`：浏览器扩展 ZIP 动态写入当前 FastAPI 端口与本机配对码。
 - 本地运行数据落盘于 `storage/detection_report/`（环境变量 `BIOSTATION_DATA_DIR` 优先），不入 Git：
   - `projects/<project_id>.json`（项目元数据与记录，按 `project_id` 细粒度 `RLock` 保护）
-  - `photos/<project_id>/<photo_id>.jpg`（附图独立二进制存储，避免项目 JSON 内联 Base64 膨胀；默认居中裁切 `6.0 × 6.0 cm` 方形，`width_cm <= 7.8` 相邻自动双栏并排；支持 `POST /photos/rotate` 按 90°/-90°/180°/270° 物理旋转并同步旋转裁切框）
+  - `photos/<project_id>/<photo_id>.jpg`（附图独立二进制存储，避免项目 JSON 内联 Base64 膨胀；元数据以 `group_ids` + `record_ids` 双字段关联样本组，兼容无 16S 记录的平板未见菌落生长样本组；默认居中裁切 `6.0 × 6.0 cm` 方形，`width_cm <= 7.8` 相邻自动双栏并排；支持 `POST /photos/rotate` 按 90°/-90°/180°/270° 物理旋转并同步旋转裁切框）
   - `knowledge/animal_library.json`（人工维护病原资料与跨项目宿主标注记忆）
   - `config/ai_bridge.json`（扩展配对码、任务队列与收件箱）
 
 ## 3. 核心业务契约与 11 项审核确认稿门禁
 导出正式确认稿（`final=true`）前必须全部通过：
 1. 已采用的菌种资料适用性未变更；
-2. 存在至少 1 条纳入报告记录；
+2. 存在至少 1 条纳入报告记录，或至少 1 个纳入报告的无菌落生长样本组（`culture_result="no_growth"`，不伪造 16S 测序记录）；
 3. 全部样本分组已确认且无「待分类」组；
 4. 纳入范围内全部记录已完成人工复核；
 5. 知识段落已通过审校且与当前数据指纹 `fingerprint(project)` 一致；

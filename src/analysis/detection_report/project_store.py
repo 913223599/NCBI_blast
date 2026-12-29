@@ -126,6 +126,12 @@ def compute_stats(
         if project["groups"][r["group"]]["scope"] == "exclude"
         or (project["groups"][r["group"]]["scope"] == "include" and not r.get("included", True))
     )
+    no_growth_group_ids = [
+        g["id"]
+        for g in groups_summary
+        if g["scope"] == "include" and g.get("culture_result") == "no_growth" and g["count"] == 0
+    ]
+    sample_group_ids = {r["group"] for r in rows} | set(no_growth_group_ids)
     return {
         "total": len(project["rows"]),
         "included": len(rows),
@@ -133,7 +139,8 @@ def compute_stats(
         "excluded": excluded_count,
         "controls": len(controls),
         "control_hits": sum(1 for r in controls if not is_no_hit(r)),
-        "sample_groups": len({r["group"] for r in rows}),
+        "sample_groups": len(sample_group_ids),
+        "no_growth_groups": len(no_growth_group_ids),
         "species": [(display_map.get(g, g), n) for g, n in species_cnt.most_common()],
         "name_catalog": names,
         "genus_names": {g: genus_name(project, g) for g in genus_cnt},
@@ -168,7 +175,7 @@ def release_errors(
     inc = included_rows(project)
     if any(not PK.advice_current(project, r) for r in inc):
         errors.append("已采用的菌种资料适用性已变化，请重新匹配并复核")
-    if not s["included"]:
+    if not s["included"] and not s["sample_groups"]:
         errors.append("没有纳入报告的数据")
     if any(not g.get("confirmed") or g["category"] == "待分类" for g in project["groups"].values()):
         errors.append("请先确认全部样本分组")
@@ -209,10 +216,29 @@ def build_ai_prompt(project: Dict[str, Any]) -> str:
     rows = included_rows(project)
     s = compute_stats(project)
     used_latins = {r["latin"] for r in rows}
-    ctx = {
+    no_growth_samples = [
+        {
+            "样本编号": g["id"],
+            "样本名称": project["groups"][g["id"]].get("name", ""),
+            "材料类型": g["category"],
+            "采样点": g["pond"],
+            "处理状态": g["phase"],
+            "说明": str(g.get("note") or "平板分离培养未见菌落生长，未进行 16S 测序"),
+        }
+        for g in s["groups"]
+        if g["scope"] == "include" and g.get("culture_result") == "no_growth" and g["count"] == 0
+    ]
+    ctx: Dict[str, Any] = {
         "检测对象": project["meta"].get("species", ""),
         "样本分组": [
-            {k: g[k] for k in ("id", "category", "pond", "phase", "scope")}
+            {
+                **{k: g[k] for k in ("id", "category", "pond", "phase", "scope")},
+                **(
+                    {"culture_result": "no_growth", "note": g.get("note", "")}
+                    if g.get("culture_result") == "no_growth"
+                    else {}
+                ),
+            }
             for g in project["groups"].values()
             if g["scope"] != "exclude"
         ],
@@ -238,6 +264,16 @@ def build_ai_prompt(project: Dict[str, Any]) -> str:
                 "处理状态": g["phase"],
                 "纳入记录数": g["count"],
                 "候选种名数": g["species"],
+                "培养结果": (
+                    "未见菌落生长（未进行16S测序）"
+                    if g.get("culture_result") == "no_growth" and g["count"] == 0
+                    else "已分离并送检16S测序"
+                ),
+                **(
+                    {"说明": str(g.get("note") or "平板分离培养未见菌落生长，未进行 16S 测序")}
+                    if g.get("culture_result") == "no_growth" and g["count"] == 0
+                    else {}
+                ),
             }
             for g in s["groups"]
             if g["scope"] == "include"
@@ -250,6 +286,8 @@ def build_ai_prompt(project: Dict[str, Any]) -> str:
         "重点线索": s["result_summary"],
         "解释边界": "资料关联与本次致病分开；未收录、环境来源或有益菌株研究均不能证明本次非致病。不得根据处理状态判定致病性。",
     }
+    if no_growth_samples:
+        ctx["未见菌落生长样本"] = no_growth_samples
     return KC.build_prompt(ctx, mode=KC.reference_mode(project.get("knowledge", {})))
 
 
@@ -320,7 +358,11 @@ def validate_project(project: Dict[str, Any], storage_root: Optional[Path] = Non
         raise ValueError("无效养殖类别")
     if project.get("schema") != SCHEMA_VERSION or not re.fullmatch(r"[a-f0-9]{32}", str(project.get("project_id") or "")):
         raise ValueError("项目格式不正确")
-    if not project.get("rows") or not isinstance(project.get("groups"), dict):
+    if (
+        not isinstance(project.get("rows"), list)
+        or not isinstance(project.get("groups"), dict)
+        or (not project["rows"] and not project["groups"])
+    ):
         raise ValueError("项目没有有效数据")
     for date_key in ("collection_date", "received_date"):
         val = meta.get(date_key, "")

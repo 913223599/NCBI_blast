@@ -75,6 +75,9 @@ export interface ReportGroup {
   scope: 'include' | 'exclude' | 'control'
   confirmed: boolean
   reason: string
+  culture_result?: 'growth' | 'no_growth'
+  manual_group?: boolean
+  note?: string
   total?: number
   count?: number
   species?: number
@@ -102,6 +105,7 @@ export interface ReportPhoto {
   width: number
   height: number
   sha256: string
+  group_ids?: string[]
   record_ids: string[]
   kind: 'receipt' | 'plate' | 'other'
   caption: string
@@ -215,6 +219,7 @@ export interface ReportStats {
   controls: number
   control_hits: number
   sample_groups: number
+  no_growth_groups?: number
   species: Array<[string, number]>
   name_catalog: TaxonNameEntry[]
   genus_names: Record<string, string>

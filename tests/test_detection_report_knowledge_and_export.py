@@ -522,3 +522,124 @@ def test_photo_rotate_and_update_sample_ids(tmp_path) -> None:
         cleared_photo = snap_clear["project"]["photos"][0]
         assert cleared_photo["record_ids"] == []
         assert "本批整体样本" in PH.caption_text(snap_clear["project"], cleared_photo, 1)
+
+
+def test_no_growth_sample_photo_binding_report_and_ai_prompt(tmp_path) -> None:
+    import asyncio
+    from unittest.mock import patch
+
+    from src.analysis.detection_report import content_tree as CT
+    from src.analysis.detection_report import docx_renderer as DR
+    from src.analysis.detection_report import grouping as GR
+    from src.analysis.detection_report import html_renderer as HR
+    from src.analysis.detection_report import knowledge_contract as KC
+    from src.analysis.detection_report import photos as PH
+    from src.analysis.detection_report import project_store as PS
+    from src.backend.routes.other_tools_modules import detection_report_routes as routes
+    from src.backend.services.other_tools.detection_report_schemas import (
+        DetectionReportAddNoGrowthGroupsRequest,
+        DetectionReportPhotoMetaUpdateRequest,
+        DetectionReportRemoveGroupRequest,
+    )
+
+    p = _complete_project()
+    # 新增两个无菌落平板样本 2202、2203
+    p, added = GR.add_no_growth_groups(p, ["2202", "2203"], category="肝脏拭子")
+    assert added == ["2202", "2203"]
+    p["groups"]["2202"]["confirmed"] = True
+    p["groups"]["2203"]["confirmed"] = True
+
+    # 上传微信 .jfif 扩展名 JPEG 平板图并关联到无 16S 记录的 2202
+    photo_2202 = PH.add_photo_bytes(
+        p,
+        raw=_make_jpeg_bytes(240, 180, (120, 160, 140)),
+        filename="_cgi-bin_mmwebwx-bin_webwxgetmsgimg__MsgID=123456_webfilehelper.jfif",
+        sample_ids=["2202"],
+        kind="plate",
+        caption="分离平板未见菌落生长",
+        storage_root=tmp_path,
+    )
+    assert photo_2202["group_ids"] == ["2202"]
+    assert photo_2202["record_ids"] == []
+    assert PH.sample_ids(p, photo_2202) == ["2202"]
+    assert "2202" in PH.caption_text(p, photo_2202, 1)
+    assert "本批整体样本" not in PH.caption_text(p, photo_2202, 1)
+    PH.validate_photos(p, storage_root=tmp_path)
+
+    # 统计、内容树、HTML、DOCX 与 AI 提示词全部正确体现无菌落样本
+    stats = PS.compute_stats(p)
+    assert stats["sample_groups"] == 3  # 2801 + 2202 + 2203
+    assert stats["no_growth_groups"] == 2
+    assert "2202" in stats["result_summary"]["headline"]
+    assert "未见菌落生长" in stats["result_summary"]["headline"]
+
+    blocks = CT.build(p, final=False, stats_data=stats)
+    all_text = "\n".join(
+        str(b.get("text") or b.get("caption") or "")
+        + "\n".join(" | ".join(r) for r in b.get("rows", []))
+        for b in blocks
+    )
+    assert "分离培养未见菌落样本组" in all_text
+    assert "2202（肝脏拭子）" in all_text
+    assert "平板分离培养未见菌落生长，未进行 16S 测序" in all_text
+    assert "图1 2202（肝脏拭子） 分离平板照片：分离平板未见菌落生长" in all_text
+
+    prompt = PS.build_ai_prompt(p)
+    assert "未见菌落生长样本" in prompt
+    assert "2202" in prompt
+    assert "未见菌落生长（未进行16S测序）" in prompt
+
+    # 完善审校后签发确认稿 DOCX 与 HTML 均通过
+    k = _valid_knowledge()
+    k["source_review"] = {"basis": KC.review_basis(k), "items": [{"source": True, "supports": True}]}
+    k["approved"] = True
+    p["knowledge"] = k
+    p["knowledge"]["basis"] = PS.fingerprint(p)
+    assert PS.release_errors(p) == []
+
+    html_out = HR.render_report_html(p, final=True, storage_root=tmp_path)
+    assert "2202" in html_out and "平板分离培养未见菌落生长，未进行 16S 测序" in html_out
+    docx_bytes = DR.make_docx(p, final=True, storage_root=tmp_path)
+    with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+    assert "2202" in doc_xml
+    assert "平板分离培养未见菌落生长" in doc_xml
+
+    # 路由端验证：新增无菌落组、附图通过 update 关联无菌落组、删除无菌落组同步清理附图 group_ids
+    store = PS.ProjectStore(tmp_path)
+    store.save(p)
+    with patch.object(routes, "get_storage_root", return_value=tmp_path):
+        snap_add = asyncio.run(
+            routes.add_no_growth_groups_route(
+                DetectionReportAddNoGrowthGroupsRequest(
+                    project_id=p["project_id"],
+                    group_ids=["2205"],
+                    category="肾脏拭子",
+                )
+            )
+        )
+        assert "2205" in snap_add["project"]["groups"]
+
+        snap_bind = asyncio.run(
+            routes.update_photo_meta(
+                DetectionReportPhotoMetaUpdateRequest(
+                    project_id=p["project_id"],
+                    photo_id=photo_2202["id"],
+                    sample_ids=["2202", "2205"],
+                )
+            )
+        )
+        bound_photo = snap_bind["project"]["photos"][0]
+        assert bound_photo["group_ids"] == ["2202", "2205"]
+
+        snap_del = asyncio.run(
+            routes.remove_manual_group_route(
+                DetectionReportRemoveGroupRequest(
+                    project_id=p["project_id"],
+                    group_id="2205",
+                )
+            )
+        )
+        assert "2205" not in snap_del["project"]["groups"]
+        assert snap_del["project"]["photos"][0]["group_ids"] == ["2202"]
+

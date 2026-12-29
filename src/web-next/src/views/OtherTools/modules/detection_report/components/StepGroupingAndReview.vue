@@ -27,6 +27,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'save', project: ReportProject): void
   (e: 'apply-groups', assignments: Record<string, string>, scopes: Record<string, string>): void
+  (e: 'add-no-growth-groups', groupIds: string[], category: string): void
+  (e: 'remove-manual-group', groupId: string): void
   (e: 'open-library', prefill?: KbPrefillData): void
 }>()
 
@@ -53,6 +55,8 @@ const adviceDialogRef = ref<HTMLDialogElement | null>(null)
 const selectedRowIds = ref<string[]>([])
 const mergeTargetName = ref('')
 const mergeScope = ref('')
+const noGrowthInput = ref('')
+const noGrowthCategory = ref('')
 const activeLatinDetail = ref<string | null>(null)
 const confirmStart = ref(1)
 const confirmEnd = ref(Math.min(6, Math.max(1, Object.keys(props.snapshot.project?.groups || {}).length)))
@@ -80,6 +84,36 @@ watch(
 
 const groupsList = computed(() => Object.values(props.snapshot.project?.groups || {}))
 const rowsList = computed(() => props.snapshot.project?.rows || [])
+const rowGroupsSet = computed(() => new Set(rowsList.value.map((r) => r.group)))
+const noGrowthGroups = computed(() =>
+  groupsList.value.filter((g) => g.culture_result === 'no_growth' && !rowGroupsSet.value.has(g.id))
+)
+
+function isRemovableManualGroup(g: ReportGroup): boolean {
+  return !rowGroupsSet.value.has(g.id) && (Boolean(g.manual_group) || g.culture_result === 'no_growth')
+}
+
+function submitAddNoGrowthGroups(): void {
+  const ids = Array.from(
+    new Set(
+      noGrowthInput.value
+        .split(/[,，、;\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  )
+  if (ids.length === 0) return
+  emit('add-no-growth-groups', ids, noGrowthCategory.value.trim())
+  noGrowthInput.value = ''
+}
+
+function onNoGrowthKeydown(ev: KeyboardEvent): void {
+  if (ev.isComposing) return
+  if (ev.key === 'Enter') {
+    ev.preventDefault()
+    submitAddNoGrowthGroups()
+  }
+}
 const speciesMap = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {}
   for (const item of props.snapshot.stats?.name_catalog || []) {
@@ -572,11 +606,42 @@ const pendingTaxonNames = computed(() =>
         </div>
       </div>
 
+      <div class="dr-no-growth-bar">
+        <span class="dr-no-growth-label">补录未见菌落生长样本（无 16S 结果）</span>
+        <input
+          v-model="noGrowthInput"
+          type="text"
+          class="dr-input compact dr-no-growth-input"
+          placeholder="输入样本号，如 2202, 2203"
+          aria-label="补录无菌落样本编号"
+          data-testid="group-add-no-growth-input"
+          @keydown="onNoGrowthKeydown"
+        />
+        <input
+          v-model="noGrowthCategory"
+          type="text"
+          class="dr-input compact"
+          style="width: 136px"
+          placeholder="材料类型（可选）"
+          aria-label="无菌落样本材料类型"
+          @keydown="onNoGrowthKeydown"
+        />
+        <button
+          type="button"
+          class="dr-btn sm"
+          :disabled="busy || !noGrowthInput.trim()"
+          data-testid="group-add-no-growth-btn"
+          @click="submitAddNoGrowthGroups"
+        >
+          添加无菌落样本
+        </button>
+      </div>
+
       <div tabindex="0" role="region" aria-label="样本分组与报告范围表" class="dr-table-wrap">
         <table class="dr-table">
           <thead>
             <tr>
-              <th style="min-width: 90px">样本组</th>
+              <th style="min-width: 112px">样本组</th>
               <th style="min-width: 120px">展示名称</th>
               <th style="min-width: 158px">材料类型</th>
               <th style="min-width: 138px">采样点</th>
@@ -588,9 +653,23 @@ const pendingTaxonNames = computed(() =>
           <tbody>
             <tr v-for="(g, gIdx) in groupsList" :key="g.id">
               <td>
-                <strong>{{ g.id }}</strong>
-                <span v-if="g.scope === 'control'" class="dr-chip info" style="margin-left: 4px">质控</span>
-                <span v-else-if="g.scope === 'exclude'" class="dr-chip muted" style="margin-left: 4px">已排除</span>
+                <div style="display: flex; align-items: center; gap: 4px; flex-wrap: wrap">
+                  <strong>{{ g.id }}</strong>
+                  <span v-if="g.scope === 'control'" class="dr-chip info">质控</span>
+                  <span v-else-if="g.scope === 'exclude'" class="dr-chip muted">已排除</span>
+                  <span v-if="g.culture_result === 'no_growth'" class="dr-chip warn">无菌落</span>
+                  <button
+                    v-if="isRemovableManualGroup(g)"
+                    type="button"
+                    class="dr-btn xs danger-outline"
+                    :disabled="busy"
+                    title="删除手工补录的无菌落样本组"
+                    :data-testid="`remove-manual-group-${g.id}`"
+                    @click="emit('remove-manual-group', g.id)"
+                  >
+                    删除
+                  </button>
+                </div>
               </td>
               <td><input v-model="g.name" type="text" class="dr-input compact" @change="onGroupMetaInput(g)" /></td>
               <td>
@@ -638,6 +717,24 @@ const pendingTaxonNames = computed(() =>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-if="noGrowthGroups.length > 0" class="dr-subpanel" style="gap: 8px">
+        <div style="font-size: 12.5px; font-weight: 600; color: #334155">
+          无菌落样本培养说明（将写入报告 3.1 结果汇总，改后点击「保存分组与复核」）
+        </div>
+        <div class="dr-grid-2">
+          <div v-for="ng in noGrowthGroups" :key="`ng-note-${ng.id}`" class="dr-field">
+            <label :for="`dr-ng-note-${ng.id}`">样本 {{ ng.id }}</label>
+            <input
+              :id="`dr-ng-note-${ng.id}`"
+              v-model="ng.note"
+              type="text"
+              class="dr-input compact"
+              placeholder="平板分离培养未见菌落生长，未进行 16S 测序"
+            />
+          </div>
+        </div>
       </div>
 
       <div v-if="snapshot.stats.control_hits > 0" class="dr-banner warn">

@@ -37,6 +37,21 @@ class DetectionReportGroupPlanRequest(BaseModel):
     scopes: Dict[str, str] = Field(default_factory=dict)
 
 
+class DetectionReportAddNoGrowthGroupsRequest(BaseModel):
+    project_id: Optional[str] = None
+    group_ids: List[str]
+    category: str = ""
+    pond: str = ""
+    phase: str = "待确认"
+    scope: str = "include"
+    note: str = ""
+
+
+class DetectionReportRemoveGroupRequest(BaseModel):
+    project_id: Optional[str] = None
+    group_id: str
+
+
 class DetectionReportPhotoMetaUpdateRequest(BaseModel):
     project_id: Optional[str] = None
     photo_id: str

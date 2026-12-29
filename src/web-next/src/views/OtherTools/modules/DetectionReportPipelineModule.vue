@@ -117,6 +117,8 @@ onMounted(async () => {
       :busy="dr.busy.value"
       @save="dr.handleSaveProject"
       @apply-groups="dr.handleApplyGroups"
+      @add-no-growth-groups="dr.handleAddNoGrowthGroups"
+      @remove-manual-group="dr.handleRemoveManualGroup"
       @open-library="dr.openPathogenLibrary"
     />
 
@@ -130,6 +132,7 @@ onMounted(async () => {
       @rotate="dr.handleRotatePhoto"
       @update="dr.handleUpdatePhoto"
       @remove="dr.handleDeletePhoto"
+      @add-no-growth-groups="dr.handleAddNoGrowthGroups"
     />
 
     <StepAiKnowledgeReview

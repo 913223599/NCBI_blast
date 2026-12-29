@@ -154,6 +154,14 @@ def _append_summary(
     )
 
 
+def _is_no_growth_empty(group: Dict[str, Any], row_count: int) -> bool:
+    return group.get("culture_result") == "no_growth" and row_count == 0
+
+
+def _no_growth_note(group: Dict[str, Any]) -> str:
+    return str(group.get("note") or "").strip() or "平板分离培养未见菌落生长，未进行 16S 测序"
+
+
 def _append_results_section(
     blocks: List[Dict[str, Any]],
     project: Dict[str, Any],
@@ -175,26 +183,36 @@ def _append_results_section(
     sample_data: List[List[str]] = []
     for g in included_groups:
         rr = [r for r in rows if r["group"] == g["id"]]
+        desc = (f"{g['category']} / " if g.get("name") else "") + _phase_label(g)
+        if _is_no_growth_empty(g, len(rr)):
+            sample_data.append([f"{PH.sample_name(project, g['id'])}\n{desc}", "—（未送测）", _no_growth_note(g)])
+            continue
         hh = [r for r in rr if not is_no_hit(r)]
         counts = collections.Counter(species_name(project, r, mapping=sp_map) for r in hh)
         summary_text = "；".join(f"{name}（{n}条记录）" for name, n in counts.most_common()) or "未获得匹配结果"
-        desc = (f"{g['category']} / " if g.get("name") else "") + _phase_label(g)
         sample_data.append([f"{PH.sample_name(project, g['id'])}\n{desc}", f"{len(hh)} / {len(rr)}", summary_text])
     table(["样本及材料", "匹配记录 / 纳入记录", "候选鉴定结果"], sample_data, [2500, 1300, 4500], [1])
 
     para("3.2 总体统计", "sub")
-    table(
-        ["统计指标", "数量", "单位"],
+    stat_rows: List[List[str]] = [
+        ["原始序列记录", str(stats_data["total"]), "条"],
+        ["纳入样本组", str(stats_data["sample_groups"]), "组"],
+    ]
+    if stats_data.get("no_growth_groups", 0) > 0:
+        stat_rows.append(["分离培养未见菌落样本组", str(stats_data["no_growth_groups"]), "组"])
+    stat_rows.extend(
         [
-            ["原始序列记录", str(stats_data["total"]), "条"],
-            ["纳入样本组", str(stats_data["sample_groups"]), "组"],
             ["纳入序列记录", str(stats_data["included"]), "条"],
             ["有匹配结果", str(stats_data["hits"]), "条"],
             ["未匹配记录", str(stats_data["included"] - stats_data["hits"]), "条"],
             ["质控记录", str(stats_data["controls"]), "条"],
             ["排除记录", str(stats_data["excluded"]), "条"],
             ["候选菌种数（去重）", str(stats_data["species_count"]), "种"],
-        ],
+        ]
+    )
+    table(
+        ["统计指标", "数量", "单位"],
+        stat_rows,
         [4900, 1700, 1700],
         [1, 2],
     )
@@ -290,27 +308,41 @@ def _append_appendices(
         para("未获得匹配结果，无拉丁文对照。")
 
     para("附录C 人工标注记录", "h1")
-    if final:
-        table(
-            ["样本 / 序列编号", "菌名", "关注标注", "人工备注"],
-            [[_record_label(project, r), _public_species_name(project, r, sp_map), _public_tag(r), _public_note(r)] for r in rows],
-            [1900, 2300, 1900, 2200],
-        )
-    else:
-        table(
-            ["样本 / 序列编号", "菌名", "复核状态", "关注标注", "人工备注"],
-            [
+    no_growth_included = [
+        g["id"]
+        for g in project.get("groups", {}).values()
+        if g.get("scope") == "include"
+        and _is_no_growth_empty(g, sum(1 for r in rows if r["group"] == g["id"]))
+    ]
+    if rows:
+        if final:
+            table(
+                ["样本 / 序列编号", "菌名", "关注标注", "人工备注"],
+                [[_record_label(project, r), _public_species_name(project, r, sp_map), _public_tag(r), _public_note(r)] for r in rows],
+                [1900, 2300, 1900, 2200],
+            )
+        else:
+            table(
+                ["样本 / 序列编号", "菌名", "复核状态", "关注标注", "人工备注"],
                 [
-                    _record_label(project, r),
-                    _public_species_name(project, r, sp_map),
-                    "已复核" if r.get("reviewed") else "待复核",
-                    _public_tag(r),
-                    _public_note(r),
-                ]
-                for r in rows
-            ],
-            [1700, 2000, 1100, 1700, 1800],
-            [2],
+                    [
+                        _record_label(project, r),
+                        _public_species_name(project, r, sp_map),
+                        "已复核" if r.get("reviewed") else "待复核",
+                        _public_tag(r),
+                        _public_note(r),
+                    ]
+                    for r in rows
+                ],
+                [1700, 2000, 1100, 1700, 1800],
+                [2],
+            )
+    else:
+        para("本次纳入样本均未进行 16S 测序，无序列标注明细。")
+    if no_growth_included:
+        para(
+            f"另含 {len(no_growth_included)} 个分离培养未见菌落生长样本组（{'、'.join(no_growth_included)}），未进行 16S 测序，详见表 3.1 及样本附图。",
+            "info",
         )
     para("标注为人工关注意见，不改变统计范围。“未见致病证据”不代表排除致病性；非致病性结论仅限已核实菌株。")
 
@@ -401,8 +433,10 @@ def build(
     para(f"采样日期：{_missing(meta.get('collection_date'))}    收样日期：{_missing(meta.get('received_date'))}", "info")
 
     _append_summary(blocks, stats_data["result_summary"], editing=editing)
+    ng_count = int(stats_data.get("no_growth_groups") or 0)
+    ng_suffix = f"（含{ng_count}个分离培养未见菌落样本组）" if ng_count > 0 else ""
     para(
-        f"检测范围：{stats_data['sample_groups']}个样本组、{stats_data['included']}条纳入记录，"
+        f"检测范围：{stats_data['sample_groups']}个样本组{ng_suffix}、{stats_data['included']}条纳入记录，"
         f"其中匹配{stats_data['hits']}条、未匹配{stats_data['included'] - stats_data['hits']}条；"
         f"另有质控{stats_data['controls']}条、排除{stats_data['excluded']}条。",
         "info",
@@ -410,20 +444,29 @@ def build(
     )
 
     para("一 样本信息与检测范围", "h1")
+    group_table_rows: List[List[str]] = []
+    for g in visible_groups:
+        row_cnt = g["count"] if g["scope"] == "include" else g["total"]
+        if _is_no_growth_empty(g, row_cnt):
+            rec_count_text = "0（未送测）" if g["scope"] == "include" else "0"
+            rec_type_text = "样本（未见菌落）" if g["scope"] == "include" else "质控（未见菌落）"
+        else:
+            rec_count_text = str(row_cnt)
+            rec_type_text = "样本" if g["scope"] == "include" else "质控"
+        group_table_rows.append(
+            [
+                PH.sample_name(project, g["id"]),
+                g["category"],
+                _phase_label(g),
+                rec_count_text,
+                rec_type_text,
+            ]
+        )
     blocks.append(
         {
             "kind": "table",
             "head": ["样本编号及名称", "材料类型", "采样点及处理状态", "记录数", "记录类型"],
-            "rows": [
-                [
-                    PH.sample_name(project, g["id"]),
-                    g["category"],
-                    _phase_label(g),
-                    str(g["count"] if g["scope"] == "include" else g["total"]),
-                    "样本" if g["scope"] == "include" else "质控",
-                ]
-                for g in visible_groups
-            ],
+            "rows": group_table_rows,
             "widths": [2100, 1200, 3000, 900, 1100],
             "numeric_columns": [3, 4],
         }

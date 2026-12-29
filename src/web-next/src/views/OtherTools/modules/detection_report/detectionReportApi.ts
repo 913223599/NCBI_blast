@@ -129,6 +129,30 @@ export function applyGroups(
   })
 }
 
+export function addNoGrowthGroups(payload: {
+  project_id: string
+  group_ids: string[]
+  category?: string
+  pond?: string
+  phase?: string
+  scope?: 'include' | 'exclude' | 'control'
+  note?: string
+}): Promise<DetectionReportSnapshot & { added: string[] }> {
+  return requestJson('/groups/add-no-growth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function removeManualGroup(projectId: string, groupId: string): Promise<DetectionReportSnapshot> {
+  return requestJson('/groups/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project_id: projectId, group_id: groupId }),
+  })
+}
+
 export function uploadPhoto(
   file: File,
   projectId: string,

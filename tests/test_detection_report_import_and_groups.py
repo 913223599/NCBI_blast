@@ -468,3 +468,53 @@ def test_project_store_heals_legacy_defaults_without_overwriting_manual(tmp_path
     loaded_custom = store.load(custom_pid)
     assert loaded_custom["meta"]["method"] == "自定义方法描述"
     assert loaded_custom["meta"]["database"] == "自定义数据库 v9"
+
+
+def test_add_and_remove_no_growth_groups_preserved_across_merges() -> None:
+    from src.analysis.detection_report.grouping import (
+        DEFAULT_NO_GROWTH_NOTE,
+        add_no_growth_groups,
+        apply_groups,
+        remove_manual_group,
+    )
+    from src.analysis.detection_report.importer import build_project_from_table
+
+    blob = _make_sample_csv(
+        [
+            "2201-1,q1,地衣芽孢杆菌,地衣芽孢杆菌(100%),Bacillus licheniformis,Bacillus licheniformis(100%),99.30%,0,NR_1,t1",
+            "2204-1,q2,肺炎克雷伯菌,肺炎克雷伯菌(100%),Klebsiella pneumoniae,Klebsiella pneumoniae(100%),99.20%,0,NR_2,t2",
+            "空白,q3,未找到匹配项 (No Hits),-,未找到匹配项 (No Hits),-,,-, -,t3",
+        ]
+    )
+    project = build_project_from_table(blob, "turtle.csv")
+    row_count_before = len(project["rows"])
+
+    # 批量补录无菌落样本组 2202, 2203，严禁伪造 16S rows 记录
+    updated, added = add_no_growth_groups(project, ["2202", "2203"], category="中华鳖肝脏")
+    assert added == ["2202", "2203"]
+    assert len(updated["rows"]) == row_count_before
+    assert updated["groups"]["2202"]["culture_result"] == "no_growth"
+    assert updated["groups"]["2202"]["manual_group"] is True
+    assert updated["groups"]["2202"]["category"] == "中华鳖肝脏"
+    assert updated["groups"]["2202"]["note"] == DEFAULT_NO_GROWTH_NOTE
+    # 非质控手工组应位于质控组之前
+    group_keys = list(updated["groups"].keys())
+    assert group_keys.index("2202") < group_keys.index("空白")
+    assert group_keys.index("2203") < group_keys.index("空白")
+
+    # 重复补录已有编号应报错
+    with pytest.raises(ValueError, match="已存在"):
+        add_no_growth_groups(updated, ["2202"])
+
+    # 对其他 16S 组执行重命名/合并后，无菌落手工组 2202、2203 必须保留
+    merged, _ = apply_groups(updated, {updated["rows"][0]["id"]: "2201A"})
+    assert "2202" in merged["groups"]
+    assert "2203" in merged["groups"]
+    assert merged["groups"]["2202"]["culture_result"] == "no_growth"
+
+    # 删除无 16S 记录的手工组成功；尝试删除含 16S 记录的组被拒绝
+    removed = remove_manual_group(merged, "2203")
+    assert "2203" not in removed["groups"]
+    with pytest.raises(ValueError, match="测序记录|手工"):
+        remove_manual_group(removed, "2204")
+

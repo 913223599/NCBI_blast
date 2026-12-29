@@ -830,4 +830,88 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(wrapper.emitted('cancel-collab')).toBeTruthy()
     wrapper.unmount()
   })
+
+  it('supports no-growth sample groups in StepPhotoManager and StepGroupingAndReview', async () => {
+    const snap = makeSnapshot()
+    if (snap.project) {
+      snap.project.groups['2202'] = {
+        id: '2202',
+        name: '',
+        category: '肝脏拭子',
+        pond: '',
+        phase: '待确认',
+        label: '',
+        scope: 'include',
+        confirmed: true,
+        reason: '',
+        culture_result: 'no_growth',
+        manual_group: true,
+        note: '平板分离培养未见菌落生长，未进行 16S 测序',
+        total: 0,
+        count: 0,
+      }
+      snap.project.photos = [
+        {
+          id: 'f'.repeat(32),
+          filename: '_cgi-bin_mmwebwx-bin_webwxgetmsgimg__MsgID=5938816571453752215_webfilehelper.jfif',
+          mime: 'image/jpeg',
+          size_bytes: 12000,
+          width: 900,
+          height: 2000,
+          sha256: 'a'.repeat(64),
+          record_ids: [],
+          group_ids: ['2202'],
+          kind: 'plate',
+          caption: '无菌落平板',
+          included: true,
+        },
+      ]
+    }
+
+    const photoWrap = mount(StepPhotoManager, {
+      props: {
+        snapshot: snap,
+        photoKinds: { receipt: '收样照片', plate: '分离平板照片', other: '其他附图' },
+        busy: false,
+      },
+    })
+
+    // 1. 通过 photo.group_ids 高亮无 16S 记录的样本组 2202
+    const pill2202 = photoWrap.find('[data-testid="photo-sample-pill-2202"]')
+    expect(pill2202.exists()).toBe(true)
+    expect(pill2202.classes()).toContain('active')
+    expect(photoWrap.find('[data-testid="photo-sample-pill-all"]').classes()).not.toContain('active')
+
+    // 2. 长文件名应用单行省略样式并保留 title 提示；支持 .jfif 选择
+    const nameEl = photoWrap.find('.dr-photo-filename')
+    expect(nameEl.exists()).toBe(true)
+    expect(nameEl.attributes('title')).toContain('webfilehelper.jfif')
+    const fileInput = photoWrap.find('input[type="file"]')
+    expect(fileInput.attributes('accept')).toContain('.jfif')
+
+    // 3. 快捷补录无菌落样本支持批量分隔输入
+    await photoWrap.find('[data-testid="photo-add-no-growth-input"]').setValue('2203、2205')
+    await photoWrap.find('[data-testid="photo-add-no-growth-btn"]').trigger('click')
+    expect(photoWrap.emitted('add-no-growth-groups')?.[0]).toEqual([['2203', '2205'], ''])
+    photoWrap.unmount()
+
+    // 4. StepGroupingAndReview 支持展示无菌落徽章、批量补录与删除手工无菌落组
+    const groupWrap = mount(StepGroupingAndReview, {
+      props: {
+        snapshot: snap,
+        tags: ['致病相关', '条件致病', '待判断'],
+        busy: false,
+      },
+    })
+    expect(groupWrap.text()).toContain('无菌落')
+    await groupWrap.find('[data-testid="group-add-no-growth-input"]').setValue('2206, 2207')
+    await groupWrap.find('[data-testid="group-add-no-growth-btn"]').trigger('click')
+    expect(groupWrap.emitted('add-no-growth-groups')?.[0]).toEqual([['2206', '2207'], ''])
+
+    const removeBtn = groupWrap.find('[data-testid="remove-manual-group-2202"]')
+    expect(removeBtn.exists()).toBe(true)
+    await removeBtn.trigger('click')
+    expect(groupWrap.emitted('remove-manual-group')?.[0]).toEqual(['2202'])
+    groupWrap.unmount()
+  })
 })

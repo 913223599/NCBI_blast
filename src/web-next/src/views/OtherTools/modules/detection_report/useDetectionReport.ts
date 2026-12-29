@@ -4,6 +4,7 @@
 import { computed, onUnmounted, ref } from 'vue'
 import { createLogger } from '../../../../utils/logger'
 import {
+  addNoGrowthGroups,
   applyGroups,
   approveKnowledge,
   archiveAnimalKbRecord,
@@ -27,6 +28,7 @@ import {
   pairBridge,
   parseAiReply,
   previewHtmlUrl,
+  removeManualGroup,
   resumeCollabRun,
   rotatePhoto,
   saveAnimalKbRecord,
@@ -296,6 +298,43 @@ export function useDetectionReport() {
       const res = await applyGroups(pid, assignments, scopes)
       applySnapshot(res)
       setInfo('已更新样本分组，受影响记录已重置为待复核')
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleAddNoGrowthGroups(groupIds: string[], category = ''): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid || groupIds.length === 0) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await addNoGrowthGroups({
+        project_id: pid,
+        group_ids: groupIds,
+        category: category.trim(),
+      })
+      applySnapshot(res)
+      const addedList = res.added || groupIds
+      setInfo(`已补录 ${addedList.length} 个无菌落样本组（${addedList.join('、')}），可直接关联平板照片并纳入报告`)
+    } catch (err) {
+      setError(err)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function handleRemoveManualGroup(groupId: string): Promise<void> {
+    const pid = snapshot.value.project?.project_id
+    if (!pid || !groupId) return
+    busy.value = true
+    clearNotice()
+    try {
+      const res = await removeManualGroup(pid, groupId)
+      applySnapshot(res)
+      setInfo(`已删除手工补录样本组 ${groupId}`)
     } catch (err) {
       setError(err)
     } finally {
@@ -969,7 +1008,8 @@ export function useDetectionReport() {
     previewUrl, gatewayProviders, workerStates, collabRun, collabBusy,
     refreshOverview, refreshAuxData, refreshLiterature, refreshGatewayStatus, handleLoadDemo, handleSelectProject,
     handleSaveProject, handleDeleteProject, handleImportFile, handleImportAnnotations,
-    handleApplyGroups, handleUploadPhoto, handleUploadPhotos, handleRotatePhoto, handleUpdatePhoto, handleDeletePhoto,
+    handleApplyGroups, handleAddNoGrowthGroups, handleRemoveManualGroup,
+    handleUploadPhoto, handleUploadPhotos, handleRotatePhoto, handleUpdatePhoto, handleDeletePhoto,
     handleSaveConfig, handleRefreshPrompt, handleLlmGenerate,
     handleGatewayGenerate, handleGatewayOpenLogin, handleGatewayToggleWorker,
     handleStartCollabReview, handleResumeCollabRun, handleCancelCollabRun, handleApplyCollabDraft,

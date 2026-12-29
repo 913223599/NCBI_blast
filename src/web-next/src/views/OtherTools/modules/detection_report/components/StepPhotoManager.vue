@@ -30,6 +30,7 @@ const emit = defineEmits<{
     }
   ): void
   (e: 'remove', photoId: string): void
+  (e: 'add-no-growth-groups', groupIds: string[], category: string): void
 }>()
 
 const { confirm } = useConfirmDialog()
@@ -38,12 +39,14 @@ const kind = ref('plate')
 const caption = ref('')
 const selectedGroupIds = ref<string[]>([])
 const editingPhotoId = ref<string | null>(null)
+const noGrowthInput = ref('')
 
 const totalBytes = computed(() =>
   (props.snapshot.project?.photos || []).reduce((acc, p) => acc + (p.size_bytes || 0), 0)
 )
 const totalMb = computed(() => (totalBytes.value / (1024 * 1024)).toFixed(2))
 const groupList = computed(() => Object.values(props.snapshot.project?.groups || {}))
+const groupIdSet = computed(() => new Set(Object.keys(props.snapshot.project?.groups || {})))
 const editingPhoto = computed<ReportPhoto | null>(() => {
   if (!editingPhotoId.value) return null
   return props.snapshot.project?.photos.find((p) => p.id === editingPhotoId.value) || null
@@ -58,6 +61,17 @@ const rowGroupMap = computed(() => {
 })
 
 function photoSampleIds(photo: ReportPhoto): string[] {
+  if (Array.isArray(photo.group_ids)) {
+    const seen = new Set<string>()
+    const result: string[] = []
+    for (const gid of photo.group_ids) {
+      if (groupIdSet.value.has(gid) && !seen.has(gid)) {
+        seen.add(gid)
+        result.push(gid)
+      }
+    }
+    return result
+  }
   const seen = new Set<string>()
   const result: string[] = []
   for (const rid of photo.record_ids || []) {
@@ -68,6 +82,28 @@ function photoSampleIds(photo: ReportPhoto): string[] {
     }
   }
   return result
+}
+
+function submitAddNoGrowthGroups(): void {
+  const ids = Array.from(
+    new Set(
+      noGrowthInput.value
+        .split(/[,，、;\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  )
+  if (ids.length === 0) return
+  emit('add-no-growth-groups', ids, '')
+  noGrowthInput.value = ''
+}
+
+function onNoGrowthKeydown(ev: KeyboardEvent): void {
+  if (ev.isComposing) return
+  if (ev.key === 'Enter') {
+    ev.preventDefault()
+    submitAddNoGrowthGroups()
+  }
 }
 
 function togglePhotoSample(photo: ReportPhoto, gid: string): void {
@@ -86,8 +122,9 @@ function copyPrevPhotoSamples(pIdx: number, photo: ReportPhoto): void {
   emit('update', { photo_id: photo.id, sample_ids: photoSampleIds(prev) })
 }
 
-function groupTooltip(gid: string, name: string): string {
-  return name ? `${gid}（${name}）` : gid
+function groupTooltip(gid: string, name: string, cultureResult?: string): string {
+  const base = name ? `${gid}（${name}）` : gid
+  return cultureResult === 'no_growth' ? `${base} · 平板分离培养未见菌落生长` : base
 }
 
 function photoSizeCm(photo: ReportPhoto): { w: number; h: number } {
@@ -184,11 +221,35 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
             class="dr-pill-btn"
             :class="{ active: selectedGroupIds.includes(g.id) }"
             :aria-pressed="selectedGroupIds.includes(g.id)"
+            :title="groupTooltip(g.id, g.name, g.culture_result)"
             @click="toggleGroup(g.id)"
           >
             {{ g.id }}
+            <span v-if="g.culture_result === 'no_growth'" class="dr-pill-tag">无菌落</span>
           </button>
         </div>
+      </div>
+
+      <div class="dr-no-growth-bar">
+        <span class="dr-no-growth-label">平板未见菌落生长（无 16S 结果）？</span>
+        <input
+          v-model="noGrowthInput"
+          type="text"
+          class="dr-input compact dr-no-growth-input"
+          placeholder="输入样本号，如 2202, 2203（可一次填多个）"
+          aria-label="补录无菌落样本编号"
+          data-testid="photo-add-no-growth-input"
+          @keydown="onNoGrowthKeydown"
+        />
+        <button
+          type="button"
+          class="dr-btn sm"
+          :disabled="busy || !noGrowthInput.trim()"
+          data-testid="photo-add-no-growth-btn"
+          @click="submitAddNoGrowthGroups"
+        >
+          添加无菌落样本
+        </button>
       </div>
     </div>
 
@@ -206,8 +267,15 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
         <polyline points="21 15 16 10 5 21" />
       </svg>
       <p class="dr-drop-title">点击选择静态图片上传（可多选）</p>
-      <p class="dr-drop-desc">支持 JPG / PNG / WebP，自动 EXIF 方向校正并压缩至 2000px 内</p>
-      <input ref="fileRef" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden @change="onFileChange" />
+      <p class="dr-drop-desc">支持 JPG / JFIF / PNG / WebP，自动 EXIF 方向校正并压缩至 2000px 内</p>
+      <input
+        ref="fileRef"
+        type="file"
+        accept="image/jpeg,image/png,image/webp,.jfif,.jpg,.jpeg,.png,.webp"
+        multiple
+        hidden
+        @change="onFileChange"
+      />
     </div>
 
     <div v-if="snapshot.project.photos.length === 0" class="dr-empty-hint">
@@ -222,7 +290,7 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
           />
         </div>
         <div class="dr-photo-body">
-          <strong style="font-size: 12.5px; word-break: break-all">{{ p.filename }}</strong>
+          <strong class="dr-photo-filename" :title="p.filename">{{ p.filename }}</strong>
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap">
             <select
               class="dr-input compact"
@@ -268,11 +336,12 @@ async function confirmRemove(photoId: string, filename: string): Promise<void> {
                 class="dr-pill-btn xs"
                 :class="{ active: photoSampleIds(p).includes(g.id) }"
                 :aria-pressed="photoSampleIds(p).includes(g.id)"
-                :title="groupTooltip(g.id, g.name)"
+                :title="groupTooltip(g.id, g.name, g.culture_result)"
                 :data-testid="`photo-sample-pill-${g.id}`"
                 @click="togglePhotoSample(p, g.id)"
               >
                 {{ g.id }}
+                <span v-if="g.culture_result === 'no_growth'" class="dr-pill-tag">无菌落</span>
               </button>
             </div>
           </div>

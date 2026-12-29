@@ -36,6 +36,7 @@ from src.analysis.detection_report.paths import (
 )
 from src.backend.services.ai_gateway_service import get_ai_gateway_service
 from src.backend.services.other_tools.detection_report_schemas import (
+    DetectionReportAddNoGrowthGroupsRequest,
     DetectionReportAiCustomProviderRequest,
     DetectionReportAiLlmRequest,
     DetectionReportAiParseRequest,
@@ -57,6 +58,7 @@ from src.backend.services.other_tools.detection_report_schemas import (
     DetectionReportLoadRequest,
     DetectionReportPhotoMetaUpdateRequest,
     DetectionReportPhotoRotateRequest,
+    DetectionReportRemoveGroupRequest,
     DetectionReportSaveRequest,
 )
 from src.backend.services.other_tools.sangon_settings import get_sangon_root
@@ -272,6 +274,44 @@ async def apply_groups_route(req: DetectionReportGroupPlanRequest) -> Dict[str, 
         raise _http_err(exc) from exc
 
 
+@detection_report_router.post("/groups/add-no-growth")
+async def add_no_growth_groups_route(req: DetectionReportAddNoGrowthGroupsRequest) -> Dict[str, Any]:
+    try:
+        store = _store()
+        current = store.load(req.project_id)
+        updated, added = GR.add_no_growth_groups(
+            current,
+            req.group_ids,
+            category=req.category,
+            pond=req.pond,
+            phase=req.phase,
+            scope=req.scope,
+            note=req.note,
+        )
+        updated.setdefault("audit", []).append(
+            {"time": now_iso(), "action": "补录无菌落样本", "detail": "、".join(added)}
+        )
+        saved = store.save(updated)
+        return {**store.build_snapshot(saved, bridge=_bridge()), "added": added}
+    except ValueError as exc:
+        raise _http_err(exc) from exc
+
+
+@detection_report_router.post("/groups/remove")
+async def remove_manual_group_route(req: DetectionReportRemoveGroupRequest) -> Dict[str, Any]:
+    try:
+        store = _store()
+        current = store.load(req.project_id)
+        updated = GR.remove_manual_group(current, req.group_id)
+        updated.setdefault("audit", []).append(
+            {"time": now_iso(), "action": "删除手工样本组", "detail": req.group_id}
+        )
+        saved = store.save(updated)
+        return store.build_snapshot(saved, bridge=_bridge())
+    except ValueError as exc:
+        raise _http_err(exc) from exc
+
+
 @detection_report_router.post("/photos/upload")
 async def upload_photo(
     file: UploadFile = File(...),
@@ -342,7 +382,9 @@ async def update_photo_meta(req: DetectionReportPhotoMetaUpdateRequest) -> Dict[
         if req.sample_ids is not None:
             if any(sid not in current["groups"] for sid in req.sample_ids):
                 raise ValueError("关联样本不存在")
-            photo["record_ids"] = [r["id"] for r in current["rows"] if r["group"] in req.sample_ids]
+            clean_ids = list(dict.fromkeys(req.sample_ids))
+            photo["group_ids"] = clean_ids
+            photo["record_ids"] = [r["id"] for r in current["rows"] if r["group"] in clean_ids]
         if req.crop is not None:
             photo["crop"] = PH.normalize_crop(
                 req.crop,
