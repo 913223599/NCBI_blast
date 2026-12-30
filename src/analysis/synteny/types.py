@@ -36,6 +36,7 @@ class SyntenyRunRequest(BaseModel):
     comparison_scope: SyntenyComparisonScope = "adjacent"
     auto_orient_and_order: bool = True
     auto_circular_shift: bool = True
+    primary_only: bool = True
     predict_orf_if_missing: bool = False
     include_ani_matrix: bool = True
     min_identity: float = Field(default=70.0, ge=15.0, le=100.0)
@@ -218,6 +219,9 @@ class SyntenySummary(BaseModel):
     mean_identity: float = 0.0
     reordered_contigs_count: int = 0
     flipped_contigs_count: int = 0
+    circular_shifted_contigs_count: int = 0
+    primary_only: bool = True
+    filtered_repeat_blocks_count: int = 0
     duration_seconds: float = 0.0
 
 

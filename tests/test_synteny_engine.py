@@ -350,3 +350,255 @@ def test_synteny_db_queue_manager_lifecycle_and_exports(tmp_path: Path):
     # 删除清理
     assert mgr.delete_task(result.task_id) is True
     assert mgr.get_result(result.task_id) is None
+
+
+def test_synteny_primary_only_eliminates_repeat_false_positives_and_preserves_sv(tmp_path: Path):
+    """验证默认 1-对-1 主匹配过滤可消除多拷贝重复产生的假倒位/假易位，保留真实结构变异，并支持开关查看全部重复。"""
+    from src.analysis.synteny.engine import SyntenyEngine
+    from src.analysis.synteny.types import SyntenyGenomeSource, SyntenyRunRequest
+
+    # 构造含 3 个多拷贝 1,600 bp 重复元件（2 正向 + 1 反向）的细菌模拟染色体
+    rep = _random_dna(1600, seed=901)
+    rep_copy2 = _mutate(rep, 0.03, seed=902)
+    rep_copy3_inv = _revcomp(_mutate(rep, 0.04, seed=903))
+
+    u1 = _random_dna(4000, seed=911)
+    u2 = _random_dna(4500, seed=912)
+    u3 = _random_dna(4500, seed=913)
+    u4 = _random_dna(4000, seed=914)
+
+    ref_seq = u1 + rep + u2 + rep_copy2 + u3 + rep_copy3_inv + u4
+    # 查询株含相同的 3 拷贝重复，但将 u2 真实倒位（4.5 kb）
+    sv_seq = u1 + rep + _revcomp(u2) + rep_copy2 + u3 + rep_copy3_inv + u4
+
+    ref_fa = _write_fasta(tmp_path / "repeat_ref.fasta", [("chr1", ref_seq)])
+    sv_fa = _write_fasta(tmp_path / "repeat_sv.fasta", [("chr1_sv", sv_seq)])
+
+    engine = SyntenyEngine(root_dir=tmp_path, force_fallback_aligner=True)
+
+    # 1. Ref vs Ref 自比（默认 primary_only=True）：须为 0 倒位、0 易位、100% 一致度，且记录已过滤重复区块数
+    res_self_primary = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="r1", label="Ref1", file_path=str(ref_fa)),
+                SyntenyGenomeSource(source_kind="file", source_id="r2", label="Ref2", file_path=str(ref_fa)),
+            ],
+            align_mode="blastn",
+            primary_only=True,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=300,
+            min_block_length=500,
+        ),
+        task_id="syn_self_primary",
+    )
+    assert res_self_primary.summary.primary_only is True
+    assert res_self_primary.summary.inversion_blocks == 0
+    assert res_self_primary.summary.translocation_blocks == 0
+    assert res_self_primary.summary.collinear_blocks == 1
+    assert res_self_primary.summary.mean_identity == 100.0
+    assert res_self_primary.summary.filtered_repeat_blocks_count >= 2
+
+    # 2. Ref vs Ref 切换 primary_only=False：应保留全部多拷贝重复交叉匹配（含反向拷贝倒位/易位）
+    res_self_all = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="r1", label="Ref1", file_path=str(ref_fa)),
+                SyntenyGenomeSource(source_kind="file", source_id="r2", label="Ref2", file_path=str(ref_fa)),
+            ],
+            align_mode="blastn",
+            primary_only=False,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=300,
+            min_block_length=500,
+        ),
+        task_id="syn_self_all",
+    )
+    assert res_self_all.summary.primary_only is False
+    assert res_self_all.summary.filtered_repeat_blocks_count == 0
+    assert (res_self_all.summary.inversion_blocks + res_self_all.summary.translocation_blocks) >= 2
+
+    # 3. 含真实 4.5 kb 倒位且携带多拷贝重复：primary_only=True 滤除重复假倒位，但完整保留 4.5 kb 真实倒位
+    res_sv = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="r1", label="Ref", file_path=str(ref_fa)),
+                SyntenyGenomeSource(source_kind="file", source_id="q1", label="SV", file_path=str(sv_fa)),
+            ],
+            align_mode="blastn",
+            primary_only=True,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=300,
+            min_block_length=500,
+        ),
+        task_id="syn_repeat_sv",
+    )
+    inv_blocks = [b for b in res_sv.blocks if b.event_type == "inversion"]
+    assert len(inv_blocks) == 1
+    assert inv_blocks[0].length_bp >= 4000
+    assert res_sv.summary.translocation_blocks == 0
+
+
+def test_synteny_primary_only_does_not_report_collapsed_repeats_as_islands(tmp_path: Path):
+    """验证 A 含 2 拷贝相同重复而 B 塌缩为 1 拷贝时，1-to-1 过滤重复连线的同时不把第 2 份拷贝误报为特异插入岛。"""
+    from src.analysis.synteny.engine import SyntenyEngine
+    from src.analysis.synteny.types import SyntenyGenomeSource, SyntenyRunRequest
+
+    rep = _random_dna(2200, seed=940)
+    seg_a = _random_dna(5000, seed=941)
+    seg_b = _random_dna(5000, seed=942)
+    seg_c = _random_dna(5000, seed=943)
+
+    # Ref 含 2 份相同 2.2 kb 重复拷贝；Draft 将其塌缩为 1 条独立重复 Contig
+    ref_seq = seg_a + rep + seg_b + rep + seg_c
+    ref_fa = _write_fasta(tmp_path / "collapsed_ref.fasta", [("chr_ref", ref_seq)])
+    draft_fa = _write_fasta(
+        tmp_path / "collapsed_draft.fasta",
+        [
+            ("ctg_1", seg_a),
+            ("ctg_2", seg_b),
+            ("ctg_3", seg_c),
+            ("ctg_rep", rep),
+        ],
+    )
+
+    engine = SyntenyEngine(root_dir=tmp_path, force_fallback_aligner=True)
+    res = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="ref", label="Ref", file_path=str(ref_fa)),
+                SyntenyGenomeSource(source_kind="file", source_id="draft", label="Draft", file_path=str(draft_fa)),
+            ],
+            align_mode="blastn",
+            primary_only=True,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=300,
+            min_block_length=500,
+            min_island_length=1200,
+        ),
+        task_id="syn_collapsed_repeat",
+    )
+
+    # 1-to-1 模式下 ctg_rep 仅连到主拷贝位置，不产生假易位
+    assert res.summary.translocation_blocks == 0
+    assert res.summary.inversion_blocks == 0
+    # 第 2 份重复拷贝在 Draft 中存在 100% 同源序列，不应被误判为缺失岛
+    assert len(res.islands) == 0
+
+
+def test_synteny_multicontig_circular_plasmid_auto_shift(tmp_path: Path):
+    """验证多 Contig 细菌基因组中，环状质粒即使查询端未标注 circular=true 也能按局部坐标自动旋转对齐且不误旋染色体。"""
+    from src.analysis.synteny.engine import SyntenyEngine
+    from src.analysis.synteny.types import SyntenyGenomeSource, SyntenyRunRequest
+
+    chr_prefix = _random_dna(1500, seed=960)
+    chr_p1 = _random_dna(9000, seed=961)
+    chr_p2 = _random_dna(9000, seed=962)
+    # 另一条长度比 0.92 (>=0.85) 但仅为线性前缀缩短的染色体，绝不可被误判为环状旋转
+    chr_lin_body = _random_dna(16500, seed=969)
+    plasmid = _random_dna(10000, seed=963)
+    # 查询质粒线性化起点旋转 3,400 bp，且 header 不带 circular=true（模拟 SPAdes 输出对比 NGCS 参考）
+    plasmid_shifted = _mutate(plasmid[3400:] + plasmid[:3400], 0.005, seed=964)
+    # 同时再测一条双方均未标注 circular=true 的第 2 条环状质粒（纯靠双向环绕拓扑自动识别）
+    plasmid2 = _random_dna(8000, seed=965)
+    plasmid2_shifted = _mutate(plasmid2[2500:] + plasmid2[:2500], 0.005, seed=966)
+
+    ref_fa = _write_fasta(
+        tmp_path / "mc_ref.fasta",
+        [
+            ("ngcs_chr length=18000 circular=false", chr_p1 + chr_p2),
+            ("ngcs_chr_lin length=18000 circular=false", chr_prefix + chr_lin_body),
+            ("ngcs_plasmid1 length=10000 circular=true", plasmid),
+            ("ngcs_plasmid2 length=8000", plasmid2),
+        ],
+    )
+    qry_fa = _write_fasta(
+        tmp_path / "mc_qry.fasta",
+        [
+            ("NODE_3_plasmid2", plasmid2_shifted),
+            ("NODE_2_plasmid1", plasmid_shifted),
+            ("NODE_4_linear_prefix_short", _mutate(chr_lin_body, 0.005, seed=970)),
+            ("NODE_1b_chr_part2", _revcomp(_mutate(chr_p2, 0.005, seed=967))),
+            ("NODE_1a_chr_part1", _mutate(chr_p1, 0.005, seed=968)),
+        ],
+    )
+
+    engine = SyntenyEngine(root_dir=tmp_path, force_fallback_aligner=True)
+    res = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="ref", label="NGCS_Ref", file_path=str(ref_fa)),
+                SyntenyGenomeSource(source_kind="file", source_id="qry", label="SPAdes_Qry", file_path=str(qry_fa)),
+            ],
+            align_mode="blastn",
+            auto_orient_and_order=True,
+            auto_circular_shift=True,
+            primary_only=True,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=300,
+            min_block_length=500,
+        ),
+        task_id="syn_mc_circ",
+    )
+
+    qry_ctgs = {c.contig_id: c for c in res.genomes[1].contigs}
+    # 两条环状质粒均应被旋转对齐，且旋转偏移量接近预期
+    assert qry_ctgs["NODE_2_plasmid1"].circular_shift_bp > 0
+    assert abs(qry_ctgs["NODE_2_plasmid1"].circular_shift_bp - (10000 - 3400)) <= 200
+    assert qry_ctgs["NODE_3_plasmid2"].circular_shift_bp > 0
+    assert abs(qry_ctgs["NODE_3_plasmid2"].circular_shift_bp - (8000 - 2500)) <= 200
+    # 主染色体线性碎片及仅前缀缩短的线性 Contig 均不应被误旋
+    assert qry_ctgs["NODE_1a_chr_part1"].circular_shift_bp == 0
+    assert qry_ctgs["NODE_1b_chr_part2"].circular_shift_bp == 0
+    assert qry_ctgs["NODE_4_linear_prefix_short"].circular_shift_bp == 0
+    assert res.summary.circular_shifted_contigs_count == 2
+    # 对齐后两条质粒应各自合并为单条全长正向共线性区块，无假易位/假倒位
+    assert res.summary.inversion_blocks == 0
+    assert res.summary.translocation_blocks == 0
+    p1_blocks = [b for b in res.blocks if b.query_contig == "NODE_2_plasmid1"]
+    assert len(p1_blocks) == 1 and p1_blocks[0].length_bp >= 9500
+
+
+def test_synteny_blastn_primary_only_self_check_when_available(tmp_path: Path):
+    """若本机存在 BLAST+ blastn，验证含多拷贝正向/反向重复基因组自比在 primary_only=True 下零假倒位/零假易位。"""
+    from src.analysis.synteny.aligner import SyntenyAligner
+    from src.analysis.synteny.engine import SyntenyEngine
+    from src.analysis.synteny.types import SyntenyGenomeSource, SyntenyRunRequest
+
+    if not SyntenyAligner.probe_capabilities()["blastn"]:
+        pytest.skip("当前环境无本地 blastn 可执行文件")
+
+    rep = _random_dna(1800, seed=981)
+    seq = (
+        _random_dna(5000, seed=982)
+        + rep
+        + _random_dna(5000, seed=983)
+        + _revcomp(_mutate(rep, 0.02, seed=984))
+        + _random_dna(5000, seed=985)
+        + _mutate(rep, 0.03, seed=986)
+        + _random_dna(5000, seed=987)
+    )
+    fa = _write_fasta(tmp_path / "blast_rep_self.fasta", [("chr_self", seq)])
+
+    engine = SyntenyEngine(root_dir=tmp_path, force_fallback_aligner=False)
+    res = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="a", label="SelfA", file_path=str(fa)),
+                SyntenyGenomeSource(source_kind="file", source_id="b", label="SelfB", file_path=str(fa)),
+            ],
+            align_mode="blastn",
+            primary_only=True,
+            include_ani_matrix=False,
+        ),
+        task_id="syn_blast_self_primary",
+    )
+    assert res.summary.inversion_blocks == 0
+    assert res.summary.translocation_blocks == 0
+    assert res.summary.collinear_blocks == 1
+    assert res.summary.mean_identity == 100.0
+    assert res.summary.filtered_repeat_blocks_count >= 2

@@ -17,7 +17,7 @@ from ...core.resource_guard import get_safe_cpu_budget
 from ..pan_genomics.ani_calculator import OrthoANICalculator
 from .aligner import RawContigHit, SyntenyAligner
 from .chaining import (
-    chain_hits_to_blocks,
+    chain_hits_with_diagnostics,
     compute_pair_metrics,
     detect_unaligned_islands,
     map_raw_hits_to_global,
@@ -196,6 +196,7 @@ class SyntenyEngine:
         # 阶段 2：若启用了参考引导重排/定向或环状对齐，先将所有非参考基因组与参考做一次快速初对齐
         reordered_total = 0
         flipped_total = 0
+        circular_shifted_total = 0
         ref_pre_hits: Dict[int, Tuple[List[RawContigHit], str]] = {}
         used_engines: set[str] = set()
 
@@ -217,7 +218,7 @@ class SyntenyEngine:
                 hits_raw, eng = pre_res.get((ref_idx, idx), ([], ""))
                 if eng:
                     used_engines.add(eng)
-                reord_cnt, flip_cnt = reorder_and_orient_genome(
+                reord_cnt, flip_cnt, circ_cnt = reorder_and_orient_genome(
                     g,
                     ref_genome,
                     hits_raw,
@@ -226,6 +227,7 @@ class SyntenyEngine:
                 )
                 reordered_total += reord_cnt
                 flipped_total += flip_cnt
+                circular_shifted_total += circ_cnt
                 # 若未翻转且未环状旋转，直接复用本次预对齐结果避免重复计算
                 no_seq_change = not any(c.flipped or c.circular_shift_bp > 0 for c in g.contigs)
                 if no_seq_change:
@@ -267,6 +269,7 @@ class SyntenyEngine:
         all_hits: List[SyntenyAlignmentHit] = []
         all_islands: List[SyntenyUnalignedIsland] = []
         pair_metrics_list: List[SyntenyPairMetrics] = []
+        filtered_repeat_total = 0
 
         # 阶段 5：可选复用 OrthoANICalculator 计算全两两 ANI & AF 矩阵
         ani_matrix: Dict[str, Dict[str, Optional[float]]] = {}
@@ -301,7 +304,7 @@ class SyntenyEngine:
 
             prefix = f"p{p_idx}"
             mapped_hits = map_raw_hits_to_global(raw_list, query=g_q, target=g_t, pair_prefix=prefix)
-            blocks = chain_hits_to_blocks(
+            chain_diag = chain_hits_with_diagnostics(
                 mapped_hits,
                 query_len=g_q.total_length,
                 target_len=g_t.total_length,
@@ -309,18 +312,21 @@ class SyntenyEngine:
                 max_gap_bp=req.max_gap_bp,
                 is_adjacent_pair=is_adj,
                 pair_prefix=prefix,
+                primary_only=req.primary_only,
             )
+            blocks = chain_diag.blocks
+            filtered_repeat_total += chain_diag.filtered_repeat_count
             all_blocks.extend(blocks)
-            all_hits.extend(mapped_hits)
+            all_hits.extend(chain_diag.kept_hits)
 
-            # 对相邻对或对参考对检测特异插入/缺失岛（避免全两两组合产生冗余重复岛）
+            # 对相邻对或对参考对检测特异插入/缺失岛；使用未过滤重复前的全部有效匹配区块，避免塌缩重复误报特异岛
             if is_adj or idx_t == ref_idx:
                 islands = detect_unaligned_islands(
                     t_t,
                     t_q,
                     transformed_seqs[t_t.genome_id],
                     transformed_seqs[t_q.genome_id],
-                    blocks,
+                    chain_diag.all_candidate_blocks,
                     min_island_length=req.min_island_length,
                     pair_prefix=prefix,
                 )
@@ -388,6 +394,9 @@ class SyntenyEngine:
             mean_identity=mean_id,
             reordered_contigs_count=reordered_total,
             flipped_contigs_count=flipped_total,
+            circular_shifted_contigs_count=circular_shifted_total,
+            primary_only=req.primary_only,
+            filtered_repeat_blocks_count=filtered_repeat_total,
             duration_seconds=duration,
         )
         self._emit_progress(progress_callback, 96, "正在汇总并写入共线性分析结果...")

@@ -54,6 +54,7 @@ const comparisonScope = ref<SyntenyComparisonScope>('adjacent')
 const referenceIndex = ref<number>(0)
 const autoOrientAndOrder = ref<boolean>(true)
 const autoCircularShift = ref<boolean>(true)
+const primaryOnly = ref<boolean>(true)
 const predictOrfIfMissing = ref<boolean>(false)
 const includeAniMatrix = ref<boolean>(true)
 const minIdentity = ref<number>(70)
@@ -339,6 +340,7 @@ function handleSubmit(): void {
     comparison_scope: comparisonScope.value,
     auto_orient_and_order: autoOrientAndOrder.value,
     auto_circular_shift: autoCircularShift.value,
+    primary_only: primaryOnly.value,
     predict_orf_if_missing: predictOrfIfMissing.value,
     include_ani_matrix: includeAniMatrix.value,
     min_identity: minIdentity.value,
@@ -574,12 +576,16 @@ function handleNameKeydown(event: KeyboardEvent): void {
 
           <div class="switches">
             <label class="chk-line">
+              <input v-model="primaryOnly" data-testid="synteny-primary-only-checkbox" type="checkbox" />
+              <span>仅保留 1-对-1 主共线性（自动过滤多拷贝重复交叉匹配）</span>
+            </label>
+            <label class="chk-line">
               <input v-model="autoOrientAndOrder" type="checkbox" />
               <span>多 Contig 拼接草图按参考自动重排与定向</span>
             </label>
             <label class="chk-line">
               <input v-model="autoCircularShift" type="checkbox" />
-              <span>单条环状噬菌体自动对齐参考起点</span>
+              <span>环状基因组与质粒自动对齐参考起点</span>
             </label>
             <label class="chk-line">
               <input v-model="includeAniMatrix" type="checkbox" />
@@ -643,8 +649,8 @@ function handleNameKeydown(event: KeyboardEvent): void {
   overflow-x: hidden;
 }
 .setup-banner {
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
   border-radius: 10px;
   padding: 12px 16px;
   min-width: 0;
@@ -666,12 +672,12 @@ function handleNameKeydown(event: KeyboardEvent): void {
 .setup-banner h2 {
   margin: 0;
   font-size: 15px;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .setup-banner p {
   margin: 0;
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
   line-height: 1.45;
 }
 .engine-badges {
@@ -684,18 +690,18 @@ function handleNameKeydown(event: KeyboardEvent): void {
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
-  background: #f1f5f9;
-  color: #64748b;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
   white-space: nowrap;
 }
 .cap-pill.ok {
-  background: #dcfce7;
-  color: #15803d;
+  background: var(--tone-success-bg);
+  color: var(--tone-success-fg);
 }
 .handoff-tip {
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1e40af;
+  background: var(--tone-info-bg);
+  border: 1px solid var(--tone-info-border);
+  color: var(--tone-info-fg);
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 12px;
@@ -714,8 +720,8 @@ function handleNameKeydown(event: KeyboardEvent): void {
   }
 }
 .panel-card {
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
   border-radius: 10px;
   padding: 12px 14px;
   display: flex;
@@ -731,53 +737,22 @@ function handleNameKeydown(event: KeyboardEvent): void {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--border-light);
   padding-bottom: 8px;
   min-width: 0;
 }
 .panel-head h3 {
   margin: 0;
   font-size: 13px;
-  color: #0f172a;
+  color: var(--text-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.tablist {
-  display: flex;
-  gap: 2px;
-  overflow-x: auto;
-  min-width: 0;
-  scrollbar-width: none;
-}
-.tablist::-webkit-scrollbar {
-  display: none;
-}
-.tab-btn {
-  position: relative;
-  border: none;
-  background: transparent;
-  padding: 5px 8px;
-  font-size: 12px;
-  font-weight: 600;
-  color: #64748b;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.tab-btn[aria-selected='true'] {
-  color: #2563eb;
-}
-.tab-btn[aria-selected='true']::after {
-  content: '';
-  position: absolute;
-  inset: auto 4px 0;
-  border-block-end: 2px solid #2563eb;
-}
 .btn-ghost {
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
-  color: #475569;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
   padding: 3px 9px;
@@ -787,39 +762,29 @@ function handleNameKeydown(event: KeyboardEvent): void {
   flex-shrink: 0;
 }
 .btn-ghost:hover {
-  border-color: #3b82f6;
-  color: #2563eb;
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
 }
 .danger-txt {
-  color: #dc2626;
-}
-.empty-selected {
-  padding: 16px 12px;
-  text-align: center;
-  color: #94a3b8;
-  font-size: 12px;
-  line-height: 1.5;
-  background: #f8fafc;
-  border: 1px dashed #cbd5e1;
-  border-radius: 8px;
+  color: var(--accent-red);
 }
 .local-import-box {
   padding: 20px 14px;
   text-align: center;
-  background: #f8fafc;
-  border: 1px dashed #94a3b8;
+  background: var(--bg-surface);
+  border: 1px dashed var(--text-subtle);
   border-radius: 8px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 10px;
   font-size: 12px;
-  color: #475569;
+  color: var(--text-secondary);
 }
 .btn-outline {
-  border: 1px solid #2563eb;
-  background: #fff;
-  color: #2563eb;
+  border: 1px solid var(--accent-blue);
+  background: var(--bg-card);
+  color: var(--accent-blue);
   padding: 6px 14px;
   border-radius: 6px;
   font-size: 12px;
@@ -827,7 +792,7 @@ function handleNameKeydown(event: KeyboardEvent): void {
   cursor: pointer;
 }
 .btn-outline:hover {
-  background: #eff6ff;
+  background: var(--accent-blue-soft);
 }
 .sr-hidden {
   display: none;
@@ -848,19 +813,19 @@ function handleNameKeydown(event: KeyboardEvent): void {
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-color);
   border-radius: 7px;
-  background: #f8fafc;
+  background: var(--bg-surface);
   font-size: 12px;
   min-width: 0;
   box-sizing: border-box;
 }
 .selected-item.is-ref {
-  border-color: #2563eb;
-  background: #eff6ff;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
 }
 .drag-dot {
-  color: #94a3b8;
+  color: var(--text-subtle);
   cursor: grab;
   font-weight: 700;
   flex-shrink: 0;
@@ -869,8 +834,8 @@ function handleNameKeydown(event: KeyboardEvent): void {
   width: 18px;
   height: 18px;
   border-radius: 4px;
-  background: #e2e8f0;
-  color: #334155;
+  background: var(--border-color);
+  color: var(--text-primary);
   font-size: 10.5px;
   font-weight: 700;
   display: flex;
@@ -891,12 +856,12 @@ function handleNameKeydown(event: KeyboardEvent): void {
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 150px;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .sel-tag {
   font-size: 10px;
-  background: #e2e8f0;
-  color: #475569;
+  background: var(--border-color);
+  color: var(--text-secondary);
   padding: 1px 5px;
   border-radius: 3px;
   flex-shrink: 0;
@@ -904,8 +869,8 @@ function handleNameKeydown(event: KeyboardEvent): void {
 }
 .ref-badge {
   font-size: 10px;
-  background: #2563eb;
-  color: #fff;
+  background: var(--accent-blue);
+  color: var(--bg-card);
   padding: 1px 5px;
   border-radius: 3px;
   font-weight: 700;
@@ -917,9 +882,9 @@ function handleNameKeydown(event: KeyboardEvent): void {
   flex-shrink: 0;
 }
 .tiny-btn {
-  border: 1px solid #cbd5e1;
-  background: #fff;
-  color: #475569;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-secondary);
   font-size: 10px;
   padding: 2px 5px;
   border-radius: 4px;
@@ -935,7 +900,7 @@ function handleNameKeydown(event: KeyboardEvent): void {
   flex-direction: column;
   gap: 10px;
   padding-top: 8px;
-  border-top: 1px solid #f1f5f9;
+  border-top: 1px solid var(--border-light);
   min-width: 0;
 }
 .field {
@@ -947,7 +912,7 @@ function handleNameKeydown(event: KeyboardEvent): void {
 .field label {
   font-size: 11.5px;
   font-weight: 600;
-  color: #475569;
+  color: var(--text-secondary);
 }
 .field-row {
   display: grid;
@@ -962,10 +927,10 @@ function handleNameKeydown(event: KeyboardEvent): void {
   max-width: 100%;
   height: 32px;
   padding: 0 8px;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   font-size: 12px;
-  background: #fff;
+  background: var(--bg-card);
   box-sizing: border-box;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -980,17 +945,7 @@ function handleNameKeydown(event: KeyboardEvent): void {
   align-items: center;
   gap: 7px;
   font-size: 12px;
-  color: #334155;
-  cursor: pointer;
-}
-.adv-toggle {
-  align-self: flex-start;
-  border: none;
-  background: transparent;
-  color: #2563eb;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 0;
+  color: var(--text-primary);
   cursor: pointer;
 }
 .adv-grid {
@@ -998,8 +953,8 @@ function handleNameKeydown(event: KeyboardEvent): void {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
   padding: 10px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   min-width: 0;
 }
@@ -1008,14 +963,14 @@ function handleNameKeydown(event: KeyboardEvent): void {
   height: 38px;
   border: none;
   border-radius: 8px;
-  background: #2563eb;
-  color: #fff;
+  background: var(--accent-blue);
+  color: var(--bg-card);
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
 }
 .btn-submit:hover:not(:disabled) {
-  background: #1d4ed8;
+  background: var(--accent-blue-hover);
 }
 .btn-submit:disabled {
   opacity: 0.5;

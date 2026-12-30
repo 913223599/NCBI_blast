@@ -88,6 +88,7 @@ docs/
 - [records/phage_and_bio/phylo_workbench_refactor_record.md](records/phage_and_bio/phylo_workbench_refactor_record.md) — 系统发育树构建与多环出图模块全栈重构留档（单一样式源、真联动与工作台拆解）
 - [records/phage_and_bio/pangenomics_history_record.md](records/phage_and_bio/pangenomics_history_record.md) — 多样本泛基因组比较分析历史记录组件、重命名接口与持久化回看闭环留档
 - [records/phage_and_bio/genome_synteny_analysis_record.md](records/phage_and_bio/genome_synteny_analysis_record.md) — 基因组共线性比较分析工作台（多源拼接直连、Contig 参考重排定向、点阵图、结构变异与特异岛）、绘图工坊核酸丝带升级与全模块联动留档
+- [records/phage_and_bio/synteny_primary_filter_and_plasmid_shift_fix_record.md](records/phage_and_bio/synteny_primary_filter_and_plasmid_shift_fix_record.md) — 共线性分析 1-对-1 主匹配过滤（消除多拷贝重复假倒位/易位）与多 Contig 环状质粒局部坐标自动起点对齐修复留档（v2.7.190）
 
 ### 3.3 工程治理与通用文档 (`records/engineering/`)
 

@@ -88,6 +88,15 @@ const viewTabs: BioTabItem[] = [
           <span v-if="result.summary.reordered_contigs_count > 0 || result.summary.flipped_contigs_count > 0">
             · 重排 {{ result.summary.reordered_contigs_count }} / 翻转 {{ result.summary.flipped_contigs_count }} Contigs
           </span>
+          <span v-if="(result.summary.circular_shifted_contigs_count ?? 0) > 0">
+            · 环状对齐 {{ result.summary.circular_shifted_contigs_count }} 条
+          </span>
+          <span v-if="result.summary.primary_only === false">
+            · 含全部重复匹配
+          </span>
+          <span v-else-if="(result.summary.filtered_repeat_blocks_count ?? 0) > 0">
+            · 已过滤重复交叉 {{ result.summary.filtered_repeat_blocks_count }} 处
+          </span>
         </div>
       </div>
 
@@ -147,8 +156,8 @@ const viewTabs: BioTabItem[] = [
   box-sizing: border-box;
 }
 .res-header {
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
   border-radius: 10px;
   padding: 12px 16px;
   display: flex;
@@ -166,7 +175,7 @@ const viewTabs: BioTabItem[] = [
 .res-title-box h2 {
   margin: 0 0 3px;
   font-size: 15.5px;
-  color: #0f172a;
+  color: var(--text-strong);
   word-break: break-word;
 }
 .res-sub {
@@ -174,7 +183,7 @@ const viewTabs: BioTabItem[] = [
   gap: 8px;
   flex-wrap: wrap;
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 .res-actions {
   display: flex;
@@ -184,37 +193,26 @@ const viewTabs: BioTabItem[] = [
 .act-btn {
   height: 32px;
   padding: 0 12px;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: #fff;
-  color: #334155;
+  background: var(--bg-card);
+  color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
 .act-btn:hover {
-  border-color: #2563eb;
-  color: #2563eb;
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
 }
 .act-btn.primary {
   border: none;
-  background: #0f766e;
-  color: #fff;
+  background: var(--tone-teal-fg);
+  color: var(--bg-card);
 }
 .act-btn.primary:hover {
-  background: #115e59;
-  color: #fff;
-}
-.warn-banner {
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
-  padding: 9px 12px;
-  border-radius: 8px;
-  font-size: 12px;
-}
-.warn-banner p {
-  margin: 0;
+  filter: brightness(0.92);
+  color: var(--bg-card);
 }
 .view-stage {
   min-height: 300px;

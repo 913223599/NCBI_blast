@@ -26,6 +26,7 @@ export interface SyntenyRunPayload {
   comparison_scope: SyntenyComparisonScope
   auto_orient_and_order: boolean
   auto_circular_shift: boolean
+  primary_only: boolean
   predict_orf_if_missing: boolean
   include_ani_matrix: boolean
   min_identity: number
@@ -227,6 +228,9 @@ export interface SyntenySummary {
   mean_identity: number
   reordered_contigs_count: number
   flipped_contigs_count: number
+  circular_shifted_contigs_count?: number
+  primary_only?: boolean
+  filtered_repeat_blocks_count?: number
   duration_seconds: number
 }
 

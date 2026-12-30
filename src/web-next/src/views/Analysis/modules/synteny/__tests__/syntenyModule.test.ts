@@ -401,6 +401,58 @@ describe('基因组共线性分析工作台 (SyntenyModule)', () => {
     expect(callArg.genomes).toHaveLength(2)
     expect(callArg.genomes[0].source_kind).toBe('assembly')
     expect(callArg.genomes.map((g: { source_id: string }) => g.source_id).sort()).toEqual(['asm_01', 'asm_02'])
+    expect(callArg.primary_only).toBe(true)
+  })
+
+  it('1b. 应支持取消勾选 1-对-1 主共线性过滤以保留全部重复匹配，并在结果页展示过滤统计与环状对齐数', async () => {
+    const wrapper = mount(SyntenyModule)
+    await flushPromises()
+
+    const asmCards = wrapper.findAll('[data-testid="synteny-source-item-assembly"]')
+    await asmCards[0]!.trigger('click')
+    await asmCards[1]!.trigger('click')
+
+    const primaryCheckbox = wrapper.find('[data-testid="synteny-primary-only-checkbox"]')
+    expect(primaryCheckbox.exists()).toBe(true)
+    expect((primaryCheckbox.element as HTMLInputElement).checked).toBe(true)
+
+    await primaryCheckbox.setValue(false)
+    await wrapper.find('[data-testid="synteny-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockSubmitTask).toHaveBeenCalledTimes(1)
+    expect(mockSubmitTask.mock.calls[0]?.[0]?.primary_only).toBe(false)
+
+    // 校验结果页头部显示重复过滤计数与环状对齐计数
+    mockGetResult.mockResolvedValueOnce({
+      success: true,
+      data: {
+        ...SAMPLE_RESULT,
+        summary: {
+          ...SAMPLE_RESULT.summary,
+          primary_only: true,
+          filtered_repeat_blocks_count: 128,
+          circular_shifted_contigs_count: 1,
+        },
+      },
+    })
+    mockGetHistory.mockResolvedValueOnce({
+      success: true,
+      data: [
+        {
+          task_id: 'syn_demo_01',
+          task_name: 'Aeromonas_A1 vs Aeromonas_A2',
+          genome_count: 2,
+          status: 'completed',
+          progress: 100,
+          created_at: '2026-12-30 00:30:00',
+        },
+      ],
+    })
+    const resWrapper = mount(SyntenyModule)
+    await flushPromises()
+    const headerText = resWrapper.text()
+    expect(headerText).toContain('已过滤重复交叉 128 处')
+    expect(headerText).toContain('环状对齐 1 条')
   })
 
   it('2. 应单次消费来自拼接工作台批量对比的 workflowBus 载荷并自动预选待比对基因组', async () => {

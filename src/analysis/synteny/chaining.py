@@ -5,11 +5,13 @@
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .aligner import RawContigHit
-from .loader import LoadedGenome, compute_gc_percent
+from .loader import LoadedContig, LoadedGenome, compute_gc_percent
 from .types import (
     SyntenyAlignmentHit,
     SyntenyBlock,
@@ -55,6 +57,55 @@ def _covered_bp(intervals: Sequence[Tuple[int, int]]) -> int:
     return sum(max(0, e - s + 1) for s, e in _merge_intervals(intervals))
 
 
+def _interval_overlap_bp(merged: Sequence[Tuple[int, int]], start: int, end: int) -> int:
+    """在有序不重叠区间列表上用二分定位计算 [start, end] 的已覆盖碱基数。"""
+    if not merged or start > end:
+        return 0
+    idx = bisect_left(merged, (start, -1))
+    if idx > 0:
+        idx -= 1
+    ov = 0
+    n = len(merged)
+    while idx < n:
+        ms, me = merged[idx]
+        if ms > end:
+            break
+        if me >= start:
+            ov += min(end, me) - max(start, ms) + 1
+        idx += 1
+    return ov
+
+
+def _insert_interval(merged: List[Tuple[int, int]], start: int, end: int) -> None:
+    """向有序不重叠区间列表增量插入并合并 [start, end]。"""
+    if start > end:
+        return
+    idx = bisect_left(merged, (start, end))
+    if idx > 0 and merged[idx - 1][1] >= start - 1:
+        idx -= 1
+    new_s, new_e = start, end
+    end_idx = idx
+    n = len(merged)
+    while end_idx < n and merged[end_idx][0] <= new_e + 1:
+        ms, me = merged[end_idx]
+        if ms < new_s:
+            new_s = ms
+        if me > new_e:
+            new_e = me
+        end_idx += 1
+    merged[idx:end_idx] = [(new_s, new_e)]
+
+
+@dataclass
+class ChainingDiagnostics:
+    """链化与 1-对-1 主匹配过滤的完整产出。"""
+
+    blocks: List[SyntenyBlock]
+    all_candidate_blocks: List[SyntenyBlock]
+    kept_hits: List[SyntenyAlignmentHit]
+    filtered_repeat_count: int = 0
+
+
 def reorder_and_orient_genome(
     query: LoadedGenome,
     ref: LoadedGenome,
@@ -62,24 +113,26 @@ def reorder_and_orient_genome(
     *,
     auto_orient_and_order: bool = True,
     auto_circular_shift: bool = True,
-) -> Tuple[int, int]:
+) -> Tuple[int, int, int]:
     """
     基于与参考基因组的初筛比对，对 Query 的多 Contig 做参考引导定向与排序；
-    对单条环状基因组检测跨末端回绕并求解最优起点旋转偏移。
-    返回 (重排发生位移的 Contig 数, 被翻转方向的 Contig 数)。
+    对单条环状基因组及多 Contig 中的环状质粒/复制子按目标 Contig 局部坐标检测跨切口回绕并自动旋转起点对齐。
+    返回 (重排发生位移的 Contig 数, 被翻转方向的 Contig 数, 被环状起点旋转对齐的 Contig 数)。
     """
     if not query.contigs or not raw_hits:
         query.refresh_offsets()
-        return 0, 0
+        return 0, 0, 0
 
     ref.refresh_offsets()
     ref_offset_map = {c.contig_id: c.offset_start for c in ref.contigs}
+    ref_contig_map = {c.contig_id: c for c in ref.contigs}
 
     hits_by_qctg: Dict[str, List[RawContigHit]] = defaultdict(list)
     for h in raw_hits:
         hits_by_qctg[h.query_contig].append(h)
 
     flipped_count = 0
+    circular_shifted_count = 0
     # 1. 每个 Query Contig 的主链定向与参考中位坐标计算
     for ctg in query.contigs:
         chits = hits_by_qctg.get(ctg.contig_id, [])
@@ -119,13 +172,16 @@ def reorder_and_orient_genome(
         ctg.ref_anchor_end = max(ref_ends) if ref_ends else None
         ctg.display_order = int(_weighted_median(weighted_mids))
 
-    # 2. 对单条环状 Contig（如环状噬菌体）检测跨起点回绕并对齐参考起点
-    if auto_circular_shift and len(query.contigs) == 1 and query.contigs[0].is_circular:
-        ctg = query.contigs[0]
-        chits = hits_by_qctg.get(ctg.contig_id, [])
-        shift = _estimate_circular_shift(ctg.length, ctg.flipped, chits, ref_offset_map, ref.total_length)
-        if shift > 0:
-            ctg.circular_shift_bp = shift
+    # 2. 对单条环状基因组及多 Contig 中的环状质粒/染色体检测跨切口回绕并按局部坐标旋转起点对齐
+    if auto_circular_shift:
+        for ctg in query.contigs:
+            if ctg.unplaced or ctg.length < 1000:
+                continue
+            chits = hits_by_qctg.get(ctg.contig_id, [])
+            shift = _estimate_contig_circular_shift(ctg, chits, ref_contig_map)
+            if shift > 0:
+                ctg.circular_shift_bp = shift
+                circular_shifted_count += 1
 
     # 3. 按参考锚点排序已定位 Contig；未定位 Contig 按长度降序置于末尾
     reordered_count = 0
@@ -141,46 +197,150 @@ def reorder_and_orient_genome(
         query.contigs = new_order
 
     query.refresh_offsets()
-    return reordered_count, flipped_count
+    return reordered_count, flipped_count, circular_shifted_count
 
 
-def _estimate_circular_shift(
-    q_len: int,
-    flipped: bool,
+def _estimate_contig_circular_shift(
+    ctg: LoadedContig,
     chits: Sequence[RawContigHit],
-    ref_offset_map: Dict[str, int],
-    ref_total_len: int,
+    ref_contig_map: Dict[str, LoadedContig],
 ) -> int:
     """
-    若环状基因组存在跨参考起止点的回绕匹配（即查询序列尾段匹配参考起点、头段匹配参考尾部），
-    通过最大覆盖环状对角线偏移投票计算最优起点旋转偏移量（bp）。
+    针对单条 Query Contig（支持单环噬菌体与多 Contig 中的环状质粒）在主导目标 Contig 局部坐标系下
+    估计最优环状起始旋转偏移（bp）。
+    安全守卫：
+    - 要求主导目标 Contig 占比 >= 75% 且长度比 >= 0.85（同复制子 1-对-1 匹配），杜绝误旋线性碎片；
+    - 任一方显式标注 circular 时放行标准覆盖阈值 (>=45%)；
+    - 双方均未标注 circular 时，仅当检出切口两侧双向环绕且总覆盖 >=75% 才认定为环状复制子切口位移。
     """
-    if q_len < 1000 or ref_total_len < 1000 or not chits:
+    q_len = ctg.length
+    if q_len < 1000 or not chits:
         return 0
-    dom_strand: SyntenyStrand = "-" if flipped else "+"
+    dom_strand: SyntenyStrand = "-" if ctg.flipped else "+"
     dom_hits = [h for h in chits if h.strand == dom_strand and h.align_length >= 300]
     if not dom_hits:
         return 0
 
-    # 将每个命中变换到已翻转后的坐标，计算环状偏移 shift = (q_start - t_start) mod q_len
-    bin_size = max(50, q_len // 400)
-    votes: Dict[int, List[Tuple[int, float]]] = defaultdict(list)
+    by_target: Dict[str, List[RawContigHit]] = defaultdict(list)
+    target_weights: Dict[str, float] = defaultdict(float)
     for h in dom_hits:
-        qs = (q_len - h.q_end + 1) if flipped else h.q_start
-        ts = ref_offset_map.get(h.target_contig, 0) + h.t_start
+        if h.target_contig not in ref_contig_map:
+            continue
+        by_target[h.target_contig].append(h)
+        target_weights[h.target_contig] += float(h.align_length) * (h.identity / 100.0)
+    if not target_weights:
+        return 0
+
+    total_w = sum(target_weights.values())
+    best_t_id, best_w = max(target_weights.items(), key=lambda item: item[1])
+    if total_w <= 0 or (best_w / total_w) < 0.75:
+        return 0
+
+    best_t_ctg = ref_contig_map[best_t_id]
+    t_len = best_t_ctg.length
+    if t_len < 1000:
+        return 0
+    if (min(q_len, t_len) / max(q_len, t_len)) < 0.85:
+        return 0
+
+    explicit_circular = bool(ctg.is_circular or best_t_ctg.is_circular)
+    return _estimate_circular_shift_from_local_hits(
+        q_len=q_len,
+        flipped=ctg.flipped,
+        local_hits=by_target[best_t_id],
+        explicit_circular=explicit_circular,
+    )
+
+
+def _estimate_circular_shift_from_local_hits(
+    *,
+    q_len: int,
+    flipped: bool,
+    local_hits: Sequence[RawContigHit],
+    explicit_circular: bool,
+) -> int:
+    """在单对目标 Contig 局部坐标下通过环形分桶投票与双向环绕校验求解最优起点偏移量（bp）。"""
+    if not local_hits:
+        return 0
+
+    bin_size = max(50, q_len // 400)
+    num_bins = max(1, (q_len + bin_size - 1) // bin_size)
+    # 每条记录: (raw_shift, qs, qe, ts, te, weight)
+    bin_items: Dict[int, List[Tuple[int, int, int, int, int, float]]] = defaultdict(list)
+
+    for h in local_hits:
+        if flipped:
+            qs = q_len - h.q_end + 1
+            qe = q_len - h.q_start + 1
+        else:
+            qs = h.q_start
+            qe = h.q_end
+        ts = h.t_start
+        te = h.t_end
         raw_shift = (qs - ts) % q_len
-        b_key = raw_shift // bin_size
-        votes[b_key].append((raw_shift, float(h.align_length)))
+        b_key = (raw_shift // bin_size) % num_bins
+        bin_items[b_key].append((raw_shift, qs, qe, ts, te, float(h.align_length) * (h.identity / 100.0)))
 
-    if not votes:
-        return 0
-    best_bin = max(votes.items(), key=lambda item: sum(w for _, w in item[1]))[1]
-    best_weight = sum(w for _, w in best_bin)
-    if best_weight < q_len * 0.45:
+    if not bin_items:
         return 0
 
-    shift = int(round(_weighted_median([(float(s), w) for s, w in best_bin]))) % q_len
-    # 偏移量接近 0 或接近全长时无需旋转（避免微小抖动）
+    # 合并循环相邻 3 个桶（防止真实偏移正好落在桶边界被拆散），按不重叠 Query 覆盖长度择优
+    best_cluster: List[Tuple[int, int, int, int, int, float]] = []
+    best_cov_bp = 0
+    best_center_bin = 0
+    for b_key in bin_items:
+        neighbor_keys = {b_key}
+        if num_bins >= 2:
+            neighbor_keys.add((b_key - 1) % num_bins)
+            neighbor_keys.add((b_key + 1) % num_bins)
+        cluster = [entry for k in neighbor_keys for entry in bin_items.get(k, ())]
+        cov_bp = _covered_bp([(item[1], item[2]) for item in cluster])
+        if cov_bp > best_cov_bp:
+            best_cov_bp = cov_bp
+            best_cluster = cluster
+            best_center_bin = b_key
+
+    min_cov_ratio = 0.45 if explicit_circular else 0.75
+    if best_cov_bp < q_len * min_cov_ratio:
+        return 0
+
+    # 以主桶中心为锚展开环形坐标，避免 0 / q_len 边界取中位数产生跳变
+    anchor = (best_center_bin * bin_size + bin_size // 2) % q_len
+    half_len = q_len * 0.5
+    unwrapped: List[Tuple[float, float]] = []
+    pos_diffs: List[Tuple[float, float]] = []
+    pos_ivs: List[Tuple[int, int]] = []
+    neg_ivs: List[Tuple[int, int]] = []
+
+    for raw_shift, qs, qe, ts, _te, weight in best_cluster:
+        delta = raw_shift - anchor
+        if delta > half_len:
+            delta -= q_len
+        elif delta < -half_len:
+            delta += q_len
+        unwrapped.append((anchor + delta, weight))
+
+        # 真环状跨切口回绕必同时具备：
+        # 1) 正位移命中 (qs > ts)：Query 后段贴合 Target 头部
+        # 2) 负位移命中 (qs < ts)：Query 前段贴合 Target 尾部
+        # 线性前缀/后缀长度差异仅有单侧位移，据此彻底阻断对线性 Contig 的误旋。
+        signed_diff = qs - ts
+        if signed_diff > 0:
+            pos_diffs.append((float(signed_diff), weight))
+            pos_ivs.append((qs, qe))
+        elif signed_diff < 0:
+            neg_ivs.append((qs, qe))
+
+    min_side_bp = max(300, int(q_len * 0.02)) if explicit_circular else max(500, int(q_len * 0.03))
+    if _covered_bp(pos_ivs) < min_side_bp or _covered_bp(neg_ivs) < min_side_bp:
+        return 0
+
+    # 优先以正位移侧（直接锚定参考起点 ts=1）计算精确偏移，避免两端 k-mer 重叠引起微小偏移
+    if pos_diffs:
+        shift = int(round(_weighted_median(pos_diffs))) % q_len
+    else:
+        shift = int(round(_weighted_median(unwrapped))) % q_len
+
     edge_tol = max(200, int(q_len * 0.02))
     if shift <= edge_tol or (q_len - shift) <= edge_tol:
         return 0
@@ -298,7 +458,64 @@ def _mark_translocations_via_weighted_lis(blocks: List[SyntenyBlock]) -> None:
             b.event_type = "translocation"
 
 
-def chain_hits_to_blocks(
+def filter_blocks_one_to_one(
+    candidates: Sequence[Tuple[SyntenyBlock, float, List[SyntenyAlignmentHit]]],
+    *,
+    min_block_length: int,
+    max_overlap_ratio: float = 0.50,
+) -> Tuple[List[SyntenyBlock], List[SyntenyAlignmentHit], int]:
+    """
+    对链化后的候选共线性区块执行确定性 1-对-1 主匹配筛选（对标 MUMmer delta-filter -1 语义）：
+    - 按无重叠有效对齐得分降序占位，消除多拷贝重复序列（rRNA / IS / 串联重复）产生的次优交叉命中；
+    - 要求候选块在 Query 与 Target 两侧均保留至少 50% 非重叠比例且净新增长度 >= min_block_length；
+    - 真实倒位与真实易位占据独立非重叠基因组区间，100% 保留。
+    """
+    if not candidates:
+        return [], [], 0
+
+    ordered = sorted(
+        candidates,
+        key=lambda item: (
+            -item[1],
+            -item[0].identity,
+            -item[0].length_bp,
+            item[0].q_start,
+            item[0].t_start,
+        ),
+    )
+
+    used_q: List[Tuple[int, int]] = []
+    used_t: List[Tuple[int, int]] = []
+    kept_blocks: List[SyntenyBlock] = []
+    kept_hits: List[SyntenyAlignmentHit] = []
+    filtered_count = 0
+
+    for blk, _score, chain_hits in ordered:
+        len_q = max(1, blk.q_end - blk.q_start + 1)
+        len_t = max(1, blk.t_end - blk.t_start + 1)
+        ov_q = _interval_overlap_bp(used_q, blk.q_start, blk.q_end)
+        ov_t = _interval_overlap_bp(used_t, blk.t_start, blk.t_end)
+        uncov_q = len_q - ov_q
+        uncov_t = len_t - ov_t
+
+        if (
+            (ov_q / len_q) > max_overlap_ratio
+            or (ov_t / len_t) > max_overlap_ratio
+            or uncov_q < min_block_length
+            or uncov_t < min_block_length
+        ):
+            filtered_count += 1
+            continue
+
+        _insert_interval(used_q, blk.q_start, blk.q_end)
+        _insert_interval(used_t, blk.t_start, blk.t_end)
+        kept_blocks.append(blk)
+        kept_hits.extend(chain_hits)
+
+    return kept_blocks, kept_hits, filtered_count
+
+
+def chain_hits_with_diagnostics(
     hits: Sequence[SyntenyAlignmentHit],
     *,
     query_len: int,
@@ -307,17 +524,18 @@ def chain_hits_to_blocks(
     max_gap_bp: int,
     is_adjacent_pair: bool,
     pair_prefix: str,
-) -> List[SyntenyBlock]:
-    """将一对基因组间的细碎 HSP 链化合并为宏观共线性区块，并自动分类正向/倒位/易位。"""
+    primary_only: bool = True,
+) -> ChainingDiagnostics:
+    """将一对基因组间的细碎 HSP 链化为宏观区块，可选执行 1-对-1 主匹配过滤并分类正向/倒位/易位。"""
     if not hits:
-        return []
+        return ChainingDiagnostics(blocks=[], all_candidate_blocks=[], kept_hits=[], filtered_repeat_count=0)
 
     eff_gap = _derive_adaptive_gap_bp(hits, min(query_len, target_len), max_gap_bp)
     grouped: Dict[Tuple[str, str, SyntenyStrand], List[SyntenyAlignmentHit]] = defaultdict(list)
     for h in hits:
         grouped[(h.query_contig, h.target_contig, h.strand)].append(h)
 
-    raw_blocks: List[SyntenyBlock] = []
+    candidates: List[Tuple[SyntenyBlock, float, List[SyntenyAlignmentHit]]] = []
     block_seq = 0
 
     for (q_ctg, t_ctg, strand), group_hits in grouped.items():
@@ -358,30 +576,77 @@ def chain_hits_to_blocks(
                 continue
             total_w = sum(max(1, item.align_length) for item in chain)
             avg_id = sum(item.identity * max(1, item.align_length) for item in chain) / total_w
-            block_seq += 1
-            raw_blocks.append(
-                SyntenyBlock(
-                    block_id=f"{pair_prefix}_b{block_seq:04d}",
-                    query_genome_id=chain[0].query_genome_id,
-                    target_genome_id=chain[0].target_genome_id,
-                    query_contig=q_ctg,
-                    target_contig=t_ctg,
-                    q_start=qs,
-                    q_end=qe,
-                    t_start=ts,
-                    t_end=te,
-                    strand=strand,
-                    event_type="inversion" if strand == "-" else "collinear",
-                    identity=round(avg_id, 2),
-                    length_bp=length_bp,
-                    hit_count=len(chain),
-                    is_adjacent_pair=is_adjacent_pair,
-                )
+            eff_aligned = min(
+                _covered_bp([(item.q_start, item.q_end) for item in chain]),
+                _covered_bp([(item.t_start, item.t_end) for item in chain]),
             )
+            primary_score = float(eff_aligned) * ((avg_id / 100.0) ** 2)
+            block_seq += 1
+            blk = SyntenyBlock(
+                block_id=f"{pair_prefix}_b{block_seq:04d}",
+                query_genome_id=chain[0].query_genome_id,
+                target_genome_id=chain[0].target_genome_id,
+                query_contig=q_ctg,
+                target_contig=t_ctg,
+                q_start=qs,
+                q_end=qe,
+                t_start=ts,
+                t_end=te,
+                strand=strand,
+                event_type="inversion" if strand == "-" else "collinear",
+                identity=round(avg_id, 2),
+                length_bp=length_bp,
+                hit_count=len(chain),
+                is_adjacent_pair=is_adjacent_pair,
+            )
+            candidates.append((blk, primary_score, chain))
 
-    _mark_translocations_via_weighted_lis(raw_blocks)
-    raw_blocks.sort(key=lambda b: (b.q_start, -b.length_bp))
-    return raw_blocks
+    all_candidate_blocks = [item[0] for item in candidates]
+    if primary_only:
+        final_blocks, kept_hits, filtered_count = filter_blocks_one_to_one(
+            candidates,
+            min_block_length=min_block_length,
+        )
+    else:
+        final_blocks = list(all_candidate_blocks)
+        kept_hits = [h for _b, _s, ch in candidates for h in ch] or list(hits)
+        filtered_count = 0
+
+    _mark_translocations_via_weighted_lis(final_blocks)
+    final_blocks.sort(key=lambda b: (b.q_start, -b.length_bp))
+    for seq_idx, blk in enumerate(final_blocks, start=1):
+        blk.block_id = f"{pair_prefix}_b{seq_idx:04d}"
+
+    return ChainingDiagnostics(
+        blocks=final_blocks,
+        all_candidate_blocks=all_candidate_blocks,
+        kept_hits=kept_hits,
+        filtered_repeat_count=filtered_count,
+    )
+
+
+def chain_hits_to_blocks(
+    hits: Sequence[SyntenyAlignmentHit],
+    *,
+    query_len: int,
+    target_len: int,
+    min_block_length: int,
+    max_gap_bp: int,
+    is_adjacent_pair: bool,
+    pair_prefix: str,
+    primary_only: bool = True,
+) -> List[SyntenyBlock]:
+    """将一对基因组间的细碎 HSP 链化合并为宏观共线性区块，并自动分类正向/倒位/易位。"""
+    return chain_hits_with_diagnostics(
+        hits,
+        query_len=query_len,
+        target_len=target_len,
+        min_block_length=min_block_length,
+        max_gap_bp=max_gap_bp,
+        is_adjacent_pair=is_adjacent_pair,
+        pair_prefix=pair_prefix,
+        primary_only=primary_only,
+    ).blocks
 
 
 def detect_unaligned_islands(
