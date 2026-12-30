@@ -425,10 +425,10 @@ RepeatReport ExSpanderPathResolver::resolve(
                 std::unordered_set<uint64_t> seen_b;
                 bq.push({f, 0});
                 seen_b.insert(pkey(f));
-                while (!bq.empty() && seen_b.size() < 32u && !forms_short_cycle) {
+                while (!bq.empty() && seen_b.size() < 64u && !forms_short_cycle) {
                     auto [cur_n, dep] = bq.front();
                     bq.pop();
-                    if (dep >= 4) continue;
+                    if (dep >= 8) continue;
                     const auto nexts = search_fwd ? g.outs(cur_n) : g.ins(cur_n);
                     for (const auto& nx : nexts) {
                         if (nx == anchor) {
@@ -2268,12 +2268,23 @@ RepeatReport ExSpanderPathResolver::resolve(
 
                 bool struct_ports_ok = true;
                 // Distinct oriented ports & distinct unitig IDs within I and O;
-                // allow inverted-repeat spacer U where U.rc in I and U in O (forbid identical oriented port pi == po).
+                // allow inverted-repeat spacer U (U.rc in I and U in O) and Wave 20.2 long single-copy
+                // direct-repeat loop arm U (U in both I and O when len(U) >= max(anchor_min_len, ins.p99 + sigma)
+                // so its 5' entry and 3' exit ends are physically decoupled by insert length).
+                const size_t direct_loop_port_min_len = std::max<size_t>(
+                    anchor_min_len,
+                    static_cast<size_t>(std::ceil(rps.ins.p99 + eff_sigma))
+                );
                 if (i_units.size() != nI || o_units.size() != nO) struct_ports_ok = false;
                 for (const auto& pi_n : I_ports) {
                     if (pi_n.u >= n_cur || !g.nodes[pi_n.u].active || g.nodes[pi_n.u].is_circular) { struct_ports_ok = false; break; }
                     if (c_units.count(pi_n.u)) { struct_ports_ok = false; break; }
-                    if (o_idx_map.count(pkey(pi_n))) { struct_ports_ok = false; break; }
+                    if (o_idx_map.count(pkey(pi_n))) {
+                        if (is_repeat_node(pi_n.u) || g.nodes[pi_n.u].seq.size() < direct_loop_port_min_len) {
+                            struct_ports_ok = false;
+                            break;
+                        }
+                    }
                 }
                 for (const auto& po_n : O_ports) {
                     if (!struct_ports_ok) break;
@@ -2663,6 +2674,21 @@ RepeatReport ExSpanderPathResolver::resolve(
                         if (!rps.is_unique(s1) || !rps.is_unique(s2)) continue;
                         if (rps.mappings[s1].mm > 0u || rps.mappings[s2].mm > 0u) continue;
                         if (rps.is_merged_periodic(s1) || rps.is_merged_periodic(s2)) continue;
+                        // Wave 20.2: Skip normal internal FR pairs mapped inside the same single-copy port node
+                        // so a long direct-repeat loop arm U (present in both I_ports and O_ports) never leaks
+                        // internal pairs into self-loop rival counts obs[ii][oi].
+                        if (rps.path_size(s1) == 1u && rps.path_size(s2) == 1u) {
+                            const OrientNode p1n = rps.path_data(s1)[0];
+                            const OrientNode p2n = rps.path_data(s2)[0];
+                            if (p1n == p2n.rc() && p1n.u < n_cur) {
+                                const int64_t self_frag = static_cast<int64_t>(g.nodes[p1n.u].seq.size()) -
+                                    static_cast<int64_t>(rps.mappings[s1].start_off) -
+                                    static_cast<int64_t>(rps.mappings[s2].start_off);
+                                if (self_frag >= 0 && static_cast<double>(self_frag) <= max_d_hi) {
+                                    continue;
+                                }
+                            }
+                        }
                         size_t ii = 0, oi = 0;
                         double d1 = 0.0, d2 = 0.0;
                         bool ok_p = false;
@@ -2806,7 +2832,7 @@ RepeatReport ExSpanderPathResolver::resolve(
                         std::fill(node_exp_cov.begin(), node_exp_cov.end(), 0.0);
                         for (size_t ii = 0; ii < d; ++ii) {
                             size_t oi = perm[ii];
-                            if (best_p[ii][oi] == SIZE_MAX) { perm_ok = false; break; }
+                            if (I_ports[ii] == O_ports[oi] || best_p[ii][oi] == SIZE_MAX) { perm_ok = false; break; }
                             if (!cov_compat(g.nodes[I_ports[ii].u].cov, g.nodes[O_ports[oi].u].cov)) { perm_ok = false; break; }
                             double port_cov = 0.5 * (g.nodes[I_ports[ii].u].cov + g.nodes[O_ports[oi].u].cov);
                             const auto& ip = paths[ii][oi][best_p[ii][oi]];
@@ -3031,7 +3057,7 @@ RepeatReport ExSpanderPathResolver::resolve(
                     std::vector<std::vector<int>> base_cap(nI, std::vector<int>(nO, 0));
                     for (size_t i = 0; i < nI; ++i) {
                         for (size_t o = 0; o < nO; ++o) {
-                            if (best_p[i][o] != SIZE_MAX) {
+                            if (I_ports[i] != O_ports[o] && best_p[i][o] != SIZE_MAX) {
                                 base_cap[i][o] = std::min(cap_in[i], cap_out[o]);
                             }
                         }
@@ -4450,6 +4476,21 @@ RepeatReport ExSpanderPathResolver::resolve(
                         if (!rps.is_unique(s1) || !rps.is_unique(s2)) continue;
                         if (rps.mappings[s1].mm > 0u || rps.mappings[s2].mm > 0u) continue;
                         if (rps.is_merged_periodic(s1) || rps.is_merged_periodic(s2)) continue;
+                        // Wave 20.2: Skip normal internal FR pairs mapped inside the same single-copy port node
+                        // so a long direct-repeat loop arm U (present in both I_ports and O_ports) never leaks
+                        // internal pairs into self-loop rival counts obs[ii][oi].
+                        if (rps.path_size(s1) == 1u && rps.path_size(s2) == 1u) {
+                            const OrientNode p1n = rps.path_data(s1)[0];
+                            const OrientNode p2n = rps.path_data(s2)[0];
+                            if (p1n == p2n.rc() && p1n.u < n_cur) {
+                                const int64_t self_frag = static_cast<int64_t>(g.nodes[p1n.u].seq.size()) -
+                                    static_cast<int64_t>(rps.mappings[s1].start_off) -
+                                    static_cast<int64_t>(rps.mappings[s2].start_off);
+                                if (self_frag >= 0 && static_cast<double>(self_frag) <= max_d_hi) {
+                                    continue;
+                                }
+                            }
+                        }
                         size_t ii = 0, oi = 0;
                         double d1 = 0.0, d2 = 0.0;
                         bool ok_p = false;
@@ -4815,10 +4856,12 @@ RepeatReport ExSpanderPathResolver::resolve(
                 }
             }
 
-            // Exact read-subpath threading: prefer multi-hop subN without double-counting sub3
+            // Exact read-subpath threading: prefer multi-hop subN without double-counting sub3.
+            // Wave 20.3: Never consume unanchored sub3(REPEAT, REPEAT, c) when P[end-2] is itself a repeat node,
+            // as read traffic from an unrelated paralogous copy would falsely vote across the nested repeat.
             if (use_subn) {
                 sub3_cnt[ci] = subn_cnt[ci];
-            } else if (P.size() >= 2u) {
+            } else if (P.size() >= 2u && !is_repeat_node(P[P.size() - 2u].u)) {
                 auto it3 = sub3.find(Sub3Key{
                     pkey(tail_orig(P[P.size() - 2u])),
                     pkey(tail_orig(curr)),
@@ -4831,8 +4874,9 @@ RepeatReport ExSpanderPathResolver::resolve(
 
             // Cooperative PE counts + exact expected pair capture area over W(P) x discriminative reach[ci]
             for (const auto& hw : W) {
-                // 仅当 curr 为重复节点时排除重复上游锚点；!curr_is_rep 时允许当前唯一节点自身参与
-                if (curr_is_rep && is_repeat_node(hw.nd.u)) continue;
+                // Wave 20.3: Upstream multi-copy repeat nodes in W(P) must never vote as unique anchors
+                // (even when !curr_is_rep, curr itself is non-repeat and still votes cleanly).
+                if (is_repeat_node(hw.nd.u)) continue;
                 const double l_h = hw.uniq_lh;
                 if (l_h <= 0.0) continue;
                 uint64_t hk = pkey(hw.nd);
@@ -4918,7 +4962,7 @@ RepeatReport ExSpanderPathResolver::resolve(
             out_area = 0.0;
             OrientNode c = cands[ci];
             for (const auto& hw : W) {
-                if (curr_is_rep && is_repeat_node(hw.nd.u)) continue;
+                if (is_repeat_node(hw.nd.u)) continue;
                 const double l_h = hw.uniq_lh;
                 if (l_h <= 0.0) continue;
                 auto it_l = pe_links.find(pkey(hw.nd));
@@ -5032,7 +5076,7 @@ RepeatReport ExSpanderPathResolver::resolve(
 
                     constexpr double EPS_BG = 0.02;
                     for (const auto& hw : W) {
-                        if (curr_is_rep && is_repeat_node(hw.nd.u)) continue;
+                        if (is_repeat_node(hw.nd.u)) continue;
                         auto it_l = pe_links.find(pkey(hw.nd));
                         if (it_l == pe_links.end()) continue;
                         for (const auto& rv_i : reach[i]) {
@@ -5352,7 +5396,8 @@ RepeatReport ExSpanderPathResolver::resolve(
                     OrientNode r_nxt = decide_next(rev_p, rev_e, rcev);
                     if (r_nxt != prev.rc()) {
                         bool short_deadend_ok = false;
-                        if (!is_circ && r_nxt.u == UINT32_MAX && acc_bp < 0.6 * rps.ins.mu && i >= 2u) {
+                        if (!is_circ && r_nxt.u == UINT32_MAX && acc_bp < 0.6 * rps.ins.mu && i >= 2u &&
+                            !is_repeat_node(P[i - 2u].u)) {
                             auto it3 = sub3.find(Sub3Key{pkey(P[i - 2u]), pkey(prev), pkey(cur)});
                             if (it3 != sub3.end() && it3->second >= 2u) short_deadend_ok = true;
                         }
@@ -5367,7 +5412,8 @@ RepeatReport ExSpanderPathResolver::resolve(
                     OrientNode r_nxt = decide_next(rev_p, rev_e, rcev);
                     if (r_nxt != P[i - 2].rc()) {
                         bool short_sub3_ok = false;
-                        if (r_nxt.u == UINT32_MAX && g.nodes[prev.u].seq.size() <= 200u) {
+                        if (r_nxt.u == UINT32_MAX && g.nodes[prev.u].seq.size() <= 200u &&
+                            !is_repeat_node(P[i - 2].u)) {
                             auto it3 = sub3.find(Sub3Key{pkey(P[i - 2]), pkey(prev), pkey(cur)});
                             if (it3 != sub3.end() && it3->second >= 2u) short_sub3_ok = true;
                         }

@@ -402,6 +402,10 @@ void test_wave19_2node_tandem_m0_and_guards();
 void test_wave19_acyclic_composite_partial_decoupling();
 void test_wave19_clone_origin_sub3_inheritance();
 void test_wave19_pe_phasing_deadend_consensus();
+void test_wave20_paralog_repeat_snp_bubble_protection();
+void test_wave20_isolate_single_copy_vntr_bubble_convergence();
+void test_wave20_composite_dag_direct_loop_port_and_guards();
+void test_wave20_unanchored_repeat_sub3_and_high_copy_err_guards();
 
 } // namespace ngcs_test
 

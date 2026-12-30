@@ -122,6 +122,10 @@ int main(int argc, char* argv[]) {
     ngcs_test::test_wave19_acyclic_composite_partial_decoupling();
     ngcs_test::test_wave19_clone_origin_sub3_inheritance();
     ngcs_test::test_wave19_pe_phasing_deadend_consensus();
-    std::cout << "\n[ALL 113 TEST SUITES PASSED]\n";
+    ngcs_test::test_wave20_paralog_repeat_snp_bubble_protection();
+    ngcs_test::test_wave20_isolate_single_copy_vntr_bubble_convergence();
+    ngcs_test::test_wave20_composite_dag_direct_loop_port_and_guards();
+    ngcs_test::test_wave20_unanchored_repeat_sub3_and_high_copy_err_guards();
+    std::cout << "\n[ALL 117 TEST SUITES PASSED]\n";
     return 0;
 }

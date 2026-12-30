@@ -740,6 +740,11 @@ size_t BidirectedUnitigGraph::pop_bubbles(const std::string& mode, bool post_pe,
     std::vector<int> dp_prev;
     std::vector<int> dp_curr;
     std::vector<BranchPath> branches;
+    std::vector<uint32_t> comp_id;
+    std::vector<double> comp_med;
+    if (!is_meta && post_pe) {
+        comp_med = compute_component_median_cov(&comp_id);
+    }
 
     auto collect_branches = [&](OrientNode src) {
         branches.clear();
@@ -856,8 +861,23 @@ size_t BidirectedUnitigGraph::pop_bubbles(const std::string& mode, bool post_pe,
                                         should_pop = true;
                                     }
                                 } else {
+                                    // Wave 20.1a: Protect genuine low-copy (2x-3x) imperfect repeat paralogs before ExSpander
+                                    // while allowing high-copy (>=4x) low-ratio sequencing error bubbles (e.g. 5% on 10x repeats) to pop.
+                                    const uint32_t s_cid = (src.u < comp_id.size()) ? comp_id[src.u] : UINT32_MAX;
+                                    const double comp_med_src = (s_cid != UINT32_MAX && s_cid < comp_med.size()) ? comp_med[s_cid] : 0.0;
+                                    const OrientNode tgt_n = branches[i].target;
+                                    const bool is_paralog_repeat_bubble = (
+                                        comp_med_src >= 8.0 &&
+                                        nodes[src.u].cov >= 1.35 * comp_med_src &&
+                                        nodes[tgt_n.u].cov >= 1.35 * comp_med_src &&
+                                        (hi_cov + lo_cov) >= 1.40 * comp_med_src &&
+                                        hi_cov <= 2.50 * comp_med_src &&
+                                        ratio >= 0.35 &&
+                                        lo_cov >= 0.45 * comp_med_src &&
+                                        lo_cov >= 5.0
+                                    );
                                     // Post-PE: tighten identity >= 0.96 while protecting near-equal-depth paralogs
-                                    if (identity >= 0.96 && (
+                                    if (!is_paralog_repeat_bubble && identity >= 0.96 && (
                                             ratio < 0.40 ||
                                             (ed <= 2 && identity >= 0.985 && ratio < 0.65) ||
                                             (max_l <= static_cast<size_t>(2 * k + 20) && ed <= 2 && identity >= 0.98 && ratio < 0.65))) {
@@ -1132,6 +1152,22 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
                     double lo_phys = lo_cov * phys_scale;
                     double ratio = (hi_cov > 0.0) ? (lo_cov / hi_cov) : 1.0;
 
+                    const uint32_t s_cid = (src.u < comp_id.size()) ? comp_id[src.u] : UINT32_MAX;
+                    const double comp_med_src = (s_cid != UINT32_MAX && s_cid < comp_med.size()) ? comp_med[s_cid] : 0.0;
+                    const bool is_paralog_repeat_bubble = (
+                        !is_meta &&
+                        post_pe &&
+                        !lo.is_direct &&
+                        comp_med_src >= 8.0 &&
+                        nodes[src.u].cov >= 1.35 * comp_med_src &&
+                        nodes[exit_node.u].cov >= 1.35 * comp_med_src &&
+                        (hi_cov + lo_cov) >= 1.40 * comp_med_src &&
+                        hi_cov <= 2.50 * comp_med_src &&
+                        ratio >= 0.35 &&
+                        lo_cov >= 0.45 * comp_med_src &&
+                        lo_cov >= 5.0
+                    );
+
                     bool should_pop = false;
                     if (len_diff <= max_diff) {
                         int max_ed = std::max(2, static_cast<int>(std::floor(0.15 * static_cast<double>(max_l))));
@@ -1142,8 +1178,8 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
                             if (identity >= 0.85) {
                                 if (!is_meta) {
                                     if (post_pe) {
-                                        // Isolate post-PE: align with pop_bubbles while protecting equal-depth paralogs (>=0.65)
-                                        if (identity >= 0.96 && (
+                                        // Isolate post-PE: align with pop_bubbles while protecting equal-depth & multi-copy repeat paralogs
+                                        if (!is_paralog_repeat_bubble && identity >= 0.96 && (
                                                 ratio < 0.40 ||
                                                 (ed <= 2 && identity >= 0.985 && ratio < 0.65) ||
                                                 (max_l <= static_cast<size_t>(2 * k + 20) && ed <= 2 && identity >= 0.98 && ratio < 0.65))) {
@@ -1177,13 +1213,11 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
 
                     // Isolate post-PE local large-indel / low-cov alternative bubble guard:
                     // only fires when main arm alone explains >= 70% of both flanks (blocks 2x repeat splits).
-                    if (!should_pop && !is_meta && post_pe && !lo.is_direct &&
+                    if (!should_pop && !is_paralog_repeat_bubble && !is_meta && post_pe && !lo.is_direct &&
                         lo.mids.size() <= 2u &&
                         lo.seq.size() <= max_sb_len &&
                         hi.seq.size() <= max_sb_len &&
                         min_l <= static_cast<size_t>(2 * k)) {
-                        const uint32_t s_cid = (src.u < comp_id.size()) ? comp_id[src.u] : UINT32_MAX;
-                        const double comp_med_src = (s_cid != UINT32_MAX && s_cid < comp_med.size()) ? comp_med[s_cid] : 0.0;
                         const double lambda_sc = (comp_med_src > 0.0) ? std::min(hi_cov, comp_med_src) : hi_cov;
                         const bool poisson_sub_sc = (
                             comp_med_src >= 15.0 &&
@@ -1195,6 +1229,61 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
                             double flank_min = std::min(nodes[src.u].cov, nodes[exit_node.u].cov);
                             double z_cov = (hi_cov - lo_cov) / std::sqrt(std::max(1.0, hi_cov + lo_cov));
                             if (z_cov >= 3.0 && hi_cov >= 0.70 * flank_min) {
+                                should_pop = true;
+                            }
+                        }
+                    }
+
+                    // Wave 20.1b: Isolate single-copy closed 2-arm structural indel/VNTR majority convergence.
+                    // In a haploid isolate, an isolated 2-arm bubble whose flanks are both 1x single-copy
+                    // trunks and whose arm coverages sum strictly to the 1x flank depth cannot represent
+                    // two distinct chromosomal copies; converge to the statistically dominant major allele.
+                    if (!should_pop && !is_paralog_repeat_bubble && !is_meta && post_pe &&
+                        paths.size() == 2u &&
+                        !hi.is_direct && !lo.is_direct &&
+                        hi.mids.size() <= 2u && lo.mids.size() <= 2u &&
+                        hi.seq.size() <= max_sb_len && lo.seq.size() <= max_sb_len &&
+                        out_deg(src) == 2 && in_deg(exit_node) == 2) {
+                        const size_t min_sc_flank = std::max<size_t>(static_cast<size_t>(2 * k), 500u);
+                        const double c_src = nodes[src.u].cov;
+                        const double c_ext = nodes[exit_node.u].cov;
+                        const double flank_min = std::min(c_src, c_ext);
+                        const double flank_max = std::max(c_src, c_ext);
+                        const double flank_mean = 0.5 * (c_src + c_ext);
+                        const double sum_cov = hi_cov + lo_cov;
+                        bool arms_clean_disjoint = (
+                            nodes[src.u].seq.size() >= min_sc_flank &&
+                            nodes[exit_node.u].seq.size() >= min_sc_flank &&
+                            comp_med_src >= 8.0 &&
+                            c_src >= 0.65 * comp_med_src && c_src <= 1.45 * comp_med_src &&
+                            c_ext >= 0.65 * comp_med_src && c_ext <= 1.45 * comp_med_src &&
+                            flank_min > 0.0 && flank_max <= 1.35 * flank_min &&
+                            sum_cov >= 0.75 * flank_mean && sum_cov <= 1.35 * flank_mean &&
+                            sum_cov <= 1.45 * comp_med_src &&
+                            ratio < 0.65 && hi_cov >= 0.55 * flank_min
+                        );
+                        if (arms_clean_disjoint) {
+                            for (const auto& m : hi.mids) {
+                                if (in_deg(m) != 1 || out_deg(m) != 1) { arms_clean_disjoint = false; break; }
+                            }
+                            for (const auto& m : lo.mids) {
+                                if (!arms_clean_disjoint) break;
+                                if (in_deg(m) != 1 || out_deg(m) != 1) { arms_clean_disjoint = false; break; }
+                                for (const auto& mh : hi.mids) {
+                                    if (mh.u == m.u) { arms_clean_disjoint = false; break; }
+                                }
+                            }
+                        }
+                        if (arms_clean_disjoint) {
+                            // Convert k-mer depth to a conservative lower bound on independent spanning physical
+                            // read count (clamped <= 4.0 to remain conservative when merged long reads are present).
+                            const double geom_scale = (mean_read_len > static_cast<double>(k))
+                                ? (mean_read_len / std::max(1.0, mean_read_len - static_cast<double>(k) + 1.0))
+                                : 1.0;
+                            const double eff_phys_scale = std::clamp(geom_scale, 1.0, 4.0);
+                            const double z_cov = ((hi_cov - lo_cov) * eff_phys_scale) /
+                                std::sqrt(std::max(1.0, sum_cov * eff_phys_scale));
+                            if (z_cov >= 3.0) {
                                 should_pop = true;
                             }
                         }
@@ -1214,6 +1303,11 @@ size_t BidirectedUnitigGraph::pop_superbubbles(const std::string& mode, bool pos
                         double ratio = (paths[merged_into].avg_cov > 0.0)
                             ? (paths[j].avg_cov / paths[merged_into].avg_cov) : 1.0;
                         if (ratio < 0.85) {
+                            if (paths.size() == 2u) {
+                                for (const auto& m : paths[merged_into].mids) {
+                                    nodes[m.u].cov += paths[j].avg_cov;
+                                }
+                            }
                             paths[merged_into].avg_cov += paths[j].avg_cov;
                         }
                     }
