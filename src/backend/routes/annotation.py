@@ -118,10 +118,14 @@ async def download_annotation_file(task_id: str, file_type: str):
 
 @router.post("/{task_id}/cancel")
 async def cancel_annotation_task(task_id: str):
-    """取消正在运行的注释任务"""
+    """取消排队中或正在运行的注释任务，并立即终止底层计算进程"""
     manager = get_annotation_manager()
-    success = manager.cancel_task(task_id)
-    return {"success": success, "message": "任务已发送取消指令" if success else "任务未在运行或不存在"}
+    success = await manager.cancel_task_async(task_id)
+    return {
+        "success": success,
+        "status": "cancelled" if success else "not_found",
+        "message": "任务已终止并取消" if success else "任务未在运行或不存在",
+    }
 
 
 @router.delete("/{task_id}")

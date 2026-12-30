@@ -56,6 +56,7 @@ class HomologyEngine(BaseAnnotationEngine):
         对已有的 features 进行针对性同源打捞与属性补全
         返回补全更新的基因数量
         """
+        self._raise_if_cancelled("同源打捞前任务已取消")
         if not query_faa.exists() or query_faa.stat().st_size == 0:
             return 0
 
@@ -73,8 +74,10 @@ class HomologyEngine(BaseAnnotationEngine):
             query_faa=query_faa,
             work_dir=work_dir,
             threads=threads,
-            on_progress=on_progress
+            on_progress=on_progress,
+            cancel_event=self.cancel_event,
         )
+        self._raise_if_cancelled("同源打捞期间任务已取消")
 
         # 保存各数据库连接/命中诊断与近缘参考噬菌体 (ICTV MSL41 + vOTU)
         self.diagnostics = dict(assigner.diagnostics)

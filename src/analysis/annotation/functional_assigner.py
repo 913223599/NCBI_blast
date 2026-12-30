@@ -7,10 +7,12 @@
 import logging
 import shlex
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from ...core.bio_runtime.blast_runner import prepare_short_db_target, run_blast_cli
+from ...core.bio_runtime.process_control import TaskCancelledError
 from ...core.bio_runtime.wsl_paths import to_wsl_path
 from ...core.bio_services.phagescope_index import PhageScopeIndex, inspect_phagescope_status
 from ...core.compat import get_short_path_name
@@ -227,17 +229,28 @@ class FunctionalAssigner:
         threads: int,
         evalue_threshold: float = 1e-10,
         identity_threshold: float = 35.0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         """
         对去重 PhaRBP 微型专库 (`phagescope_rbp`, ~1.4 万条代表蛋白) 执行亚秒级 BLASTP 补充扫描。
 
         仅当专库索引存在时运行；旧库无该索引时静默跳过，保持向后兼容。
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("同源打捞任务已被用户取消")
         rbp_db_ready = self.phagescope_dir.exists() and any(self.phagescope_dir.glob("phagescope_rbp.p*"))
         if not rbp_db_ready:
             return
         rbp_out = work_dir / "blastp_pharbp_hits.tsv"
-        ok = self._run_blastp_query(query_faa, self.phagescope_dir, "phagescope_rbp", rbp_out, threads, evalue_threshold)
+        ok = self._run_blastp_query(
+            query_faa,
+            self.phagescope_dir,
+            "phagescope_rbp",
+            rbp_out,
+            threads,
+            evalue_threshold,
+            cancel_event=cancel_event,
+        )
         if not ok:
             return
         rbp_hits_map, rbp_tids = self._parse_blastp_hits(rbp_out, identity_threshold)
@@ -293,7 +306,10 @@ class FunctionalAssigner:
         evalue_threshold: float,
         identity_threshold: float,
         on_progress: Optional[Callable[[int, str, Optional[str]], None]],
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("同源打捞任务已被用户取消")
         swissprot_dir = ToolConfig.get_db_dir("swissprot")
         swissprot_ready = swissprot_dir.exists() and any(swissprot_dir.glob("swissprot.p*"))
         self.diagnostics["swissprot"] = {"path": str(swissprot_dir), "ready": swissprot_ready}
@@ -306,7 +322,15 @@ class FunctionalAssigner:
             if on_progress:
                 on_progress(60, "正在通过 UniProt/Swiss-Prot 金标准库二次深度打捞...", None)
             sp_out = work_dir / "swissprot_hits.tsv"
-            self._run_blastp_query(query_faa, swissprot_dir, "swissprot", sp_out, threads, evalue_threshold)
+            self._run_blastp_query(
+                query_faa,
+                swissprot_dir,
+                "swissprot",
+                sp_out,
+                threads,
+                evalue_threshold,
+                cancel_event=cancel_event,
+            )
             if sp_out.exists() and sp_out.stat().st_size > 0:
                 with open(sp_out, "r", encoding="utf-8", errors="ignore") as f:
                     for line in f:
@@ -326,6 +350,8 @@ class FunctionalAssigner:
                                     "target_id": tid,
                                     "source_db": "Swiss-Prot",
                                 }
+        except TaskCancelledError:
+            raise
         except Exception as e:
             logger.warning(f"Swiss-Prot cascade annotation failed: {e}")
             self.diagnostics["swissprot"]["error"] = str(e)
@@ -339,7 +365,10 @@ class FunctionalAssigner:
         threads: int,
         evalue_threshold: float,
         on_progress: Optional[Callable[[int, str, Optional[str]], None]],
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("同源打捞任务已被用户取消")
         cdd_dir = ToolConfig.get_db_dir("cdd_pfam")
         cdd_ready = cdd_dir.exists() and (any(cdd_dir.glob("cdd_pfam.pal")) or any(cdd_dir.glob("cdd_pfam.*.rps")))
         self.diagnostics["cdd_pfam"] = {"path": str(cdd_dir), "ready": cdd_ready}
@@ -352,7 +381,15 @@ class FunctionalAssigner:
             if on_progress:
                 on_progress(75, "正在通过 36GB NCBI CDD / Pfam-A 结构域模型库打捞基序特征...", None)
             cdd_out = work_dir / "cdd_hits.tsv"
-            self._run_rpsblast_query(query_faa, cdd_dir, "cdd_pfam", cdd_out, threads, evalue_threshold)
+            self._run_rpsblast_query(
+                query_faa,
+                cdd_dir,
+                "cdd_pfam",
+                cdd_out,
+                threads,
+                evalue_threshold,
+                cancel_event=cancel_event,
+            )
             if cdd_out.exists() and cdd_out.stat().st_size > 0:
                 with open(cdd_out, "r", encoding="utf-8", errors="ignore") as f:
                     for line in f:
@@ -373,6 +410,8 @@ class FunctionalAssigner:
                                 "target_id": tid,
                                 "source_db": "CDD/Pfam",
                             }
+        except TaskCancelledError:
+            raise
         except Exception as e:
             logger.warning(f"CDD/Pfam cascade annotation failed: {e}")
             self.diagnostics["cdd_pfam"]["error"] = str(e)
@@ -385,12 +424,15 @@ class FunctionalAssigner:
         threads: int = 8,
         evalue_threshold: float = 1e-5,
         identity_threshold: float = 30.0,
-        on_progress: Optional[Callable[[int, str, Optional[str]], None]] = None
+        on_progress: Optional[Callable[[int, str, Optional[str]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """
         对 query_faa 蛋白质文件执行本地 BLASTP 并映射真实功能
         返回: { "CDS_ID": { "product": "...", "category": "...", "evalue": "...", "identity": 98.5 } }
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("同源打捞任务已被用户取消")
         if not query_faa.exists() or query_faa.stat().st_size == 0:
             logger.warning("Query FAA is empty or missing")
             return {}
@@ -417,8 +459,29 @@ class FunctionalAssigner:
                 logger.info("PhageScope 当前以旧版兼容模式运行，可在设置 -> 数据库管理中一键增量升级至 2.1")
             if on_progress:
                 on_progress(35, "正在比对 PhageScope 权威噬菌体蛋白库...", None)
-            ok = self._run_blastp_query(query_faa, self.phagescope_dir, "phagescope_proteins", out_tsv, threads, evalue_threshold)
+            if cancel_event is not None:
+                ok = self._run_blastp_query(
+                    query_faa,
+                    self.phagescope_dir,
+                    "phagescope_proteins",
+                    out_tsv,
+                    threads,
+                    evalue_threshold,
+                    cancel_event=cancel_event,
+                )
+            else:
+                ok = self._run_blastp_query(
+                    query_faa,
+                    self.phagescope_dir,
+                    "phagescope_proteins",
+                    out_tsv,
+                    threads,
+                    evalue_threshold,
+                )
             self.diagnostics["phagescope"]["blastp_ok"] = ok
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("同源打捞任务已被用户取消")
 
         if on_progress:
             on_progress(85, "BLASTP 检索完成，正在解析同源注释与可信度评分...", None)
@@ -448,14 +511,32 @@ class FunctionalAssigner:
         # 若本地具备去重 PhaRBP 微型专库 (phagescope_rbp, ~10MB)，顺手执行一次亚秒级专属扫描，
         # 避免 454 万全库中大量近缘拷贝挤出 Top-5 导致真实 RBP 漏检
         self._augment_with_pharbp_db(
-            query_faa, work_dir, functional_results, threads, evalue_threshold=min(evalue_threshold, 1e-10)
+            query_faa,
+            work_dir,
+            functional_results,
+            threads,
+            evalue_threshold=min(evalue_threshold, 1e-10),
+            cancel_event=cancel_event,
         )
 
         self._cascade_swissprot_annotation(
-            query_faa, work_dir, functional_results, threads, evalue_threshold, identity_threshold, on_progress
+            query_faa,
+            work_dir,
+            functional_results,
+            threads,
+            evalue_threshold,
+            identity_threshold,
+            on_progress,
+            cancel_event=cancel_event,
         )
         self._cascade_cdd_annotation(
-            query_faa, work_dir, functional_results, threads, evalue_threshold, on_progress
+            query_faa,
+            work_dir,
+            functional_results,
+            threads,
+            evalue_threshold,
+            on_progress,
+            cancel_event=cancel_event,
         )
 
         logger.info(f"Successfully assigned {len(functional_results)} real biological functions to CDS features across multi-tier databases")
@@ -471,8 +552,12 @@ class FunctionalAssigner:
         threads: int,
         evalue_threshold: float,
         timeout: float,
+        cancel_event: Optional[threading.Event] = None,
     ) -> bool:
-        """执行单次 BLASTP / RPS-BLAST 比对通用方法（短路径 + 安全 WSL 回退），返回是否产出有效结果。"""
+        """执行单次 BLASTP / RPS-BLAST 比对通用方法（短路径 + 安全 WSL 回退 + 即时取消），返回是否产出有效结果。"""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("同源比对任务已被用户取消")
+
         tool_bin = self._resolve_bin(tool_name)
         if tool_bin is None:
             return False
@@ -517,6 +602,7 @@ class FunctionalAssigner:
                     timeout=timeout,
                     check=False,
                     wsl_fallback_cmd=["bash", "-c", wsl_script],
+                    cancel_event=cancel_event,
                 )
             else:
                 res = subprocess.run(
@@ -538,14 +624,33 @@ class FunctionalAssigner:
                 res.returncode,
                 " | ".join(stderr_tail),
             )
+        except TaskCancelledError:
+            raise
         except Exception as exc:
             logger.warning("%s query on %s encountered error: %s", tool_name, db_name, exc)
         return False
 
-    def _run_blastp_query(self, query_faa: Path, db_dir: Path, db_name: str, out_tsv: Path, threads: int, evalue_threshold: float) -> bool:
+    def _run_blastp_query(
+        self,
+        query_faa: Path,
+        db_dir: Path,
+        db_name: str,
+        out_tsv: Path,
+        threads: int,
+        evalue_threshold: float,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
         """执行单次 BLASTP 比对通用方法 (自动短路径与跨平台回退)，返回是否产出有效结果"""
         return self._run_blast_tool_query(
-            "blastp", query_faa, db_dir, db_name, out_tsv, threads, evalue_threshold, timeout=600.0
+            "blastp",
+            query_faa,
+            db_dir,
+            db_name,
+            out_tsv,
+            threads,
+            evalue_threshold,
+            timeout=600.0,
+            cancel_event=cancel_event,
         )
 
     def _parse_cdd_domain_product(self, stitle: str) -> tuple:
@@ -586,9 +691,26 @@ class FunctionalAssigner:
 
         return product, category
 
-    def _run_rpsblast_query(self, query_faa: Path, db_dir: Path, db_name: str, out_tsv: Path, threads: int, evalue_threshold: float) -> bool:
+    def _run_rpsblast_query(
+        self,
+        query_faa: Path,
+        db_dir: Path,
+        db_name: str,
+        out_tsv: Path,
+        threads: int,
+        evalue_threshold: float,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
         """执行 RPS-BLAST 结构域检索 (自动短路径与跨平台回退)，返回是否成功"""
         return self._run_blast_tool_query(
-            "rpsblast", query_faa, db_dir, db_name, out_tsv, threads, evalue_threshold, timeout=900.0
+            "rpsblast",
+            query_faa,
+            db_dir,
+            db_name,
+            out_tsv,
+            threads,
+            evalue_threshold,
+            timeout=900.0,
+            cancel_event=cancel_event,
         )
 

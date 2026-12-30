@@ -76,6 +76,7 @@ def main() -> None:
             "device": "cpu" if use_cpu else torch.cuda.get_device_name(0),
             "use_cpu": use_cpu,
             "load_sec": round(time.perf_counter() - t_load, 2),
+            "pid": os.getpid(),
         }
     )
 

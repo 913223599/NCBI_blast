@@ -2,6 +2,7 @@
 """
 功能注释单例管理器 (AnnotationManager)
 """
+import asyncio
 import os
 import shutil
 import json
@@ -36,6 +37,7 @@ class AnnotationManager:
         self.results_dir = self.root_dir / "results" / "annotations"
         self.results_dir.mkdir(parents=True, exist_ok=True)
         self._active_pipelines: Dict[str, AnnotationPipeline] = {}
+        self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
         self._initialized = True
 
     async def initialize_queue_worker(self):
@@ -151,11 +153,39 @@ class AnnotationManager:
             "message": "注释任务已成功加入等待队列",
         }
 
+    def _get_active_tasks(self) -> Dict[str, asyncio.Task[Any]]:
+        tasks: Optional[Dict[str, asyncio.Task[Any]]] = getattr(self, "_active_tasks", None)
+        if tasks is None:
+            tasks = {}
+            self._active_tasks = tasks
+        return tasks
+
+    def _cancel_active_task_handle(self, task_id: str) -> None:
+        exec_task = self._get_active_tasks().get(task_id)
+        if exec_task is None or exec_task.done():
+            return
+        try:
+            loop = exec_task.get_loop()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(exec_task.cancel)
+        except Exception as exc:
+            logger.debug("请求取消注释协程任务跳过 (%s): %s", task_id, exc)
+
     async def execute_pipeline_task(self, payload: Dict[str, Any]):
         """执行具体的流水线任务（由 AnnotationQueue 串行/受控派发）"""
         task_id = payload.get("task_id")
         if not task_id or not isinstance(task_id, str):
             logger.error(f"[MANAGER] Invalid task payload, missing task_id: {payload}")
+            return
+
+        if annotation_queue.is_cancelled(task_id):
+            logger.info("[MANAGER] Task %s was cancelled before pipeline startup, skipping.", task_id)
+            annotation_db.mark_cancelled(task_id)
+            return
+
+        db_row = annotation_db.get_task(task_id)
+        if db_row and db_row.get("status") == "cancelled":
+            logger.info("[MANAGER] Task %s is already marked cancelled in DB, skipping.", task_id)
             return
 
         raw_req = payload.get("req")
@@ -171,23 +201,47 @@ class AnnotationManager:
         pipeline = AnnotationPipeline(task_id=task_id, work_dir=task_work_dir)
         self._active_pipelines[task_id] = pipeline
 
+        # 双检消除出队后至注册 _active_pipelines 之间的极短竞态取消窗口
+        if annotation_queue.is_cancelled(task_id):
+            pipeline.cancel()
+            annotation_db.mark_cancelled(task_id)
+            self._active_pipelines.pop(task_id, None)
+            return
+
+        active_tasks = self._get_active_tasks()
+        exec_task = asyncio.create_task(pipeline.execute(req))
+        active_tasks[task_id] = exec_task
         try:
-            await pipeline.execute(req)
+            await exec_task
+        except asyncio.CancelledError:
+            pipeline.cancel()
+            annotation_db.mark_cancelled(task_id)
+            if not exec_task.done():
+                exec_task.cancel()
+                await asyncio.gather(exec_task, return_exceptions=True)
+            cur_task = asyncio.current_task()
+            if cur_task is not None and cur_task.cancelling() > 0:
+                # 外层 AnnotationQueue._worker_loop 正在随服务关闭而取消，必须向上传播
+                raise
+            logger.info("[MANAGER] Active annotation pipeline task %s cancelled cleanly.", task_id)
         finally:
-            if task_id in self._active_pipelines:
-                del self._active_pipelines[task_id]
+            active_tasks.pop(task_id, None)
+            self._active_pipelines.pop(task_id, None)
 
     def cancel_task(self, task_id: str) -> bool:
-        """取消排队中、正在运行或数据库残留未完结的注释任务"""
+        """取消排队中、正在运行或数据库残留未完结的注释任务，并立即强杀底层子进程与 WSL 进程组"""
         # 1. 尝试从等待队列中移出（含 DB 孤儿排队任务兜底）
         if annotation_queue.remove_task_from_queue(task_id):
             return True
 
-        # 2. 若正在执行或处于出队竞态窗口，发送取消指令并标记终态
+        # 2. 若正在执行，立即置位终态、触发底层子进程强杀回调并取消执行协程
         if task_id in self._active_pipelines:
-            self._active_pipelines[task_id].cancel()
+            pipeline = self._active_pipelines[task_id]
             annotation_queue.mark_cancelled(task_id)
             annotation_db.mark_cancelled(task_id)
+            pipeline._cancelled_notified = True
+            pipeline.cancel()
+            self._cancel_active_task_handle(task_id)
             broadcaster.broadcast_sync(
                 "annotation_cancelled",
                 {"task_id": task_id, "status": "cancelled", "message": "注释任务已取消"},
@@ -198,6 +252,7 @@ class AnnotationManager:
         if task_id == annotation_queue.current_task_id:
             annotation_queue.mark_cancelled(task_id)
             annotation_db.mark_cancelled(task_id)
+            self._cancel_active_task_handle(task_id)
             broadcaster.broadcast_sync(
                 "annotation_cancelled",
                 {"task_id": task_id, "status": "cancelled", "message": "注释任务已取消"},
@@ -218,6 +273,19 @@ class AnnotationManager:
             return True
 
         return False
+
+    async def cancel_task_async(self, task_id: str) -> bool:
+        """异步取消入口：将可能阻塞的进程树/WSL 查杀下沉至工作线程，并短暂等待活跃协程彻底收口。"""
+        exec_task = self._get_active_tasks().get(task_id)
+        success = await asyncio.to_thread(self.cancel_task, task_id)
+        if success and exec_task is not None and not exec_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(exec_task), timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception as exc:
+                logger.debug("等待已取消注释任务收口时捕获异常 (%s): %s", task_id, exc)
+        return success
 
     async def get_queue_status(self) -> Dict[str, Any]:
         """获取当前排队与运行状态快照"""
@@ -505,13 +573,9 @@ class AnnotationManager:
         return None
 
     def delete_task(self, task_id: str) -> bool:
-        """删除任务（含结果目录与数据库记录）"""
-        annotation_queue.remove_task_from_queue(task_id)
-        annotation_queue.mark_cancelled(task_id)
-        # 1. 取消正在运行的任务
-        if task_id in self._active_pipelines:
-            self._active_pipelines[task_id].cancel()
-            del self._active_pipelines[task_id]
+        """删除任务（含结果目录与数据库记录；若运行中先完整中止底层进程）"""
+        self.cancel_task(task_id)
+        self._active_pipelines.pop(task_id, None)
 
         # 2. 清理数据库
         annotation_db.delete_task(task_id)

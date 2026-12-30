@@ -50,7 +50,8 @@ class ProkkaEngine(BaseAnnotationEngine):
         from ....assembly.env.wsl_manager import WSLManager
         from ....assembly.engine.runner import CommandRunner
 
-        runner = CommandRunner(step_name="Prokka", logger=logger, is_wsl=True)
+        self._raise_if_cancelled("Prokka 启动前任务已取消")
+        runner = CommandRunner(step_name="Prokka", logger=logger, is_wsl=True, cancel_event=self.cancel_event)
         wsl_threads = await WSLManager.compute_wsl_thread_budget(threads, reserve_vcpus=1)
         out_dir = work_dir / "prokka_out"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -80,7 +81,18 @@ class ProkkaEngine(BaseAnnotationEngine):
                 tool = line.split("Running: ")[-1].split()[0]
                 on_progress(35, f"Prokka 正在运行子工具: {tool}...", line)
 
-        ret = await runner.run_command(cmd, cwd=work_dir, on_output=on_output_line)
+        unregister_runner = self._register_runner(runner)
+        try:
+            self._raise_if_cancelled("Prokka 执行前任务已取消")
+            ret = await runner.run_command(
+                cmd,
+                cwd=work_dir,
+                on_output=on_output_line,
+                raise_on_cancel=True,
+            )
+            self._raise_if_cancelled("Prokka 执行期间任务已取消")
+        finally:
+            unregister_runner()
         if ret != 0:
             raise RuntimeError(f"Prokka 执行返回非零状态码: {ret}")
 

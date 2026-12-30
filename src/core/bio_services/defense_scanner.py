@@ -15,15 +15,18 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..bio_db_markers import resolve_db_dir
+from ..bio_runtime.process_control import TaskCancelledError, run_cancellable_subprocess
 from ..resource_guard import get_safe_cpu_budget
 from ..wsl_runtime import to_wsl_path, wsl_get_best_distro, wsl_is_available
 
 logger = logging.getLogger("core.bio_services.defense_scanner")
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 _ANTI_DEFENSE_NAME_RE = re.compile(
     r"(?:^acr|\bacr[a-z0-9_-]*|anti[-_ ]?(?:crispr|cbass|thoeris|pycsar|rm|gabija|retron|toxin|restriction)|"
@@ -113,10 +116,14 @@ def scan_defense_and_antidefense(
     evalue_cutoff: float = 1e-5,
     timeout_sec: int = 600,
     db_root: Optional[Path] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """
     扫描蛋白 FASTA 中的抗防御系统 (dbAPIS / Anti-CRISPR) 与细菌免疫系统 (DefenseFinder)。
     """
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("防御与抗防御系统扫描前任务已被取消")
+
     faa = Path(query_faa)
     if not faa.is_file() or faa.stat().st_size == 0:
         return {
@@ -214,15 +221,33 @@ with open(out_path, "w", encoding="utf-8") as fh:
         f"mkdir -p {stage} && cat <<'PYEOF' > {stage}/run.py\n{py_script}\nPYEOF\n"
         f"python3 {stage}/run.py; rc=$?; rm -rf {stage}; exit $rc"
     )
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("防御与抗防御系统扫描已被用户取消")
+
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        res = subprocess.run(
-            ["wsl", "-d", distro, "bash", "-lc", cmd],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-        )
+        if cancel_event is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+            res = run_cancellable_subprocess(
+                [],
+                timeout=float(timeout_sec),
+                cancel_event=cancel_event,
+                is_wsl=True,
+                wsl_distro=distro,
+                wsl_bash_script=cmd,
+                use_wsl_login_shell=True,
+            )
+        else:
+            res = subprocess.run(
+                ["wsl", "-d", distro, "bash", "-lc", cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                creationflags=win_flags,
+            )
+    except TaskCancelledError:
+        raise
     except Exception as exc:
         logger.warning("DefenseFinder WSL 扫描异常: %s", exc)
         return {

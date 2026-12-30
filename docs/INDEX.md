@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 117 份文档，含发布清单与 116 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 118 份文档，含发布清单与 117 份分类子文档）。
 
 ## 目录结构
 
@@ -136,6 +136,7 @@ docs/
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 
 - [troubleshooting/annotation_connection_fix_report.md](troubleshooting/annotation_connection_fix_report.md) — 注释流程数据库路径与引擎调度断联诊断修复报告
+- [troubleshooting/annotation_cancel_immediate_fix.md](troubleshooting/annotation_cancel_immediate_fix.md) — 基因组注释任务中途停止/取消无法立即终止根因分析与全链路修复记录（v2.7.189）
 - [troubleshooting/annotation_hypothetical_category_fix.md](troubleshooting/annotation_hypothetical_category_fix.md) — 注释假定蛋白分类补齐修复记录
 - [troubleshooting/ci_ruff_and_electron_dev_runner_fix_record.md](troubleshooting/ci_ruff_and_electron_dev_runner_fix_record.md) — CI Ruff 规则与 Electron dev-runner 启动修复记录
 - [troubleshooting/cross_device_sync_and_venv_abi_fix_record.md](troubleshooting/cross_device_sync_and_venv_abi_fix_record.md) — 跨设备启动 .venv ABI 自愈、WSL 误报及腾讯文档懒加载重扫修复记录

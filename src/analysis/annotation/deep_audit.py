@@ -6,10 +6,12 @@
 import csv
 import logging
 import subprocess
+import threading
 from pathlib import Path
 from typing import Dict, Any, Optional
 
 from ...core.bio_runtime.blast_runner import prepare_short_db_target, run_blast_cli
+from ...core.bio_runtime.process_control import TaskCancelledError
 from ...core.bio_services import defense_scanner as _defense_scanner_mod
 from ...core.bio_services.defense_scanner import scan_defense_and_antidefense
 from ...core.bio_services.phagescope_index import PhageScopeIndex, inspect_phagescope_status
@@ -59,8 +61,11 @@ class DeepSafetyAuditor:
         threads: int,
         max_targets: int = 1,
         evalue: str = "1e-5",
+        cancel_event: Optional[threading.Event] = None,
     ) -> bool:
-        """执行受控超时与显式 UTF-8 的本地 BLASTP 安全审计比对。"""
+        """执行受控超时、显式 UTF-8 与支持取消的本地 BLASTP 安全审计比对。"""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("生物安全审计任务已被用户取消")
         try:
             out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.touch(exist_ok=True)
@@ -81,6 +86,7 @@ class DeepSafetyAuditor:
                     cwd=short_db_dir,
                     timeout=180.0,
                     check=False,
+                    cancel_event=cancel_event,
                 )
             else:
                 res = subprocess.run(
@@ -92,6 +98,8 @@ class DeepSafetyAuditor:
                     timeout=180,
                 )
             return res.returncode == 0 and out_file.exists()
+        except TaskCancelledError:
+            raise
         except Exception as exc:
             logger.warning("本地安全审计 BLASTP 执行失败 (db=%s): %s", db_name, exc)
             return False
@@ -108,13 +116,24 @@ class DeepSafetyAuditor:
         amr_hits: Dict[str, dict],
         vf_hits: Dict[str, dict],
         acr_hits: Dict[str, dict],
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         """扫描 PhageScope 元数据并按最高 bitscore 分别归并至 AMR / VF / Acr 命中池。"""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("生物安全审计任务已被用户取消")
         if not (self.phagescope_dir.exists() and any(self.phagescope_dir.glob("phagescope_proteins.p*"))):
             return
         ps_out = work_dir / "safety_phagescope_hits.tsv"
         if not self._run_local_blastp(
-            blastp_bin, query_faa, self.phagescope_dir, "phagescope_proteins", ps_out, threads, max_targets=5, evalue="1e-10"
+            blastp_bin,
+            query_faa,
+            self.phagescope_dir,
+            "phagescope_proteins",
+            ps_out,
+            threads,
+            max_targets=5,
+            evalue="1e-10",
+            cancel_event=cancel_event,
         ):
             return
         parsed_hits = []
@@ -180,12 +199,23 @@ class DeepSafetyAuditor:
         borderline_hits: Optional[Dict[str, dict]] = None,
         min_qcov: float = 60.0,
         min_scov: float = 50.0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         """扫描本地独立安全库 (CARD / VFDB) 并基于覆盖度门控更新命中池。"""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("生物安全审计任务已被用户取消")
         if not (db_dir.exists() and any(db_dir.glob(f"{db_prefix}.p*"))):
             return
         if not self._run_local_blastp(
-            blastp_bin, query_faa, db_dir, db_prefix, out_file, threads, max_targets=1, evalue="1e-10"
+            blastp_bin,
+            query_faa,
+            db_dir,
+            db_prefix,
+            out_file,
+            threads,
+            max_targets=1,
+            evalue="1e-10",
+            cancel_event=cancel_event,
         ):
             return
         with open(out_file, "r", encoding="utf-8", errors="ignore") as f:
@@ -288,15 +318,23 @@ class DeepSafetyAuditor:
         work_dir: Path,
         threads: int,
         audit_result: Dict[str, Any],
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         """执行 DefenseFinder/dbAPIS HMM 扫描并安全填充结果字段。"""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("生物安全审计任务已被用户取消")
         scan_fn = (
             _defense_scanner_mod.scan_defense_and_antidefense
             if scan_defense_and_antidefense is _ORIG_SCAN_DEFENSE
             else scan_defense_and_antidefense
         )
         try:
-            def_res = scan_fn(query_faa, work_dir, threads=threads)
+            if cancel_event is not None:
+                def_res = scan_fn(query_faa, work_dir, threads=threads, cancel_event=cancel_event)
+            else:
+                def_res = scan_fn(query_faa, work_dir, threads=threads)
+        except TaskCancelledError:
+            raise
         except Exception as exc:
             logger.warning("DefenseFinder 抗防御系统扫描异常: %s", exc)
             audit_result["defense_scan_status"] = "failed"
@@ -319,11 +357,15 @@ class DeepSafetyAuditor:
         work_dir: Path,
         threads: int = 8,
         enable_defense_scan: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """
         对预测蛋白质执行深度安全性扫描
         返回包含 AMR、VF、Acr、抗防御系统及边界命中的详细检测结果与安全合规评级
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("生物安全审计任务已被用户取消")
+
         audit_result: Dict[str, Any] = {
             "amr_genes": [],
             "virulent_factors": [],
@@ -379,20 +421,23 @@ class DeepSafetyAuditor:
                 blastp_cmd, query_faa, work_dir, threads,
                 amr_index, vf_index, acr_index,
                 amr_hits, vf_hits, acr_hits,
+                cancel_event=cancel_event,
             )
             self._scan_direct_blastp_db(
                 blastp_cmd, query_faa, ToolConfig.get_db_dir("card"),
                 "card_protein", work_dir / "safety_card_direct_hits.tsv", threads, amr_hits,
                 borderline_hits=borderline_hits,
+                cancel_event=cancel_event,
             )
             self._scan_direct_blastp_db(
                 blastp_cmd, query_faa, ToolConfig.get_db_dir("vfdb"),
                 "vfdb", work_dir / "safety_vfdb_direct_hits.tsv", threads, vf_hits,
                 borderline_hits=borderline_hits,
+                cancel_event=cancel_event,
             )
 
         if enable_defense_scan:
-            self._run_defense_scan_safe(query_faa, work_dir, threads, audit_result)
+            self._run_defense_scan_safe(query_faa, work_dir, threads, audit_result, cancel_event=cancel_event)
         else:
             audit_result["defense_scan_status"] = "skipped"
 

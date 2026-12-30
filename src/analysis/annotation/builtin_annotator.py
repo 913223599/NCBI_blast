@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Callable, cast
 from Bio.Seq import Seq
@@ -15,9 +16,11 @@ from Bio.SeqFeature import SeqFeature, FeatureLocation, ExactPosition
 from Bio import SeqIO
 
 from .types import FeatureItem, AnnotationSummary
+from ...core.bio_runtime.process_control import TaskCancelledError, run_cancellable_subprocess
 from ...core.bio_services.orf_predictor import get_stop_codons_for_table, predict_orfs_pyrodigal
 
 logger = logging.getLogger("analysis.annotation.builtin_annotator")
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 # 氨基酸分子量基准表 (Da)
@@ -336,11 +339,15 @@ class BuiltinAnnotator:
         fasta_path: Path,
         work_dir: Path,
         prefix: str = "ANNO",
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[FeatureItem]:
         """
         探测 WSL 中是否可用 aragorn（优先，支持 tRNA+tmRNA）或 tRNAscan-SE，
         使用列表参数安全执行并解析非编码 RNA 特征；无 WSL 或工具缺失时快速返回 []。
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("非编码 RNA 扫描前任务已取消")
+
         if not fasta_path.exists() or fasta_path.stat().st_size == 0:
             return []
 
@@ -354,42 +361,66 @@ class BuiltinAnnotator:
         table_code = int(self.genetic_code) if int(self.genetic_code) > 0 else 11
 
         if self._wsl_which(distro, "aragorn"):
-            cmd = [
-                "wsl", "-d", distro, "-u", "root",
-                "aragorn", "-w", "-l", "-t", "-m", f"-gc{table_code}", wsl_fasta,
-            ]
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("非编码 RNA 扫描已被用户取消")
+            aragorn_args = ["aragorn", "-w", "-l", "-t", "-m", f"-gc{table_code}", wsl_fasta]
             try:
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="ignore",
-                    timeout=120,
-                )
+                if cancel_event is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                    res = run_cancellable_subprocess(
+                        aragorn_args,
+                        timeout=120.0,
+                        cancel_event=cancel_event,
+                        is_wsl=True,
+                        wsl_distro=distro,
+                        to_wsl_path_fn=WSLManager.to_wsl_path,
+                    )
+                else:
+                    res = subprocess.run(
+                        ["wsl", "-d", distro, "-u", "root", *aragorn_args],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="ignore",
+                        timeout=120,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
                 if res.returncode == 0 and res.stdout:
                     return self._parse_aragorn_output(res.stdout, prefix=prefix)
                 logger.debug("WSL aragorn 执行未返回有效结果 (rc=%s, work_dir=%s)", res.returncode, work_dir)
+            except TaskCancelledError:
+                raise
             except Exception as exc:
                 logger.debug("WSL aragorn 执行异常 (work_dir=%s): %s", work_dir, exc)
 
         if self._wsl_which(distro, "tRNAscan-SE"):
-            cmd = [
-                "wsl", "-d", distro, "-u", "root",
-                "tRNAscan-SE", "-B", "-q", wsl_fasta,
-            ]
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("非编码 RNA 扫描已被用户取消")
+            trna_args = ["tRNAscan-SE", "-B", "-q", wsl_fasta]
             try:
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="ignore",
-                    timeout=120,
-                )
+                if cancel_event is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                    res = run_cancellable_subprocess(
+                        trna_args,
+                        timeout=120.0,
+                        cancel_event=cancel_event,
+                        is_wsl=True,
+                        wsl_distro=distro,
+                        to_wsl_path_fn=WSLManager.to_wsl_path,
+                    )
+                else:
+                    res = subprocess.run(
+                        ["wsl", "-d", distro, "-u", "root", *trna_args],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="ignore",
+                        timeout=120,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
                 if res.returncode == 0 and res.stdout:
                     return self._parse_trnascan_output(res.stdout, prefix=prefix)
                 logger.debug("WSL tRNAscan-SE 执行未返回有效结果 (rc=%s, work_dir=%s)", res.returncode, work_dir)
+            except TaskCancelledError:
+                raise
             except Exception as exc:
                 logger.debug("WSL tRNAscan-SE 执行异常 (work_dir=%s): %s", work_dir, exc)
 
@@ -431,11 +462,19 @@ class BuiltinAnnotator:
         # 按坐标最终排序
         return sorted(selected, key=lambda x: (x["contig"], x["start"]))
 
-    def annotate_fasta(self, fasta_file_path: Path, output_dir: Path, 
-                       on_progress: Optional[Callable[[int, str], None]] = None) -> Tuple[AnnotationSummary, List[FeatureItem], Dict[str, str]]:
+    def annotate_fasta(
+        self,
+        fasta_file_path: Path,
+        output_dir: Path,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[AnnotationSummary, List[FeatureItem], Dict[str, str]]:
         """
         执行完整注释并生成标准格式文件集
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("内置注释引擎启动前任务已取消")
+
         output_dir.mkdir(parents=True, exist_ok=True)
         if on_progress:
             on_progress(10, "正在读取并解析输入 FASTA 序列...")
@@ -456,6 +495,8 @@ class BuiltinAnnotator:
         locus_idx = 1
 
         for _c_idx, record in enumerate(records):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("内置 ORF 预测已被用户取消")
             contig_id = record.id
             seq_str = str(record.seq)
             

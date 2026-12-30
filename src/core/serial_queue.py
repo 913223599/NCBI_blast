@@ -589,6 +589,13 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
         self._ensure_queue()
         self._cancelled_ids.add(task_id)
 
+    def is_cancelled(self, task_id: str) -> bool:
+        """检查指定任务是否已被标记取消。"""
+        if not task_id or not isinstance(task_id, str):
+            return False
+        self._ensure_queue()
+        return task_id in self._cancelled_ids
+
     def _remove_task_inplace(self, task_id: str) -> bool:
         """原地切片移除等待队列中指定 task_id，保持 self._queue 列表引用不变。"""
         if not task_id or not isinstance(task_id, str):

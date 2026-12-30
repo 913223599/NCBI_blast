@@ -114,7 +114,8 @@ class PharokkaEngine(BaseAnnotationEngine):
         from ....assembly.engine.runner import CommandRunner
         from ....workbench.models.tool_config import ToolConfig
 
-        runner = CommandRunner(step_name="Pharokka", logger=logger, is_wsl=True)
+        self._raise_if_cancelled("Pharokka 启动前任务已取消")
+        runner = CommandRunner(step_name="Pharokka", logger=logger, is_wsl=True, cancel_event=self.cancel_event)
         out_dir = work_dir / "pharokka_out"
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -198,8 +199,16 @@ class PharokkaEngine(BaseAnnotationEngine):
             elif "Running" in clean_l or "INFO" in clean_l:
                 on_progress(current_pct, f"Pharokka 正在运行: {clean_l[:55]}...", clean_l)
 
+        unregister_runner = self._register_runner(runner)
         try:
-            ret = await runner.run_command(cmd, cwd=work_dir, on_output=on_pharokka_line)
+            self._raise_if_cancelled("Pharokka 执行前任务已取消")
+            ret = await runner.run_command(
+                cmd,
+                cwd=work_dir,
+                on_output=on_pharokka_line,
+                raise_on_cancel=True,
+            )
+            self._raise_if_cancelled("Pharokka 执行期间任务已取消")
             if ret != 0:
                 logger.warning(f"Pharokka 基础运行异常: {ret}，尝试检索已生成产物...")
             await WSLManager.sync_scratch_outputs_to_windows(
@@ -217,6 +226,7 @@ class PharokkaEngine(BaseAnnotationEngine):
                 ),
             )
         finally:
+            unregister_runner()
             await WSLManager.cleanup_wsl_scratch_dir(scratch_root)
 
         gbk_file = out_dir / f"{prefix}.gbk"

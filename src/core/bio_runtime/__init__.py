@@ -9,6 +9,15 @@ from __future__ import annotations
 
 from . import gpu_lease
 from .blast_runner import prepare_short_db_target, run_blast_cli
+from .process_control import (
+    CancellationToken,
+    TaskCancelledError,
+    build_wsl_setsid_exec,
+    create_wsl_pgid_tempfile,
+    kill_windows_process_tree,
+    kill_wsl_process_group,
+    run_cancellable_subprocess,
+)
 from .category_classifier import (
     CATEGORY_RULES,
     EXPLICIT_NOTE_CATEGORY_MAP,
@@ -69,6 +78,7 @@ from .wsl_paths import (
 
 __all__ = [
     "CATEGORY_RULES",
+    "CancellationToken",
     "CorePhrogCatalog",
     "DEFAULT_PROJECT_ROOT",
     "EXPLICIT_NOTE_CATEGORY_MAP",
@@ -86,23 +96,28 @@ __all__ = [
     "ORTHO_AAI_SPECIES_AF",
     "ORTHO_ANI_GENUS_AF",
     "ORTHO_ANI_SPECIES_AF",
+    "TaskCancelledError",
     "UNANNOTATED_PATTERNS",
     "WSL_PROJECT_LINK_PATH",
     "WSL_SCRATCH_BASE",
     "build_phold_proteins_compare_cmd",
     "build_phold_proteins_predict_cmd",
     "build_wsl_scratch_dir",
+    "build_wsl_setsid_exec",
     "check_phold_db_ready",
     "classify_ictv_threshold",
     "classify_ortho_pair",
     "classify_phold_source_type",
     "clean_product_text",
     "clear_core_phrog_catalog_cache",
+    "create_wsl_pgid_tempfile",
     "get_core_phrog_catalog",
     "gpu_lease",
     "infer_category",
     "is_generic_hypothetical",
     "is_unannotated",
+    "kill_windows_process_tree",
+    "kill_wsl_process_group",
     "normalize_phrog_key",
     "parse_phold_predictions_text",
     "parse_phold_predictions_tsv",
@@ -110,6 +125,7 @@ __all__ = [
     "release_gpu_memory",
     "reset_wsl_distro_cache",
     "run_blast_cli",
+    "run_cancellable_subprocess",
     "should_use_cuda_for_upgma",
     "to_wsl_path",
     "upgma_cluster_from_distance",

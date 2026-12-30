@@ -33,6 +33,7 @@ class BuiltinEngine(BaseAnnotationEngine):
         prefix: str,
         on_progress: Optional[Callable[[int, str, Optional[str]], None]] = None
     ) -> Tuple[List[FeatureItem], Dict[str, str]]:
+        self._raise_if_cancelled("内置引擎启动前任务已取消")
         annotator = BuiltinAnnotator(
             genetic_code=req.genetic_code,
             min_orf_len_bp=req.min_contig_len,
@@ -43,20 +44,33 @@ class BuiltinEngine(BaseAnnotationEngine):
             if on_progress:
                 on_progress(pct, f"[内置高精度引擎] {msg}", None)
 
-        summary, features, files = annotator.annotate_fasta(
+        summary, features, files = await asyncio.to_thread(
+            annotator.annotate_fasta,
             fasta_file_path=input_fasta,
             output_dir=work_dir,
-            on_progress=prog_callback
+            on_progress=prog_callback,
+            cancel_event=self.cancel_event,
         )
+        self._raise_if_cancelled("内置引擎执行期间任务已取消")
 
         for feat in features:
             if not feat.source_engine:
                 feat.source_engine = "Builtin"
 
         if req.sample_type.upper() in ("PHAGE", "BACTERIA"):
-            rna_features = await asyncio.to_thread(
-                annotator.scan_noncoding_rna_wsl, input_fasta, work_dir, prefix
-            )
+            self._raise_if_cancelled("非编码 RNA 扫描前任务已取消")
+            if self.cancel_event is not None:
+                rna_features = await asyncio.to_thread(
+                    annotator.scan_noncoding_rna_wsl,
+                    input_fasta,
+                    work_dir,
+                    prefix,
+                    self.cancel_event,
+                )
+            else:
+                rna_features = await asyncio.to_thread(
+                    annotator.scan_noncoding_rna_wsl, input_fasta, work_dir, prefix
+                )
             if rna_features:
                 features.extend(rna_features)
 

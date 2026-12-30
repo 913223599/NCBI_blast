@@ -17,16 +17,19 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..bio_db_markers import DEFAULT_DATABASE_ROOT, resolve_db_dir
+from ..bio_runtime.process_control import TaskCancelledError, run_cancellable_subprocess
 from ..resource_guard import get_safe_cpu_budget
 from ..wsl_runtime import to_wsl_path, wsl_get_best_distro, wsl_is_available
 
 logger = logging.getLogger("core.bio_services.checkv")
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CHECKV_CACHE_DIR = REPO_ROOT / "results" / "cache" / "checkv"
@@ -193,10 +196,14 @@ def run_checkv_quality(
     use_cache: bool = True,
     cache_dir: Optional[Path] = None,
     timeout_sec: int = 1800,
+    cancel_event: Optional[threading.Event] = None,
 ) -> CheckVRunResult:
     """
-    在 WSL 中执行 `checkv end_to_end` 并支持内容哈希缓存与优雅降级。
+    在 WSL 中执行 `checkv end_to_end` 并支持内容哈希缓存、优雅降级与 cancel_event 即时终止。
     """
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("CheckV 质量评估前任务已被取消")
+
     src_fa = Path(input_fasta).resolve()
     if not src_fa.is_file() or src_fa.stat().st_size == 0:
         return CheckVRunResult(status="unavailable", available=False, reason="输入 FASTA 不存在或为空")
@@ -278,16 +285,32 @@ def run_checkv_quality(
     )
 
     t0 = time.perf_counter()
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("CheckV 质量评估已被用户取消")
+
     try:
-        res = subprocess.run(
-            ["wsl", "-d", distro, "bash", "-lc", cmd],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            creationflags=win_flags,
-        )
+        if cancel_event is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+            res = run_cancellable_subprocess(
+                [],
+                timeout=float(timeout_sec),
+                cancel_event=cancel_event,
+                is_wsl=True,
+                wsl_distro=distro,
+                wsl_bash_script=cmd,
+                use_wsl_login_shell=True,
+            )
+        else:
+            res = subprocess.run(
+                ["wsl", "-d", distro, "bash", "-lc", cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                creationflags=win_flags,
+            )
+    except TaskCancelledError:
+        raise
     except Exception as exc:
         logger.warning("WSL CheckV 运行异常: %s", exc)
         return CheckVRunResult(

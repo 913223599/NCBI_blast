@@ -111,11 +111,13 @@ export function useAnnotation() {
       const matched = ctx.historyTasks.value.find((t) => t.task_id === focusId)
       if (
         matched &&
-        (matched.status === 'completed' || matched.status === 'failed') &&
+        (matched.status === 'completed' || matched.status === 'failed' || matched.status === 'cancelled') &&
         ctx.currentTask.value?.task_id === focusId &&
         ctx.currentTask.value.status !== matched.status
       ) {
         ctx.isRunning.value = false
+        ctx.currentTask.value.status = matched.status
+        ctx.currentTask.value.current_step = matched.current_step || ctx.currentTask.value.current_step
         if (matched.status === 'completed') {
           await loadTaskResult(focusId)
         }
@@ -306,7 +308,13 @@ export function useAnnotation() {
           data.position = existing.position
         }
 
-        if (data.progress >= 100 || data.status === 'completed' || (data.features && data.features.length > 0)) {
+        if (data.status === 'cancelled' || data.status === 'failed') {
+          isRunning.value = false
+        } else if (
+          data.status === 'completed' ||
+          data.progress >= 100 ||
+          (data.status !== 'running' && data.status !== 'queued' && data.status !== 'pending' && data.features && data.features.length > 0)
+        ) {
           data.status = 'completed'
           isRunning.value = false
         } else if (data.status === 'running') {
@@ -321,10 +329,17 @@ export function useAnnotation() {
     }
   }
 
+  const cancellingTaskIds = new Set<string>()
+
   async function cancelTask(taskId?: string) {
     const tid = taskId || activeTaskId.value
-    if (!tid) return
+    if (!tid || cancellingTaskIds.has(tid)) return
+    cancellingTaskIds.add(tid)
     error.value = null
+    const prevStep = currentTask.value?.task_id === tid ? currentTask.value.current_step : undefined
+    if (currentTask.value && currentTask.value.task_id === tid && currentTask.value.status === 'running') {
+      currentTask.value.current_step = '正在终止后台注释进程...'
+    }
     try {
       const bridge = getBridge()
       const res = (await bridge.cancel_annotation_task(tid)) as {
@@ -334,10 +349,13 @@ export function useAnnotation() {
         detail?: string
       } | null
       if (res?.success === false || res?.status === 'not_found') {
+        if (currentTask.value && currentTask.value.task_id === tid && prevStep !== undefined) {
+          currentTask.value.current_step = prevStep
+        }
         error.value = `取消任务失败: ${res?.error || res?.detail || '未找到该任务或无法取消'}`
         return
       }
-      wb.appendLog(`[${new Date().toLocaleTimeString()}] 已向任务 ${tid} 发送取消请求`)
+      wb.appendLog(`[${new Date().toLocaleTimeString()}] 已向任务 ${tid} 发送取消请求并终止后台计算`)
       if (res?.status === 'cancelling') {
         if (currentTask.value && currentTask.value.task_id === tid) {
           currentTask.value.current_step = '正在安全终止任务...'
@@ -356,8 +374,13 @@ export function useAnnotation() {
       }
       await fetchHistory()
     } catch (e: unknown) {
+      if (currentTask.value && currentTask.value.task_id === tid && prevStep !== undefined) {
+        currentTask.value.current_step = prevStep
+      }
       error.value = `取消任务异常: ${toErrorMessage(e)}`
       logger.error('取消任务异常:', e)
+    } finally {
+      cancellingTaskIds.delete(tid)
     }
   }
 

@@ -12,6 +12,7 @@ const apiDeleteMock = vi.fn()
 
 const mockBridge = {
   get_annotation_history: vi.fn(),
+  get_annotation_result: vi.fn(),
   get_annotation_queue_status: vi.fn(),
   run_annotation_task: vi.fn(),
   cancel_annotation_task: vi.fn(),
@@ -324,6 +325,27 @@ describe('队列取消、状态恢复与挂起全链路回归测试', () => {
     await flushPromises()
     expect(state.currentTask.value?.status).toBe('failed')
     expect(state.currentTask.value?.error_msg).toBe('异常中断')
+
+    // 加载磁盘残留 features 的已取消任务时，状态必须维持 cancelled，绝不误改写为 completed
+    mockBridge.get_annotation_result.mockResolvedValueOnce({
+      success: true,
+      data: {
+        task_id: 'AN_CANCELLED_WITH_PARTIAL',
+        task_name: 'PartialCancelled',
+        sample_type: 'PHAGE',
+        engine: 'pharokka',
+        status: 'cancelled',
+        progress: 40,
+        current_step: '已取消',
+        features: [{ id: 'F1', locus_tag: 'A_001', feature_type: 'CDS', start: 1, end: 300, strand: '+', length_bp: 300, product: 'hypothetical protein' }],
+        summary: {},
+        created_at: '',
+        updated_at: '',
+      },
+    })
+    await state.loadTaskResult('AN_CANCELLED_WITH_PARTIAL')
+    expect(state.currentTask.value?.status).toBe('cancelled')
+    expect(state.isRunning.value).toBe(false)
 
     wrapper.unmount()
   })

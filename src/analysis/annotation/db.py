@@ -91,7 +91,7 @@ class AnnotationDB(BaseTaskDB):
                 UPDATE annotation_tasks
                 SET status = 'completed', progress = 100, current_step = '注释已完成',
                     summary_json = ?, files_json = ?, safety_audit_json = ?, checkv_json = ?, updated_at = ?
-                WHERE task_id = ?
+                WHERE task_id = ? AND status != 'cancelled'
                 """,
                 (
                     json.dumps(summary, ensure_ascii=False),
@@ -105,7 +105,17 @@ class AnnotationDB(BaseTaskDB):
             conn.commit()
 
     def mark_failed(self, task_id: str, error_msg: str) -> None:
-        self._mark_failed_with_step(task_id, error_msg, "分析失败")
+        now_str = self._now_str()
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE annotation_tasks
+                SET status = 'failed', current_step = '分析失败', error_msg = ?, updated_at = ?
+                WHERE task_id = ? AND status != 'cancelled'
+                """,
+                (error_msg, now_str, task_id),
+            )
+            conn.commit()
 
     def mark_cancelled(self, task_id: str) -> None:
         self._mark_cancelled_with_step(task_id, "已取消")

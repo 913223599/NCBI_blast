@@ -73,7 +73,8 @@ class ProdigalEngine(BaseAnnotationEngine):
         from ....assembly.env.wsl_manager import WSLManager
         from ....assembly.engine.runner import CommandRunner
 
-        runner = CommandRunner(step_name="Prodigal", logger=logger, is_wsl=True)
+        self._raise_if_cancelled("Prodigal 启动前任务已取消")
+        runner = CommandRunner(step_name="Prodigal", logger=logger, is_wsl=True, cancel_event=self.cancel_event)
         out_gff = work_dir / f"{prefix}_prodigal.gff"
         out_faa = work_dir / f"{prefix}.faa"
         out_ffn = work_dir / f"{prefix}.ffn"
@@ -89,7 +90,13 @@ class ProdigalEngine(BaseAnnotationEngine):
         if on_progress:
             on_progress(20, f"Prodigal 正在运行基因位点预测 (模式: {mode})...", " ".join(cmd))
 
-        ret = await runner.run_command(cmd, cwd=work_dir)
+        unregister_runner = self._register_runner(runner)
+        try:
+            self._raise_if_cancelled("Prodigal 执行前任务已取消")
+            ret = await runner.run_command(cmd, cwd=work_dir, raise_on_cancel=True)
+            self._raise_if_cancelled("Prodigal 执行期间任务已取消")
+        finally:
+            unregister_runner()
         if ret != 0 or not out_gff.exists():
             raise RuntimeError(f"Prodigal 执行返回异常退出码: {ret}")
 
@@ -169,14 +176,24 @@ class ProdigalEngine(BaseAnnotationEngine):
                 ))
 
         if req.sample_type.upper() in ("PHAGE", "BACTERIA"):
+            self._raise_if_cancelled("非编码 RNA 扫描前任务已取消")
             annotator_helper = BuiltinAnnotator(
                 genetic_code=int(req.genetic_code),
                 min_orf_len_bp=req.min_contig_len,
                 prefix=prefix,
             )
-            rna_features = await asyncio.to_thread(
-                annotator_helper.scan_noncoding_rna_wsl, input_fasta, work_dir, prefix
-            )
+            if self.cancel_event is not None:
+                rna_features = await asyncio.to_thread(
+                    annotator_helper.scan_noncoding_rna_wsl,
+                    input_fasta,
+                    work_dir,
+                    prefix,
+                    self.cancel_event,
+                )
+            else:
+                rna_features = await asyncio.to_thread(
+                    annotator_helper.scan_noncoding_rna_wsl, input_fasta, work_dir, prefix
+                )
             if rna_features:
                 features.extend(rna_features)
 

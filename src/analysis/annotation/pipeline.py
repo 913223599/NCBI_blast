@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from Bio import SeqIO
 
+from ...core.bio_runtime.process_control import CancellationToken, TaskCancelledError
 from ...core.bio_services import checkv_service as _checkv_service_mod
 from ...core.bio_services import orf_predictor as _orf_predictor_mod
 from ...core.bio_services.checkv_service import run_checkv_quality
@@ -57,7 +58,10 @@ class AnnotationPipeline:
         self.task_id = task_id
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        self._cancel_token = CancellationToken()
+        self.cancel_event = self._cancel_token.event
         self._is_cancelled = False
+        self._cancelled_notified = False
         self._current_max_progress = 0
         # 逐阶段诊断：记录每个引擎/数据库是"已执行 / 被跳过 / 执行异常"，避免静默降级
         self.diagnostics: List[Dict[str, Any]] = []
@@ -66,7 +70,36 @@ class AnnotationPipeline:
         self._closest_phages: List[Dict[str, Any]] = []
 
     def cancel(self) -> None:
+        """立即置位取消令牌并触发所有底层活跃子进程/WSL 进程组/常驻 GPU Worker 的强杀回调。"""
         self._is_cancelled = True
+        self._cancel_token.cancel()
+
+    def _bind_engine_cancel(self, engine: Any) -> None:
+        bind_fn = getattr(engine, "bind_cancellation", None)
+        if callable(bind_fn):
+            bind_fn(self._cancel_token)
+
+    def _raise_if_cancelled(self, msg: str = "任务已被用户取消") -> None:
+        if self._is_cancelled or self._cancel_token.is_set():
+            self._is_cancelled = True
+            raise TaskCancelledError(msg)
+
+    def _handle_cancelled(self, broadcast_msg: Optional[str] = None) -> Dict[str, Any]:
+        """统一幂等落地取消终态与事件广播（严禁覆写为 failed/completed）。"""
+        self._is_cancelled = True
+        self._cancel_token.event.set()
+        annotation_db.mark_cancelled(self.task_id)
+        if not self._cancelled_notified:
+            self._cancelled_notified = True
+            broadcaster.broadcast_sync(
+                "annotation_cancelled",
+                {
+                    "task_id": self.task_id,
+                    "status": "cancelled",
+                    "message": broadcast_msg or "任务已被用户取消",
+                },
+            )
+        return {"status": "cancelled"}
 
     def _broadcast_progress(self, progress: int, step_desc: str, log_line: Optional[str] = None) -> None:
         """实时广播任务进度与控制台日志 (单调递增保护，已取消任务不再覆写状态)"""
@@ -160,8 +193,11 @@ class AnnotationPipeline:
         for engine_key, engine_label, engine_cls in self._resolve_primary_engine_plan(
             primary_engine_choice, req.sample_type
         ):
+            self._raise_if_cancelled("阶段 1 主引擎启动前任务已取消")
             engine = engine_cls()
+            self._bind_engine_cancel(engine)
             if not await engine.is_available():
+                self._raise_if_cancelled("阶段 1 引擎检查期间任务已取消")
                 reason_detail = engine.unavailable_reason or f"{engine_label} 引擎不可用"
                 stage1_skip_reasons.append(f"{engine_label}: {reason_detail}")
                 self._record_stage(
@@ -179,14 +215,19 @@ class AnnotationPipeline:
                     prefix=prefix,
                     on_progress=stage1_progress,
                 )
+                self._raise_if_cancelled("阶段 1 主引擎执行期间任务已取消")
                 primary_success = True
                 actual_engine = engine_key
                 break
+            except (TaskCancelledError, asyncio.CancelledError):
+                raise
             except Exception as exc:
+                self._raise_if_cancelled("阶段 1 主引擎执行期间任务已取消")
                 logger.warning("%s 运行异常，准备自动降级: %s", engine_label, exc)
                 stage1_skip_reasons.append(f"{engine_label}: 运行异常 ({exc})")
                 self._record_stage(f"阶段1 主引擎 {engine_label}", "failed", f"运行异常，已降级: {exc}")
 
+        self._raise_if_cancelled("阶段 1 降级前任务已取消")
         if not primary_success or not features:
             if primary_engine_choice != "builtin":
                 degrade_reason = (
@@ -196,6 +237,7 @@ class AnnotationPipeline:
                 self.degradation_reasons.append(degrade_reason)
                 self._record_stage("阶段1 降级告警", "degraded", degrade_reason)
             builtin_eng = BuiltinEngine()
+            self._bind_engine_cancel(builtin_eng)
             features, files = await builtin_eng.run(
                 input_fasta=input_fasta,
                 work_dir=self.work_dir,
@@ -204,6 +246,7 @@ class AnnotationPipeline:
                 prefix=prefix,
                 on_progress=stage1_progress,
             )
+            self._raise_if_cancelled("阶段 1 内置引擎执行期间任务已取消")
             actual_engine = "builtin"
 
         self._actual_primary_engine = actual_engine
@@ -251,7 +294,9 @@ class AnnotationPipeline:
 
         stage2_progress = self._make_stage_progress(40, 58, "【阶段 2/5: 同源打捞】")
         self._broadcast_progress(40, "【阶段 2/5】流经 PhageScope 权威蛋白库进行同源打捞...")
+        self._raise_if_cancelled("阶段 2 同源打捞前任务已取消")
         homo_eng = HomologyEngine()
+        self._bind_engine_cancel(homo_eng)
         try:
             updated_cnt = homo_eng.complement_features(
                 features=features,
@@ -260,6 +305,7 @@ class AnnotationPipeline:
                 threads=allocated_threads,
                 on_progress=stage2_progress,
             )
+            self._raise_if_cancelled("阶段 2 同源打捞期间任务已取消")
             db_diag = homo_eng.diagnostics or {}
             if homo_eng.closest_phages:
                 self._closest_phages = list(homo_eng.closest_phages)
@@ -283,7 +329,10 @@ class AnnotationPipeline:
                     f"已连接数据库但未获得可用同源注释（{db_summary}）",
                     databases=db_diag,
                 )
+        except TaskCancelledError:
+            raise
         except Exception as exc:
+            self._raise_if_cancelled("阶段 2 同源打捞期间任务已取消")
             logger.warning("同源打捞阶段异常: %s", exc)
             self._record_stage("阶段2 同源打捞", "failed", f"执行异常: {exc}")
         return features, files
@@ -317,8 +366,11 @@ class AnnotationPipeline:
             self._record_stage("阶段3 Pharokka 级联", "skipped", "已无未注释基因")
             return features, files
 
+        self._raise_if_cancelled("阶段 3 Pharokka 级联前任务已取消")
         pharokka_eng = PharokkaEngine()
+        self._bind_engine_cancel(pharokka_eng)
         if not await pharokka_eng.is_available():
+            self._raise_if_cancelled("阶段 3 Pharokka 检查期间任务已取消")
             self._record_stage(
                 "阶段3 Pharokka 级联",
                 "skipped",
@@ -337,6 +389,7 @@ class AnnotationPipeline:
                 prefix=prefix,
                 on_progress=stage3_progress,
             )
+            self._raise_if_cancelled("阶段 3 Pharokka 级联期间任务已取消")
             if pharokka_feats:
                 features, p_upd = AnnotationFuser.merge_by_coordinates(
                     base_features=features,
@@ -352,7 +405,10 @@ class AnnotationPipeline:
                 self._record_stage("阶段3 Pharokka 级联", "ok", f"Pharokka 补充/修正 {p_upd} 个特征")
             else:
                 self._record_stage("阶段3 Pharokka 级联", "no-hit", "Pharokka 未返回可用特征")
+        except (TaskCancelledError, asyncio.CancelledError):
+            raise
         except Exception as exc:
+            self._raise_if_cancelled("阶段 3 Pharokka 级联期间任务已取消")
             logger.warning("Pharokka 级联补充异常: %s", exc)
             self._record_stage("阶段3 Pharokka 级联", "failed", f"执行异常: {exc}")
         return features, files
@@ -381,8 +437,11 @@ class AnnotationPipeline:
             self._record_stage("阶段4 Phold 3D", "skipped", "已无未注释基因")
             return features, files
 
+        self._raise_if_cancelled("阶段 4 Phold 3D 前任务已取消")
         phold_eng = PholdEngine()
+        self._bind_engine_cancel(phold_eng)
         if not await phold_eng.is_available():
+            self._raise_if_cancelled("阶段 4 Phold 检查期间任务已取消")
             phold_reason = phold_eng.unavailable_reason or "Phold 引擎不可用"
             if any(kw in phold_reason for kw in ("WSL", "LxssManager", "超时", "异常", "挂起")):
                 self.degradation_reasons.append(f"Phold 3D 增强未执行：{phold_reason}")
@@ -399,6 +458,7 @@ class AnnotationPipeline:
                 threads=allocated_threads,
                 on_progress=stage4_progress,
             )
+            self._raise_if_cancelled("阶段 4 Phold 3D 期间任务已取消")
             if phold_upd > 0:
                 _, features, files = annotator_helper.export_features_to_files(
                     records=records, all_features=features, output_dir=self.work_dir
@@ -408,7 +468,10 @@ class AnnotationPipeline:
                 "ok" if phold_upd > 0 else "no-hit",
                 f"Phold 补全 {phold_upd} 个假定蛋白",
             )
+        except (TaskCancelledError, asyncio.CancelledError):
+            raise
         except Exception as exc:
+            self._raise_if_cancelled("阶段 4 Phold 3D 期间任务已取消")
             logger.warning("Phold 3D 空间结构增强阶段异常: %s", exc)
             self.degradation_reasons.append(f"Phold 3D 增强执行异常：{exc}")
             self._record_stage("阶段4 Phold 3D", "failed", f"执行异常: {exc}")
@@ -432,6 +495,7 @@ class AnnotationPipeline:
             self._record_stage("阶段6 生物安全审计", "skipped", "缺少蛋白 FASTA 输入")
             return None
 
+        self._raise_if_cancelled("阶段 6 生物安全审计前任务已取消")
         self._broadcast_progress(91, "正在执行生物安全性审计 (CARD耐药基因/VFDB毒力因子/Anti-CRISPR/抗防御扫描)...")
         try:
             from .deep_audit import DeepSafetyAuditor
@@ -442,7 +506,9 @@ class AnnotationPipeline:
                 work_dir=self.work_dir,
                 threads=allocated_threads,
                 enable_defense_scan=req.enable_defense_scan,
+                cancel_event=self.cancel_event,
             )
+            self._raise_if_cancelled("阶段 6 生物安全审计期间任务已取消")
 
             fused_acr_cnt = AnnotationFuser.integrate_safety_audit(features, safety_audit_res)
             if fused_acr_cnt > 0:
@@ -481,7 +547,10 @@ class AnnotationPipeline:
                 databases=getattr(auditor, "diagnostics", {}),
             )
             return safety_audit_res
+        except TaskCancelledError:
+            raise
         except Exception as exc:
+            self._raise_if_cancelled("阶段 6 生物安全审计期间任务已取消")
             logger.warning("生物安全审计阶段异常: %s", exc)
             self._record_stage("阶段6 生物安全审计", "failed", f"执行异常: {exc}")
             return None
@@ -501,6 +570,7 @@ class AnnotationPipeline:
             self._record_stage("阶段6.5 CheckV 质量评估", "skipped", "参数 enable_checkv=false，已跳过 CheckV 评估")
             return None
 
+        self._raise_if_cancelled("阶段 6.5 CheckV 评估前任务已取消")
         self._broadcast_progress(94, "正在执行 CheckV 噬菌体基因组完整度与宿主污染评估...")
         checkv_fn = (
             _checkv_service_mod.run_checkv_quality
@@ -508,11 +578,20 @@ class AnnotationPipeline:
             else run_checkv_quality
         )
         try:
-            raw_res = checkv_fn(
-                input_fasta,
-                self.work_dir / "checkv_res",
-                threads=allocated_threads,
-            )
+            if checkv_fn is _ORIG_RUN_CHECKV or checkv_fn is _checkv_service_mod.run_checkv_quality:
+                raw_res = checkv_fn(
+                    input_fasta,
+                    self.work_dir / "checkv_res",
+                    threads=allocated_threads,
+                    cancel_event=self.cancel_event,
+                )
+            else:
+                raw_res = checkv_fn(
+                    input_fasta,
+                    self.work_dir / "checkv_res",
+                    threads=allocated_threads,
+                )
+            self._raise_if_cancelled("阶段 6.5 CheckV 评估期间任务已取消")
             checkv_dict: Dict[str, Any] = (
                 dict(raw_res) if isinstance(raw_res, dict) else raw_res.to_dict()
             )
@@ -543,7 +622,10 @@ class AnnotationPipeline:
                     str(checkv_dict.get("reason") or "CheckV 未返回有效结果"),
                 )
             return checkv_dict
+        except TaskCancelledError:
+            raise
         except Exception as exc:
+            self._raise_if_cancelled("阶段 6.5 CheckV 评估期间任务已取消")
             logger.warning("CheckV 质量评估阶段异常: %s", exc)
             self._record_stage("阶段6.5 CheckV 质量评估", "failed", f"执行异常: {exc}")
             return None
@@ -609,6 +691,7 @@ class AnnotationPipeline:
         files["features_json"] = str(features_file.resolve())
 
         degraded_suffix = " [已降级运行，请检查 WSL/引擎状态]" if is_degraded else ""
+        self._raise_if_cancelled("注释收尾落库前任务已取消")
         # 严格先原子落库 completed + 完整 summary，再广播 progress=100，彻底避免轮询抢写空摘要
         annotation_db.mark_completed(
             task_id=self.task_id,
@@ -635,18 +718,9 @@ class AnnotationPipeline:
         return final_res
 
     def _check_cancelled(self, broadcast_msg: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        if not self._is_cancelled:
+        if not (self._is_cancelled or self._cancel_token.is_set()):
             return None
-        annotation_db.mark_cancelled(self.task_id)
-        broadcaster.broadcast_sync(
-            "annotation_cancelled",
-            {
-                "task_id": self.task_id,
-                "status": "cancelled",
-                "message": broadcast_msg or "任务已被用户取消",
-            },
-        )
-        return {"status": "cancelled"}
+        return self._handle_cancelled(broadcast_msg)
 
     async def execute(self, req: AnnotationRunRequest) -> Dict[str, Any]:
         """执行全套多引擎流式级联互补注释流程"""
@@ -842,7 +916,13 @@ class AnnotationPipeline:
                 genetic_code_auto_selected=genetic_code_auto_selected,
             )
 
+        except (TaskCancelledError, asyncio.CancelledError):
+            logger.info("功能注释流水线已响应取消指令并立即退出: %s", self.task_id)
+            return self._handle_cancelled("任务已被用户取消")
         except Exception as exc:
+            if self._is_cancelled or self._cancel_token.is_set():
+                logger.info("功能注释流水线取消后捕获伴随异常并按已取消收口 (%s): %s", self.task_id, exc)
+                return self._handle_cancelled("任务已被用户取消")
             logger.error("功能注释流水线执行失败: %s", exc, exc_info=True)
             err_msg = str(exc)
             annotation_db.mark_failed(self.task_id, err_msg)

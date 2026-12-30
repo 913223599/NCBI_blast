@@ -16,11 +16,16 @@ from Bio import SeqIO
 
 from .base import BaseAnnotationEngine
 from .phold_sanitizer import prepare_phold_input_gbk
-from .phold_worker_client import predict_with_resident_worker, release_phold_gpu_worker
+from .phold_worker_client import (
+    abort_phold_gpu_worker,
+    predict_with_resident_worker,
+    release_phold_gpu_worker,
+)
 from ..fuser import AnnotationFuser
 from ..types import AnnotationRunRequest, FeatureItem
 from ....core.bio_db_markers import PHOLD_DB_MARKERS
 from ....core.bio_runtime.phold_adapter import check_phold_db_ready, release_gpu_memory
+from ....core.bio_runtime.process_control import TaskCancelledError
 
 logger = logging.getLogger("analysis.annotation.engines.phold")
 
@@ -143,6 +148,7 @@ class PholdEngine(BaseAnnotationEngine):
         # 整个脚本经 base64 传输：Windows -> WSL 的 argv 传递会吃掉/展开 $VAR 与引号，
         # 直接传原始脚本会让 head -n 1 "$PHOLD_BIN" 变成 head -n 1 ""
         encoded_script = base64.b64encode(bash_script.encode("utf-8")).decode("ascii")
+        self._raise_if_cancelled("Phold GPU 探测前任务已取消")
         try:
             res = await asyncio.to_thread(
                 subprocess.run,
@@ -161,6 +167,7 @@ class PholdEngine(BaseAnnotationEngine):
                 encoding="utf-8",
                 errors="ignore",
                 timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             probe = self._parse_gpu_probe_output(res.stdout)
             if not probe.get("ok") and res.stderr:
@@ -335,6 +342,7 @@ class PholdEngine(BaseAnnotationEngine):
         以中间 GenBank 为输入调度 Phold 进行 3D 结构折叠与 Foldseek 补漏
         返回成功识别补全的未知蛋白数量
         """
+        self._raise_if_cancelled("Phold 3D 增强启动前任务已取消")
         if not input_gbk.exists() or input_gbk.stat().st_size == 0:
             return 0
 
@@ -347,7 +355,7 @@ class PholdEngine(BaseAnnotationEngine):
         from ....assembly.env.wsl_manager import WSLManager
         from ....workbench.models.tool_config import ToolConfig
 
-        runner = CommandRunner(step_name="Phold", logger=logger, is_wsl=True)
+        runner = CommandRunner(step_name="Phold", logger=logger, is_wsl=True, cancel_event=self.cancel_event)
         out_dir = work_dir / "phold_out"
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -425,20 +433,38 @@ class PholdEngine(BaseAnnotationEngine):
         on_phold_output = self._make_phold_output_handler(on_progress, recent_error_lines)
 
         ret = 1
+        unregister_runner = self._register_runner(runner)
         try:
+            self._raise_if_cancelled("Phold 推理前任务已取消")
             # 优先使用常驻 WSL ProstT5 GPU Worker（排队期间免重复加载 2.4GB 模型权重），
             # 预测产出 3Di 后交由官方 `phold compare` 执行 Foldseek 比对；异常时无缝回退 `phold run`。
-            pred_ok, pred_msg, reused_warm = await asyncio.to_thread(
-                predict_with_resident_worker,
-                distro=distro,
-                wsl_db=wsl_db,
-                wsl_input_gbk=scratch_in,
-                wsl_pred_dir=scratch_pred,
-                threads=wsl_threads,
-                batch_size=phold_batch_size,
-                mask_threshold=25.0,
-                on_log=on_phold_output,
+            # 取消期间注册无死锁强杀回调，并严禁因取消回退执行单次 `phold run`。
+            unregister_worker_abort = (
+                self._cancel_token.register(lambda: abort_phold_gpu_worker("task_cancelled"))
+                if self._cancel_token is not None
+                else (lambda: None)
             )
+            try:
+                predict_kwargs: Dict[str, Any] = {
+                    "distro": distro,
+                    "wsl_db": wsl_db,
+                    "wsl_input_gbk": scratch_in,
+                    "wsl_pred_dir": scratch_pred,
+                    "threads": wsl_threads,
+                    "batch_size": phold_batch_size,
+                    "mask_threshold": 25.0,
+                    "on_log": on_phold_output,
+                }
+                if self.cancel_event is not None:
+                    predict_kwargs["cancel_event"] = self.cancel_event
+                pred_ok, pred_msg, reused_warm = await asyncio.to_thread(
+                    predict_with_resident_worker,
+                    **predict_kwargs,
+                )
+            finally:
+                unregister_worker_abort()
+
+            self._raise_if_cancelled("Phold 3Di 预测期间任务已取消")
             if pred_ok:
                 logger.info("Phold 常驻 Worker 3Di 预测完成 (reused_warm=%s): %s", reused_warm, pred_msg)
                 if on_progress:
@@ -453,8 +479,14 @@ class PholdEngine(BaseAnnotationEngine):
                         f"-d {shlex.quote(wsl_db)} -t {wsl_threads} -f"
                     ),
                 ]
-                ret = await runner.run_command(compare_cmd, cwd=work_dir, on_output=on_phold_output)
+                ret = await runner.run_command(
+                    compare_cmd,
+                    cwd=work_dir,
+                    on_output=on_phold_output,
+                    raise_on_cancel=True,
+                )
             else:
+                self._raise_if_cancelled("Phold 3Di 预测期间任务已取消")
                 logger.warning("Phold 常驻 Worker 未命中或异常，自动回退单次 phold run: %s", pred_msg)
                 release_phold_gpu_worker("fallback_to_cli")
                 fallback_cmd = [
@@ -465,14 +497,23 @@ class PholdEngine(BaseAnnotationEngine):
                         f"-d {shlex.quote(wsl_db)} -t {wsl_threads} --batch_size {phold_batch_size} -f"
                     ),
                 ]
-                ret = await runner.run_command(fallback_cmd, cwd=work_dir, on_output=on_phold_output)
+                ret = await runner.run_command(
+                    fallback_cmd,
+                    cwd=work_dir,
+                    on_output=on_phold_output,
+                    raise_on_cancel=True,
+                )
 
+            self._raise_if_cancelled("Phold 执行期间任务已取消")
             await WSLManager.sync_scratch_outputs_to_windows(
                 scratch_out,
                 out_dir,
                 ("phold.gbk", "*.gbk", "*.gff", "*.tsv", "*.json", "*.log"),
             )
+        except TaskCancelledError:
+            raise
         finally:
+            unregister_runner()
             await WSLManager.cleanup_wsl_scratch_dir(scratch_root)
             self._cleanup_gpu_memory()
 
