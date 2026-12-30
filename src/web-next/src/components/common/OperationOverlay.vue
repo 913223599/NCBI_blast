@@ -69,7 +69,7 @@ withDefaults(
   border: 3px solid #dbeafe;
   border-top-color: #2563eb;
   border-radius: 50%;
-  animation: op-spin 0.8s linear infinite;
+  animation: bio-spin 0.8s linear infinite;
 }
 
 .op-text {
@@ -100,11 +100,5 @@ withDefaults(
 .op-overlay-fade-enter-from,
 .op-overlay-fade-leave-to {
   opacity: 0;
-}
-
-@keyframes op-spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 </style>

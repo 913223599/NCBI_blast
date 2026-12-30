@@ -3,6 +3,8 @@
  * WorkspacePopulationLandscape.vue - 群体遗传景观与同源矩阵 (Phylogenomic Evidence Matrix)
  * 核心状态、聚类与导出逻辑已抽离至 landscape/usePopulationLandscape.ts，样式已抽离至 landscape/populationLandscape.css
  */
+import { computed } from 'vue'
+import { BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { FUNCTIONAL_CATEGORIES } from '../../viewer/utils/render'
 import { getCatColor, getCategoryChinese } from '../utils/pangenomeVariants'
 import PhylogenyTreeSvg from './subcomponents/PhylogenyTreeSvg.vue'
@@ -69,6 +71,31 @@ const {
   isExporting,
   handleExportFigure,
 } = usePopulationLandscape(props, emit)
+const landscapeViewTabs: BioTabItem[] = [
+  { value: 'matrix', label: '同源矩阵' },
+  { value: 'chord', label: '拓扑弦图' },
+]
+const landscapeSortTabs = computed<BioTabItem[]>(() => [
+  { value: 'natural', label: '自然顺序' },
+  { value: 'cluster', label: `进化聚类${currentMatrixMode.value === 'cds_jaccard' ? ' (CDS)' : ' (ANI)'}` },
+])
+const landscapeDensityTabs: BioTabItem[] = [
+  { value: 'spacious', label: '宽松' },
+  { value: 'comfortable', label: '舒适' },
+  { value: 'compact', label: '紧凑' },
+  { value: 'ultra', label: '微缩 (50+)' },
+]
+function onSelectViewMode(val: string): void {
+  if (val === 'matrix' || val === 'chord') viewMode.value = val
+}
+function onSelectSortOrder(val: string): void {
+  if (val === 'natural' || val === 'cluster') sampleSortOrder.value = val
+}
+function onSelectDensity(val: string): void {
+  if (val === 'spacious' || val === 'comfortable' || val === 'compact' || val === 'ultra') {
+    displayDensity.value = val
+  }
+}
 </script>
 
 <template>
@@ -136,94 +163,40 @@ const {
           <!-- 视图模式控制器 (同源矩阵 vs 拓扑弦图) -->
           <div class="segmented-density-control">
             <span class="control-label">视图:</span>
-            <div class="seg-pills">
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ active: viewMode === 'matrix' }"
-                @click="viewMode = 'matrix'"
-                title="同源矩阵视图 (全基因组同源基因家族分布与序列变异)"
-              >
-                同源矩阵
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ active: viewMode === 'chord' }"
-                @click="viewMode = 'chord'"
-                title="拓扑弦图 (样本间同源基因共享分布)"
-              >
-                拓扑弦图
-              </button>
-            </div>
+            <BioTabs
+              :model-value="viewMode"
+              :items="landscapeViewTabs"
+              variant="pill"
+              size="sm"
+              aria-label="景观视图模式"
+              @update:model-value="onSelectViewMode"
+            />
           </div>
 
           <!-- 排序分段控制器 -->
           <div class="segmented-density-control">
             <span class="control-label">排序:</span>
-            <div class="seg-pills">
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ active: sampleSortOrder === 'natural' }"
-                @click="sampleSortOrder = 'natural'"
-                title="按样本名称与编号自然递增排列 (BC01, BC02...)"
-              >
-                自然顺序
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ active: sampleSortOrder === 'cluster' }"
-                @click="sampleSortOrder = 'cluster'"
-                :title="currentMatrixMode === 'cds_jaccard' ? '按 CDS 直系同源基因分布谱聚类排列 (依据基因家族存在/缺失聚类)' : '按全基因组 ANI 核酸亲缘进化树聚类排列'"
-              >
-                进化聚类{{ currentMatrixMode === 'cds_jaccard' ? ' (CDS)' : ' (ANI)' }}
-              </button>
-            </div>
+            <BioTabs
+              :model-value="sampleSortOrder"
+              :items="landscapeSortTabs"
+              variant="pill"
+              size="sm"
+              aria-label="样本排序方式"
+              @update:model-value="onSelectSortOrder"
+            />
           </div>
 
           <!-- 密度分段控制器 -->
           <div class="segmented-density-control">
             <span class="control-label">密度:</span>
-            <div class="seg-pills">
-              <button
-                type="button"
-                class="seg-btn btn-spacious"
-                :class="{ active: displayDensity === 'spacious' }"
-                @click="displayDensity = 'spacious'"
-                title="宽松模式 (行高 36px，适合 2~12 株)"
-              >
-                宽松
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ active: displayDensity === 'comfortable' }"
-                @click="displayDensity = 'comfortable'"
-                title="舒适模式 (行高 24px，适合 12~25 株)"
-              >
-                舒适
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ active: displayDensity === 'compact' }"
-                @click="displayDensity = 'compact'"
-                title="紧凑模式 (行高 17px，适合 25~45 株)"
-              >
-                紧凑
-              </button>
-              <button
-                type="button"
-                class="seg-btn btn-ultra"
-                :class="{ active: displayDensity === 'ultra' }"
-                @click="displayDensity = 'ultra'"
-                title="微缩模式 (行高 11px，适合 45~100+ 株)"
-              >
-                微缩 (50+)
-              </button>
-            </div>
+            <BioTabs
+              :model-value="displayDensity"
+              :items="landscapeDensityTabs"
+              variant="pill"
+              size="sm"
+              aria-label="矩阵显示密度"
+              @update:model-value="onSelectDensity"
+            />
           </div>
 
           <!-- 图注收折按钮 -->

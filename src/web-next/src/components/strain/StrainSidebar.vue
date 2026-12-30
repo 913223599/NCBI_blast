@@ -146,41 +146,26 @@
         </div>
       </div>
 
-      <div v-if="totalSampleGroups > 0" class="sample-pagination">
-        <span class="page-summary" data-testid="sidebar-sample-page-info">
-          {{ t('strain.sidebar.page_summary', { current: currentSamplePage, total: totalSamplePages, count: totalSampleGroups }) }}
-        </span>
-        <div class="page-controls">
-          <select
-            v-model.number="samplePageSize"
-            class="page-size-select"
-            data-testid="sidebar-sample-page-size"
-            aria-label="每页显示条数"
-          >
-            <option v-for="size in SAMPLE_PAGE_SIZE_OPTIONS" :key="size" :value="size">
-              {{ t('strain.sidebar.page_size_label', { size }) }}
-            </option>
-          </select>
-          <button
-            type="button"
-            class="page-btn"
-            data-testid="sidebar-sample-prev-btn"
-            :disabled="currentSamplePage <= 1"
-            @click="goToSamplePage(currentSamplePage - 1)"
-          >
-            {{ t('strain.sidebar.page_prev') }}
-          </button>
-          <button
-            type="button"
-            class="page-btn"
-            data-testid="sidebar-sample-next-btn"
-            :disabled="currentSamplePage >= totalSamplePages"
-            @click="goToSamplePage(currentSamplePage + 1)"
-          >
-            {{ t('strain.sidebar.page_next') }}
-          </button>
-        </div>
-      </div>
+      <BioPagination
+        v-if="totalSampleGroups > 0"
+        class="sample-pagination"
+        :total="totalSampleGroups"
+        :page="currentSamplePage"
+        :page-size="samplePageSize"
+        :page-size-options="[...SAMPLE_PAGE_SIZE_OPTIONS]"
+        :show-first-last="false"
+        :show-page-numbers="false"
+        :compact="true"
+        :summary-text="t('strain.sidebar.page_summary', { current: currentSamplePage, total: totalSamplePages, count: totalSampleGroups })"
+        :prev-label="t('strain.sidebar.page_prev')"
+        :next-label="t('strain.sidebar.page_next')"
+        info-test-id="sidebar-sample-page-info"
+        size-select-test-id="sidebar-sample-page-size"
+        prev-test-id="sidebar-sample-prev-btn"
+        next-test-id="sidebar-sample-next-btn"
+        @update:page="goToSamplePage($event)"
+        @update:page-size="samplePageSize = $event"
+      />
     </div>
 
   </aside>
@@ -197,7 +182,7 @@ import { extractLogicalBoxName } from '../../stores/strain/freezerNaming'
 import { getTotalCabinets, getTotalDrawers, getTotalBoxes } from '../../stores/strain/freezerStats'
 import { getSampleTypeLabel as resolveNormalizedTypeLabel, normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
-import { BioEmptyState, BioTabs, type BioTabItem } from '../ui'
+import { BioEmptyState, BioPagination, BioTabs, type BioTabItem } from '../ui'
 
 const SAMPLE_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
 

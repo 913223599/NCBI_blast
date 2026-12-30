@@ -133,7 +133,7 @@ describe('Phase 0 W0.1 科研诚信去假数据与防静默 Demo 验证', () => 
       expect(wrapper.findAll('polygon.gene-poly-block').length).toBeGreaterThanOrEqual(4)
       expect(wrapper.text()).toContain('S1_tail_real')
 
-      const lysisBtn = wrapper.findAll('.btn-hotspot').find((b) => b.text().includes('Lysis'))
+      const lysisBtn = wrapper.findAll('.hotspot-group [role="tab"]').find((b) => b.text().includes('Lysis'))
       expect(lysisBtn).toBeDefined()
       await lysisBtn!.trigger('click')
       expect(wrapper.text()).toContain('S1_endo_real')

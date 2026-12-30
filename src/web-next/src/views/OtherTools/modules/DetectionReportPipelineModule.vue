@@ -4,6 +4,7 @@
  */
 import { computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { BioAlertBanner } from '../../../components/ui'
 import { useI18n } from '../../../locales'
 import './detection_report/detectionReport.css'
 import ReportProjectBar from './detection_report/components/ReportProjectBar.vue'
@@ -68,8 +69,12 @@ onMounted(async () => {
       @save-config="dr.handleSaveConfig"
     />
 
-    <div v-if="dr.errorMessage.value" class="dr-banner error">{{ dr.errorMessage.value }}</div>
-    <div v-else-if="dr.message.value" class="dr-banner info">{{ dr.message.value }}</div>
+    <BioAlertBanner v-if="dr.errorMessage.value" tone="error" compact>
+      {{ dr.errorMessage.value }}
+    </BioAlertBanner>
+    <BioAlertBanner v-else-if="dr.message.value" tone="info" compact>
+      {{ dr.message.value }}
+    </BioAlertBanner>
 
     <nav class="dr-steps" aria-label="检测报告工作台步骤">
       <button

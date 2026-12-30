@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { BioTabs, type BioTabItem } from '../../../components/ui'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { LayoutMode } from '../types/phylo'
 
@@ -8,14 +9,16 @@ const emit = defineEmits<{
 
 const store = usePhyloStore()
 
-const LAYOUT_OPTIONS: Array<{ value: LayoutMode; label: string }> = [
+const LAYOUT_OPTIONS: BioTabItem[] = [
   { value: 'rect', label: '矩形' },
   { value: 'circular', label: '环形' },
   { value: 'unrooted', label: '无根' },
 ]
 
-function setLayout(mode: LayoutMode): void {
-  store.visual.layout = mode
+function setLayout(mode: string): void {
+  if (mode === 'rect' || mode === 'circular' || mode === 'unrooted') {
+    store.visual.layout = mode as LayoutMode
+  }
 }
 </script>
 
@@ -23,18 +26,14 @@ function setLayout(mode: LayoutMode): void {
   <div class="style-panel">
     <section class="style-group">
       <div class="group-title">拓扑与展示</div>
-      <div class="seg-group">
-        <button
-          v-for="opt in LAYOUT_OPTIONS"
-          :key="opt.value"
-          type="button"
-          class="seg-btn"
-          :class="{ active: store.visual.layout === opt.value }"
-          @click="setLayout(opt.value)"
-        >
-          {{ opt.label }}
-        </button>
-      </div>
+      <BioTabs
+        :model-value="store.visual.layout"
+        :items="LAYOUT_OPTIONS"
+        variant="pill"
+        size="sm"
+        aria-label="进化树拓扑布局"
+        @update:model-value="setLayout"
+      />
 
       <div class="form-group">
         <label class="form-label">节点排序</label>

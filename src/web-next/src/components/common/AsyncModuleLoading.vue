@@ -28,12 +28,6 @@ const { t } = useI18n()
   border-radius: 50%;
   border: 3px solid var(--border-color);
   border-top-color: var(--accent-blue);
-  animation: async-spin 0.8s linear infinite;
-}
-
-@keyframes async-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: bio-spin 0.8s linear infinite;
 }
 </style>

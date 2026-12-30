@@ -6,7 +6,7 @@
  * 3. Layer 3 (Hotspot Zoom): 尾部受体 / 裂解操纵子 / 抗防御区局部 ORF 对比
  */
 import { ref, computed } from 'vue'
-import { BioEmptyState } from '../../../../../components/ui'
+import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { resolveFeatureCategory } from '../../../../../utils/genomeTrackKernel'
 import type { OrthologCluster, PanGenomicsProteinEntry } from '../types'
 import { getCatColor } from '../utils/pangenomeVariants'
@@ -327,6 +327,22 @@ const hotspotZoomData = computed(() => {
     pairGenes2,
   }
 })
+
+const scopeTabs = computed<BioTabItem[]>(() => [
+  { value: 'pair', label: '当前选定样本对 (Pair)', disabled: !props.selectedPair },
+  { value: 'all', label: '全部样本 (Cohort)' },
+])
+const hotspotTabs: BioTabItem[] = [
+  { value: 'tail', label: '尾丝受体结合区 (Tail)' },
+  { value: 'lysis', label: '内溶素裂解系统 (Lysis)' },
+  { value: 'defense', label: '抗防御区 (Acr / Defense)' },
+]
+function onSelectScope(val: string): void {
+  if (val === 'pair' || val === 'all') trackScope.value = val
+}
+function onSelectHotspot(val: string): void {
+  if (val === 'tail' || val === 'lysis' || val === 'defense') activeHotspot.value = val
+}
 </script>
 
 <template>
@@ -341,29 +357,26 @@ const hotspotZoomData = computed(() => {
       <div class="track-toolbar">
         <div class="scope-group">
           <label>展示范围:</label>
-          <button type="button" :class="['btn-toggle', { active: trackScope === 'pair' }]" @click="trackScope = 'pair'"
-            :disabled="!selectedPair">
-            当前选定样本对 (Pair)
-          </button>
-          <button type="button" :class="['btn-toggle', { active: trackScope === 'all' }]" @click="trackScope = 'all'">
-            全部样本 (Cohort)
-          </button>
+          <BioTabs
+            :model-value="trackScope"
+            :items="scopeTabs"
+            variant="pill"
+            size="sm"
+            aria-label="共线性展示范围"
+            @update:model-value="onSelectScope"
+          />
         </div>
 
         <div class="hotspot-group">
           <label>功能热点区:</label>
-          <button type="button" :class="['btn-hotspot', { active: activeHotspot === 'tail' }]"
-            @click="activeHotspot = 'tail'">
-            尾丝受体结合区 (Tail)
-          </button>
-          <button type="button" :class="['btn-hotspot', { active: activeHotspot === 'lysis' }]"
-            @click="activeHotspot = 'lysis'">
-            内溶素裂解系统 (Lysis)
-          </button>
-          <button type="button" :class="['btn-hotspot', { active: activeHotspot === 'defense' }]"
-            @click="activeHotspot = 'defense'">
-            抗防御区 (Acr / Defense)
-          </button>
+          <BioTabs
+            :model-value="activeHotspot"
+            :items="hotspotTabs"
+            variant="pill"
+            size="sm"
+            aria-label="功能热点区"
+            @update:model-value="onSelectHotspot"
+          />
         </div>
       </div>
     </div>
@@ -855,25 +868,9 @@ const hotspotZoomData = computed(() => {
 }
 
 .arch-empty-state {
-  background: #f8fafc;
-  border: 1px dashed #cbd5e1;
-  border-radius: 6px;
-  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-}
-
-.arch-empty-state strong {
-  font-size: 12px;
-  color: #334155;
-}
-
-.arch-empty-state p {
-  margin: 0;
-  font-size: 11px;
-  color: #64748b;
-  line-height: 1.5;
+  width: 100%;
 }
 
 .zoom-row-empty {

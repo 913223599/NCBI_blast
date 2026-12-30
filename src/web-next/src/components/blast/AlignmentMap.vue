@@ -598,10 +598,7 @@ function getAlignmentBlocks(hsp: HSP | null | undefined, blockSize = 60) {
 /* 视图切换按钮 */
 .view-switch-tabs {
   display: flex;
-  background: #e2e8f0;
-  padding: 3px;
-  border-radius: 8px;
-  gap: 2px;
+  align-items: center;
 }
 .tab-btn {
   background: transparent;

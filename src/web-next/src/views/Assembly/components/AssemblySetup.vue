@@ -698,12 +698,7 @@ async function onStartAssembly() {
         </div>
 
         <!-- 智能识别提示徽章 -->
-        <div v-if="autoDetectedSummary" class="auto-detected-banner">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5">
-            <polyline points="20 6 9 17 4 12" />
-          </svg>
-          <span>{{ autoDetectedSummary }}</span>
-        </div>
+        <BioAlertBanner v-if="autoDetectedSummary" tone="info" compact :message="autoDetectedSummary" />
 
         <div class="replace-actions">
           <button type="button" class="text-btn" @click="handleDropzoneClick">
@@ -1254,19 +1249,6 @@ async function onStartAssembly() {
 
 .remove-btn:hover {
   color: #ef4444;
-}
-
-.auto-detected-banner {
-  background: #eff6ff;
-  border: 1px solid #dbeafe;
-  border-radius: 6px;
-  padding: 6px 10px;
-  font-size: 0.75rem;
-  color: #1d4ed8;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 500;
 }
 
 .replace-actions {

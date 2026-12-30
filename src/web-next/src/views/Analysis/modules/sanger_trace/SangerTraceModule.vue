@@ -10,6 +10,7 @@ import { useAppStore } from '../../../../stores/app';
 import { useBlastStore } from '../../../../stores/blast';
 import { resolveApiUrl } from '../../../../utils/fileDownloader';
 import type { SampleDeconvResult, BatchAnalysisResponse } from './types';
+import { BioMetricStrip, type BioMetricItem } from '../../../../components/ui';
 import TraceChromatogramViewer from './components/TraceChromatogramViewer.vue';
 import DeconvResultsTable from './components/DeconvResultsTable.vue';
 import { createLogger } from '../../../../utils/logger'
@@ -89,6 +90,14 @@ const stats = computed(() => {
 
   return { total, indels, mixed, clean, totalDiffs };
 });
+
+const sangerMetrics = computed<BioMetricItem[]>(() => [
+  { key: 'total', label: '已载入样本', value: `${stats.value.total} 个`, tone: 'slate' },
+  { key: 'indels', label: '杂合 InDel 移码双峰', value: `${stats.value.indels} 个`, sub: '可拆分双单倍型', tone: 'amber' },
+  { key: 'mixed', label: '复合模板 / 混合菌', value: `${stats.value.mixed} 个`, sub: '已拆分主次序列', tone: 'purple' },
+  { key: 'clean', label: '单峰正常样本', value: `${stats.value.clean} 个`, tone: 'green' },
+  { key: 'diffs', label: '修正仪器误判碱基', value: `+${stats.value.totalDiffs} bp`, sub: '提升 BLAST 匹配准确率', tone: 'blue' },
+]);
 
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -321,31 +330,11 @@ async function handleSendToBlast(selectedSamples: SampleDeconvResult[]) {
     </div>
 
     <!-- 统计卡片指标栏 -->
-    <div v-if="samples.length > 0" class="stats-row">
-      <div class="stat-card">
-        <div class="stat-label">已载入样本</div>
-        <div class="stat-value">{{ stats.total }} <span class="unit">个</span></div>
-      </div>
-      <div class="stat-card highlight-indel">
-        <div class="stat-label">杂合 InDel 移码双峰</div>
-        <div class="stat-value">{{ stats.indels }} <span class="unit">个</span></div>
-        <div class="stat-desc">可拆分双单倍型</div>
-      </div>
-      <div class="stat-card highlight-mixed">
-        <div class="stat-label">复合模板 / 混合菌</div>
-        <div class="stat-value">{{ stats.mixed }} <span class="unit">个</span></div>
-        <div class="stat-desc">已拆分主次序列</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">单峰正常样本</div>
-        <div class="stat-value">{{ stats.clean }} <span class="unit">个</span></div>
-      </div>
-      <div class="stat-card highlight-diff">
-        <div class="stat-label">修正仪器误判碱基</div>
-        <div class="stat-value">+{{ stats.totalDiffs }} <span class="unit">bp</span></div>
-        <div class="stat-desc">提升 BLAST 匹配准确率</div>
-      </div>
-    </div>
+    <BioMetricStrip
+      v-if="samples.length > 0"
+      :columns="5"
+      :items="sangerMetrics"
+    />
 
     <!-- 主展示区：色谱图与诊断信息 (若有选中样本) -->
     <div v-if="selectedSample" class="trace-inspection-card" :class="{ 'is-collapsed': isTraceCollapsed }">

@@ -124,10 +124,10 @@ function submitSummary(): void {
         </button>
       </div>
 
-      <div v-if="snapshot.release_errors.length === 0" class="dr-banner ok">
+      <BioAlertBanner v-if="snapshot.release_errors.length === 0" tone="success" compact>
         已全部通过审核确认稿门禁，可导出正式确认稿。
-      </div>
-      <div v-else class="dr-banner warn">
+      </BioAlertBanner>
+      <BioAlertBanner v-else tone="warning" compact>
         <div style="font-weight: 600">
           尚有 {{ snapshot.release_errors.length }} 项未满足签发条件（仍可导出草稿供内部复核）：
         </div>
@@ -136,7 +136,7 @@ function submitSummary(): void {
             {{ err }}
           </li>
         </ul>
-      </div>
+      </BioAlertBanner>
 
       <div class="dr-export-bar">
         <div class="dr-export-group">

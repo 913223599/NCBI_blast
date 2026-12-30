@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
+import { BioAlertBanner, BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { extensionZipUrl, gatewayExtensionZipUrl } from '../detectionReportApi'
 import type {
   AiChannelKey,
@@ -267,26 +267,30 @@ function submitApprove(approve: boolean): void {
         @update:model-value="onSelectAiChannel"
       />
 
-      <div v-if="aiChannel === 'llm_api'" class="dr-banner" :class="llmStatus && !llmStatus.configured ? 'warn' : 'info'">
-        <div class="dr-bar-between">
-          <div style="display: flex; flex-direction: column; gap: 3px">
-            <span>复用 Bio-Station 系统设置中的 API Key（DashScope OpenAI 兼容协议）直接生成结构化草稿。</span>
-            <span v-if="llmStatus" style="font-size: 12px" data-testid="llm-status-hint">
-              <template v-if="llmStatus.configured">
-                当前模型：<code>{{ llmStatus.model }}</code> · API Key 已就绪
-              </template>
-              <template v-else>
-                当前模型：<code>{{ llmStatus.model }}</code> · 尚未检测到系统 API Key，请先前往「系统设置 → AI 翻译配置」填写 DashScope API Key
-              </template>
-            </span>
-          </div>
+      <BioAlertBanner
+        v-if="aiChannel === 'llm_api'"
+        :tone="llmStatus && !llmStatus.configured ? 'warning' : 'info'"
+        compact
+      >
+        <div style="display: flex; flex-direction: column; gap: 3px">
+          <span>复用 Bio-Station 系统设置中的 API Key（DashScope OpenAI 兼容协议）直接生成结构化草稿。</span>
+          <span v-if="llmStatus" style="font-size: 12px" data-testid="llm-status-hint">
+            <template v-if="llmStatus.configured">
+              当前模型：<code>{{ llmStatus.model }}</code> · API Key 已就绪
+            </template>
+            <template v-else>
+              当前模型：<code>{{ llmStatus.model }}</code> · 尚未检测到系统 API Key，请先前往「系统设置 → AI 翻译配置」填写 DashScope API Key
+            </template>
+          </span>
+        </div>
+        <template #actions>
           <button type="button" class="dr-btn primary" :disabled="busy" @click="emit('llm-generate')">
             一键生成三节九段草稿
           </button>
-        </div>
-      </div>
+        </template>
+      </BioAlertBanner>
 
-      <div v-else-if="aiChannel === 'electron_window'" class="dr-banner info">
+      <BioAlertBanner v-else-if="aiChannel === 'electron_window'" tone="info" compact>
         <div style="display: flex; flex-direction: column; gap: 8px">
           <div class="dr-bar-left" style="flex-wrap: wrap">
             <select v-model="selectedProviderId" class="dr-input" style="max-width: 220px" aria-label="选择 AI 平台">
@@ -313,15 +317,15 @@ function submitApprove(approve: boolean): void {
             首次使用先点击「打开登录窗口」登录对应官网；登录态按平台独立保留并与下方协同执行器共享。发送后自动等待回复稳定并回传草稿。
           </span>
         </div>
-      </div>
+      </BioAlertBanner>
 
-      <div v-else-if="aiChannel === 'browser_extension'" class="dr-banner info">
+      <BioAlertBanner v-else-if="aiChannel === 'browser_extension'" tone="info" compact>
         <div class="dr-bar-left" style="flex-wrap: wrap">
           <a :href="extensionZipUrl()" class="dr-btn" download="biostation-ai-extension.zip">下载扩展 ZIP</a>
           <button type="button" class="dr-btn" :disabled="busy" @click="emit('pair-bridge')">获取/刷新配对码</button>
           <span v-if="pairingCode" style="font-size: 12px">配对码：<code>{{ pairingCode }}</code></span>
         </div>
-      </div>
+      </BioAlertBanner>
 
       <div v-else class="dr-subpanel">
         <div class="dr-bar-between">
@@ -430,14 +434,15 @@ function submitApprove(approve: boolean): void {
               </button>
             </div>
           </div>
-          <div
+          <BioAlertBanner
             v-if="stoppedRunningProviders.length > 0"
-            class="dr-banner warn"
-            style="margin-top: 4px; padding: 6px 10px; font-size: 12px"
+            tone="warning"
+            compact
+            style="margin-top: 4px"
             data-testid="collab-worker-stopped-warn"
           >
             {{ stoppedRunningProviders.join('、') }} 执行器已停止，可点击下方「启动」继续或点击「取消任务」。
-          </div>
+          </BioAlertBanner>
           <div v-for="st in collabRun.run.steps" :key="st.id" style="font-size: 12px">
             步骤 <strong>{{ st.id }}</strong> ({{ st.agent_id }})：{{ st.status }}
             <span v-if="st.error" style="color: #b91c1c"> · {{ st.error }}</span>

@@ -5,7 +5,7 @@
  */
 import { computed } from 'vue'
 import { useI18n } from '../../../locales'
-import { BioAlertBanner, BioDialog, BioPagination, BioTabs, type BioTabItem } from '../../../components/ui'
+import { BioAlertBanner, BioDialog, BioMetricStrip, BioPagination, BioTabs, type BioMetricItem, type BioTabItem } from '../../../components/ui'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
 import MailComposeModal from '../components/MailComposeModal.vue'
@@ -29,6 +29,60 @@ const {
   openTestSendModal, handleToggleTestAttachReport, confirmTestSend, openPkgSendModal,
   resetPkgSendDraft, confirmPkgSend,
 } = useMailPipeline()
+
+const mailMetrics = computed<BioMetricItem[]>(() => [
+  {
+    key: 'auth',
+    label: t('other.mail.metric_auth'),
+    value: auth.value.imap_ready ? t('other.mail.configured') : t('other.mail.unconfigured'),
+    sub: configForm.value.account || '-',
+    tone: auth.value.imap_ready ? 'green' : 'amber',
+  },
+  {
+    key: 'dedup',
+    label: t('other.mail.metric_dedup'),
+    value: processedCount.value,
+    tone: 'blue',
+  },
+  {
+    key: 'batches',
+    label: t('other.mail.metric_batches'),
+    value: batches.value.length,
+    sub:
+      (pendingBatchesCount.value > 0
+        ? t('other.mail.pending_batches', { count: pendingBatchesCount.value })
+        : t('other.mail.no_pending')) +
+      (ignoredBatchesCount.value > 0
+        ? ` · ${t('other.mail.ignored_suffix', { count: ignoredBatchesCount.value })}`
+        : ''),
+    tone: pendingBatchesCount.value > 0 ? 'amber' : 'teal',
+  },
+  {
+    key: 'outputs',
+    label: t('other.mail.metric_outputs'),
+    value: `${docxReports.value.length} / ${outboundPackages.value.length}`,
+    tone: 'purple',
+  },
+  {
+    key: 'status',
+    label: t('other.mail.metric_status'),
+    value: runtime.value.running
+      ? t('other.mail.status_running')
+      : runtime.value.current_stage === 'failed'
+        ? t('other.mail.status_failed')
+        : t('other.mail.status_idle'),
+    sub: runtime.value.running
+      ? stageLabel(runtime.value.current_stage)
+      : runtime.value.finished_at
+        ? t('other.mail.last_finished', { time: runtime.value.finished_at })
+        : '-',
+    tone: runtime.value.running
+      ? 'blue'
+      : runtime.value.current_stage === 'failed'
+        ? 'amber'
+        : 'slate',
+  },
+])
 
 const mailSubTabs = computed<BioTabItem[]>(() => {
   const batchSuffix = [
@@ -86,42 +140,7 @@ function onSelectMailSubTab(val: string): void {
     </div>
 
     <!-- 指标 -->
-    <div class="metrics-row">
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.mail.metric_auth') }}</div>
-        <div class="metric-val" :class="auth.imap_ready ? 'ok' : 'warn'">{{ auth.imap_ready ? t('other.mail.configured') : t('other.mail.unconfigured') }}</div>
-        <div class="metric-sub">{{ configForm.account || '-' }}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.mail.metric_dedup') }}</div>
-        <div class="metric-val">{{ processedCount }}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.mail.metric_batches') }}</div>
-        <div class="metric-val">{{ batches.length }}</div>
-        <div class="metric-sub">
-          <template v-if="pendingBatchesCount > 0">{{ t('other.mail.pending_batches', { count: pendingBatchesCount }) }}</template>
-          <template v-else>{{ t('other.mail.no_pending') }}</template>
-          <template v-if="ignoredBatchesCount > 0"> · {{ t('other.mail.ignored_suffix', { count: ignoredBatchesCount }) }}</template>
-        </div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.mail.metric_outputs') }}</div>
-        <div class="metric-val">{{ docxReports.length }} / {{ outboundPackages.length }}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.mail.metric_status') }}</div>
-        <div
-          class="metric-val"
-          :class="runtime.running ? 'running' : (runtime.current_stage === 'failed' ? 'warn' : 'idle')"
-        >
-          {{ runtime.running ? t('other.mail.status_running') : (runtime.current_stage === 'failed' ? t('other.mail.status_failed') : t('other.mail.status_idle')) }}
-        </div>
-        <div class="metric-sub">
-          {{ runtime.running ? stageLabel(runtime.current_stage) : (runtime.finished_at ? t('other.mail.last_finished', { time: runtime.finished_at }) : '-') }}
-        </div>
-      </div>
-    </div>
+    <BioMetricStrip :columns="5" :items="mailMetrics" />
 
     <!-- 目录 -->
     <div class="paths-panel">

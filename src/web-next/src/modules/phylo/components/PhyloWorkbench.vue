@@ -6,6 +6,7 @@ import { createLogger } from '../../../utils/logger'
 import { usePhyloWorkflowBus } from '../composables/usePhyloWorkflowBus'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { WorkbenchMode } from '../types/phylo'
+import { BioTabs, type BioTabItem } from '../../../components/ui'
 import DataIntakePanel from './DataIntakePanel.vue'
 import JobProgressBanner from './JobProgressBanner.vue'
 import PhageAniPanel from './PhageAniPanel.vue'
@@ -25,6 +26,16 @@ const store = usePhyloStore()
 
 const activeStep = ref<PhyloStepId>('input')
 const strategyTab = ref<StrategySubTab>('pipeline')
+const strategyTabs = computed<BioTabItem[]>(() => [
+  { value: 'ani', label: 'ANI 预筛' },
+  { value: 'refs', label: '参考集', count: store.referenceCandidates.length },
+  { value: 'pipeline', label: '比对与建树' },
+])
+function onSelectStrategyTab(val: string): void {
+  if (val === 'ani' || val === 'refs' || val === 'pipeline') {
+    strategyTab.value = val
+  }
+}
 const reviewTab = ref<ReviewTabId>('style')
 const sidebarOpen = ref(true)
 const historyDrawerOpen = ref(false)
@@ -216,31 +227,15 @@ onUnmounted(() => {
 
         <!-- 步骤 2：参考与策略 -->
         <div v-else-if="activeStep === 'strategy'" class="sidebar-scroll">
-          <div v-if="store.workbenchMode === 'phage_taxonomy'" class="sub-tabs" role="tablist">
-            <button
-              type="button"
-              class="sub-tab"
-              :class="{ active: strategyTab === 'ani' }"
-              @click="strategyTab = 'ani'"
-            >
-              ANI 预筛
-            </button>
-            <button
-              type="button"
-              class="sub-tab"
-              :class="{ active: strategyTab === 'refs' }"
-              @click="strategyTab = 'refs'"
-            >
-              参考集 ({{ store.referenceCandidates.length }})
-            </button>
-            <button
-              type="button"
-              class="sub-tab"
-              :class="{ active: strategyTab === 'pipeline' }"
-              @click="strategyTab = 'pipeline'"
-            >
-              比对与建树
-            </button>
+          <div v-if="store.workbenchMode === 'phage_taxonomy'" class="strategy-tabs-wrap">
+            <BioTabs
+              :model-value="strategyTab"
+              :items="strategyTabs"
+              variant="pill"
+              size="sm"
+              aria-label="噬菌体参考与构树子步骤"
+              @update:model-value="onSelectStrategyTab"
+            />
           </div>
 
           <PhageAniPanel

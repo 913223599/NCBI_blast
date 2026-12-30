@@ -7,8 +7,7 @@
  *   3. 宿主标注记忆（默认标注维护/启停/整理历史项目标注）
  */
 import { computed, ref, watch } from 'vue'
-import { BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
+import { BioDialog, BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import { animalKbExportUrl } from '../detectionReportApi'
 import type {
   AnimalKbMemory,
@@ -57,7 +56,7 @@ const litStudyType = ref('all')
 const localQuery = ref('')
 const showInactive = ref(false)
 
-const editDialogRef = ref<HTMLDialogElement | null>(null)
+const editOpen = ref(false)
 const editingId = ref('')
 const form = ref({
   latin: '',
@@ -162,7 +161,7 @@ function openNew(pf?: KbPrefillData): void {
     note: '',
     active: true,
   }
-  if (editDialogRef.value) safeShowModal(editDialogRef.value)
+  editOpen.value = true
 }
 
 function openEdit(rec: AnimalKbRecord): void {
@@ -181,7 +180,7 @@ function openEdit(rec: AnimalKbRecord): void {
     note: rec.note || '',
     active: rec.active,
   }
-  if (editDialogRef.value) safeShowModal(editDialogRef.value)
+  editOpen.value = true
 }
 
 function submitRecord(): void {
@@ -190,7 +189,7 @@ function submitRecord(): void {
     id: editingId.value || undefined,
   }
   emit('save-record', payload)
-  if (editDialogRef.value) safeCloseDialog(editDialogRef.value)
+  editOpen.value = false
 }
 
 function saveMemoryRow(mem: AnimalKbMemory): void {
@@ -480,77 +479,77 @@ function onSelectKbTab(val: string): void {
     </section>
 
     <!-- 新增/编辑本地病原宿主关联弹窗 -->
-    <dialog ref="editDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-kb-modal-title">
-      <div class="dr-dialog-header">
-        <h4 id="dr-kb-modal-title">{{ editingId ? '编辑病原宿主关联' : '新增病原宿主关联' }}</h4>
+    <BioDialog
+      :open="editOpen"
+      :title="editingId ? '编辑病原宿主关联' : '新增病原宿主关联'"
+      size="lg"
+      @update:open="editOpen = $event"
+    >
+      <div class="dr-grid-2">
+        <div class="dr-field">
+          <label for="kb-latin">病原拉丁学名</label>
+          <input id="kb-latin" v-model="form.latin" type="text" class="dr-input" :readonly="Boolean(editingId)" placeholder="如 Aeromonas veronii" />
+        </div>
+        <div class="dr-field">
+          <label for="kb-zh">病原中文名</label>
+          <input id="kb-zh" v-model="form.chinese_name" type="text" class="dr-input" placeholder="如 维氏气单胞菌" />
+        </div>
+        <div class="dr-field">
+          <label for="kb-host">动物宿主</label>
+          <input id="kb-host" v-model="form.host" type="text" class="dr-input" list="kb-host-list" :readonly="Boolean(editingId)" placeholder="如 牛蛙、鳜鱼" />
+          <datalist id="kb-host-list">
+            <option v-for="h in animalKb.hosts" :key="h" :value="h" />
+          </datalist>
+        </div>
+        <div class="dr-field">
+          <label for="kb-cat">养殖类别</label>
+          <select id="kb-cat" v-model="form.category" class="dr-input">
+            <option v-for="c in animalKb.categories" :key="c" :value="c">{{ c }}</option>
+          </select>
+        </div>
+        <div class="dr-field">
+          <label for="kb-kind">关联类型</label>
+          <select id="kb-kind" v-model="form.kind" class="dr-input">
+            <option v-for="k in LOCAL_KINDS" :key="k.key" :value="k.key">{{ k.label }}</option>
+          </select>
+        </div>
+        <div class="dr-field">
+          <label for="kb-evidence">依据类型</label>
+          <select id="kb-evidence" v-model="form.evidence_type" class="dr-input">
+            <option value="文献整理">文献整理</option>
+            <option value="现场观察">现场观察</option>
+            <option value="经验记录">经验记录</option>
+          </select>
+        </div>
       </div>
-      <div class="dr-dialog-body">
-        <div class="dr-grid-2">
-          <div class="dr-field">
-            <label for="kb-latin">病原拉丁学名</label>
-            <input id="kb-latin" v-model="form.latin" type="text" class="dr-input" :readonly="Boolean(editingId)" placeholder="如 Aeromonas veronii" />
-          </div>
-          <div class="dr-field">
-            <label for="kb-zh">病原中文名</label>
-            <input id="kb-zh" v-model="form.chinese_name" type="text" class="dr-input" placeholder="如 维氏气单胞菌" />
-          </div>
-          <div class="dr-field">
-            <label for="kb-host">动物宿主</label>
-            <input id="kb-host" v-model="form.host" type="text" class="dr-input" list="kb-host-list" :readonly="Boolean(editingId)" placeholder="如 牛蛙、鳜鱼" />
-            <datalist id="kb-host-list">
-              <option v-for="h in animalKb.hosts" :key="h" :value="h" />
-            </datalist>
-          </div>
-          <div class="dr-field">
-            <label for="kb-cat">养殖类别</label>
-            <select id="kb-cat" v-model="form.category" class="dr-input">
-              <option v-for="c in animalKb.categories" :key="c" :value="c">{{ c }}</option>
-            </select>
-          </div>
-          <div class="dr-field">
-            <label for="kb-kind">关联类型</label>
-            <select id="kb-kind" v-model="form.kind" class="dr-input">
-              <option v-for="k in LOCAL_KINDS" :key="k.key" :value="k.key">{{ k.label }}</option>
-            </select>
-          </div>
-          <div class="dr-field">
-            <label for="kb-evidence">依据类型</label>
-            <select id="kb-evidence" v-model="form.evidence_type" class="dr-input">
-              <option value="文献整理">文献整理</option>
-              <option value="现场观察">现场观察</option>
-              <option value="经验记录">经验记录</option>
-            </select>
-          </div>
-        </div>
-        <div class="dr-field" style="margin-top: 10px">
-          <label for="kb-impact">可能影响（用于报告摘要）</label>
-          <textarea id="kb-impact" v-model="form.impact" class="dr-textarea" style="min-height: 64px" />
-        </div>
-        <div class="dr-grid-2" style="margin-top: 10px">
-          <div class="dr-field">
-            <label for="kb-src-title">文献题名或观察依据</label>
-            <input id="kb-src-title" v-model="form.source_title" type="text" class="dr-input" />
-          </div>
-          <div class="dr-field">
-            <label for="kb-src-url">来源链接（选填 https://）</label>
-            <input id="kb-src-url" v-model="form.source_url" type="text" class="dr-input" />
-          </div>
-        </div>
-        <div class="dr-field" style="margin-top: 10px">
-          <label for="kb-note">适用限制与备注</label>
-          <textarea id="kb-note" v-model="form.note" class="dr-textarea" style="min-height: 60px" />
-        </div>
-        <label class="dr-check-inline" style="margin-top: 10px">
-          <input v-model="form.active" type="checkbox" />
-          启用该宿主关联（启用后立即参与本机报告匹配）
-        </label>
+      <div class="dr-field" style="margin-top: 10px">
+        <label for="kb-impact">可能影响（用于报告摘要）</label>
+        <textarea id="kb-impact" v-model="form.impact" class="dr-textarea" style="min-height: 64px" />
       </div>
-      <div class="dr-dialog-footer">
-        <button type="button" class="dr-btn" @click="editDialogRef && safeCloseDialog(editDialogRef)">取消</button>
+      <div class="dr-grid-2" style="margin-top: 10px">
+        <div class="dr-field">
+          <label for="kb-src-title">文献题名或观察依据</label>
+          <input id="kb-src-title" v-model="form.source_title" type="text" class="dr-input" />
+        </div>
+        <div class="dr-field">
+          <label for="kb-src-url">来源链接（选填 https://）</label>
+          <input id="kb-src-url" v-model="form.source_url" type="text" class="dr-input" />
+        </div>
+      </div>
+      <div class="dr-field" style="margin-top: 10px">
+        <label for="kb-note">适用限制与备注</label>
+        <textarea id="kb-note" v-model="form.note" class="dr-textarea" style="min-height: 60px" />
+      </div>
+      <label class="dr-check-inline" style="margin-top: 10px">
+        <input v-model="form.active" type="checkbox" />
+        启用该宿主关联（启用后立即参与本机报告匹配）
+      </label>
+      <template #footer>
+        <button type="button" class="dr-btn" @click="editOpen = false">取消</button>
         <button type="button" class="dr-btn primary" :disabled="busy || !form.latin.trim() || !form.host.trim()" @click="submitRecord">
           保存关联
         </button>
-      </div>
-    </dialog>
+      </template>
+    </BioDialog>
   </div>
 </template>

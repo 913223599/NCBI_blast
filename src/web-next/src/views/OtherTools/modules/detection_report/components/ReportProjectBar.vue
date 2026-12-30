@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { BioDialog } from '../../../../../components/ui'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
-import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import type {
   DetectionReportConfig,
   ReportProject,
@@ -23,15 +23,15 @@ const emit = defineEmits<{
   (e: 'save-config', patch: Partial<DetectionReportConfig>): void
 }>()
 
-const settingsDialogRef = ref<HTMLDialogElement | null>(null)
-const deleteDialogRef = ref<HTMLDialogElement | null>(null)
+const settingsOpen = ref(false)
+const deleteOpen = ref(false)
 
 const cfgForm = ref<DetectionReportConfig>({ ...props.config })
 const deleteSuffix = ref('')
 
 function openSettings(): void {
   cfgForm.value = { ...props.config }
-  if (settingsDialogRef.value) safeShowModal(settingsDialogRef.value)
+  settingsOpen.value = true
 }
 
 function submitSettings(): void {
@@ -43,18 +43,18 @@ function submitSettings(): void {
     llm_model: cfgForm.value.llm_model,
     llm_base_url: cfgForm.value.llm_base_url,
   })
-  if (settingsDialogRef.value) safeCloseDialog(settingsDialogRef.value)
+  settingsOpen.value = false
 }
 
 function openDelete(): void {
   deleteSuffix.value = ''
-  if (deleteDialogRef.value) safeShowModal(deleteDialogRef.value)
+  deleteOpen.value = true
 }
 
 function submitDelete(): void {
   if (!props.currentProject || !deleteSuffix.value.trim()) return
   emit('delete', props.currentProject.project_id, deleteSuffix.value.trim())
-  if (deleteDialogRef.value) safeCloseDialog(deleteDialogRef.value)
+  deleteOpen.value = false
 }
 
 function onSelectChange(ev: Event): void {
@@ -102,66 +102,66 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
       <button type="button" class="dr-btn" :disabled="busy" @click="openSettings">报告抬头与设置</button>
     </div>
 
-    <dialog ref="settingsDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-settings-title">
-      <div class="dr-dialog-header">
-        <h4 id="dr-settings-title">报告抬头与默认配置</h4>
-      </div>
-      <div class="dr-dialog-body">
-        <div class="dr-grid-2">
-          <div class="dr-field">
-            <label for="dr-cfg-header">页眉机构名称</label>
-            <input id="dr-cfg-header" v-model="cfgForm.org_header" type="text" class="dr-input" />
-          </div>
-          <div class="dr-field">
-            <label for="dr-cfg-footer">页脚版权声明</label>
-            <input id="dr-cfg-footer" v-model="cfgForm.footer_copyright" type="text" class="dr-input" />
-          </div>
-          <div class="dr-field">
-            <label for="dr-cfg-method">默认检测方法</label>
-            <input id="dr-cfg-method" v-model="cfgForm.default_method" type="text" class="dr-input" />
-          </div>
-          <div class="dr-field">
-            <label for="dr-cfg-db">默认比对数据库</label>
-            <input id="dr-cfg-db" v-model="cfgForm.default_database" type="text" class="dr-input" />
-          </div>
-          <div class="dr-field">
-            <label for="dr-cfg-model">LLM 模型名（可选）</label>
-            <input id="dr-cfg-model" v-model="cfgForm.llm_model" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
-          </div>
-          <div class="dr-field">
-            <label for="dr-cfg-base">LLM Base URL（可选）</label>
-            <input id="dr-cfg-base" v-model="cfgForm.llm_base_url" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
-          </div>
+    <BioDialog
+      :open="settingsOpen"
+      title="报告抬头与默认配置"
+      size="lg"
+      @update:open="settingsOpen = $event"
+    >
+      <div class="dr-grid-2">
+        <div class="dr-field">
+          <label for="dr-cfg-header">页眉机构名称</label>
+          <input id="dr-cfg-header" v-model="cfgForm.org_header" type="text" class="dr-input" />
+        </div>
+        <div class="dr-field">
+          <label for="dr-cfg-footer">页脚版权声明</label>
+          <input id="dr-cfg-footer" v-model="cfgForm.footer_copyright" type="text" class="dr-input" />
+        </div>
+        <div class="dr-field">
+          <label for="dr-cfg-method">默认检测方法</label>
+          <input id="dr-cfg-method" v-model="cfgForm.default_method" type="text" class="dr-input" />
+        </div>
+        <div class="dr-field">
+          <label for="dr-cfg-db">默认比对数据库</label>
+          <input id="dr-cfg-db" v-model="cfgForm.default_database" type="text" class="dr-input" />
+        </div>
+        <div class="dr-field">
+          <label for="dr-cfg-model">LLM 模型名（可选）</label>
+          <input id="dr-cfg-model" v-model="cfgForm.llm_model" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
+        </div>
+        <div class="dr-field">
+          <label for="dr-cfg-base">LLM Base URL（可选）</label>
+          <input id="dr-cfg-base" v-model="cfgForm.llm_base_url" type="text" class="dr-input" placeholder="留空则沿用系统设置" />
         </div>
       </div>
-      <div class="dr-dialog-footer">
-        <button type="button" class="dr-btn" @click="settingsDialogRef && safeCloseDialog(settingsDialogRef)">取消</button>
+      <template #footer>
+        <button type="button" class="dr-btn" @click="settingsOpen = false">取消</button>
         <button type="button" class="dr-btn primary" @click="submitSettings">保存设置</button>
-      </div>
-    </dialog>
+      </template>
+    </BioDialog>
 
-    <dialog ref="deleteDialogRef" class="dr-dialog" closedby="any" aria-labelledby="dr-delete-title">
-      <div class="dr-dialog-header">
-        <h4 id="dr-delete-title">确认彻底删除当前项目</h4>
-      </div>
-      <div class="dr-dialog-body">
-        <p v-if="currentProject" style="font-size: 13px; color: #475569; margin: 0 0 12px; line-height: 1.55">
-          项目「{{ currentProject.meta.title }}」编号末 6 位为
-          <strong>{{ currentProject.project_id.slice(-6) }}</strong>。请输入该 6 位字符确认删除：
-        </p>
-        <input
-          v-model="deleteSuffix"
-          type="text"
-          class="dr-input"
-          placeholder="输入项目编号末 6 位"
-          autocorrect="off"
-          autocapitalize="none"
-          spellcheck="false"
-          @keydown="handleEnter($event, submitDelete)"
-        />
-      </div>
-      <div class="dr-dialog-footer">
-        <button type="button" class="dr-btn" @click="deleteDialogRef && safeCloseDialog(deleteDialogRef)">取消</button>
+    <BioDialog
+      :open="deleteOpen"
+      title="确认彻底删除当前项目"
+      size="sm"
+      @update:open="deleteOpen = $event"
+    >
+      <p v-if="currentProject" style="font-size: 13px; color: #475569; margin: 0 0 12px; line-height: 1.55">
+        项目「{{ currentProject.meta.title }}」编号末 6 位为
+        <strong>{{ currentProject.project_id.slice(-6) }}</strong>。请输入该 6 位字符确认删除：
+      </p>
+      <input
+        v-model="deleteSuffix"
+        type="text"
+        class="dr-input"
+        placeholder="输入项目编号末 6 位"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        @keydown="handleEnter($event, submitDelete)"
+      />
+      <template #footer>
+        <button type="button" class="dr-btn" @click="deleteOpen = false">取消</button>
         <button
           type="button"
           class="dr-btn danger"
@@ -170,7 +170,7 @@ function handleEnter(ev: KeyboardEvent, action: () => void): void {
         >
           确认删除
         </button>
-      </div>
-    </dialog>
+      </template>
+    </BioDialog>
   </div>
 </template>

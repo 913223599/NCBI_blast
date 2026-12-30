@@ -293,6 +293,7 @@ function onSelectViewportMode(val: string): void {
           title="系统发育树画布"
           description="请在左侧导入 FASTA、ZIP 或 Newick 文件；建树完成后可在此交互编辑拓扑，或一键渲染发表级高清图件。"
           icon="search"
+          :dashed="true"
         />
       </div>
     </div>
@@ -391,7 +392,7 @@ function onSelectViewportMode(val: string): void {
 .interaction-hint { position: absolute; right: 14px; bottom: 12px; display: inline-flex; align-items: center; gap: 8px; padding: 5px 10px; background: rgba(248, 250, 252, 0.94); border: 1px solid #cbd5e1; border-radius: 6px; font-size: 11px; color: #475569; z-index: 10; }
 .hint-close { border: none; background: transparent; color: #0f766e; font-size: 11px; font-weight: 600; cursor: pointer; padding: 0; }
 .empty-canvas { position: absolute; inset: 48px 0 0 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
-.empty-card { max-width: 440px; text-align: center; padding: 28px 32px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 12px; }
+.empty-card { width: min(440px, 90%); text-align: center; }
 .empty-title { font-size: 16px; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
 .empty-desc { font-size: 13px; color: #64748b; line-height: 1.6; }
 .node-menu { position: fixed; z-index: 2000; min-width: 190px; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.14); padding: 6px; display: flex; flex-direction: column; gap: 4px; }

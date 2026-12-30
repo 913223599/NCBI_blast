@@ -942,11 +942,8 @@ const nonLyticLinkCount = computed(() => {
 }
 
 .detail-tabs {
-  display: flex;
-  gap: 4px;
   padding: 8px 24px 0;
-  background: #ffffff;
-  border-bottom: 1px solid #e2e8f0;
+  background: var(--surface-card);
 }
 
 .detail-tab-btn {

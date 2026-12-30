@@ -3,6 +3,7 @@
  * PhageOverlayMap.vue - 目标基因组底图与前噬菌体预测叠图工作台
  * 视口缩放、线性/环形 SVG 投影与交互逻辑已抽离至 overlay/usePhageOverlayMap.ts，样式已抽离至 overlay/phageOverlayMap.css
  */
+import { BioTabs, type BioTabItem } from '../../../../../components/ui'
 import {
   usePhageOverlayMap,
   type PhageOverlayMapProps,
@@ -93,6 +94,13 @@ const {
 } = usePhageOverlayMap(props, emit)
 
 void svgCanvasRef
+const overlayModeTabs: BioTabItem[] = [
+  { value: 'linear', label: '线性展开叠图' },
+  { value: 'circular', label: '环形全长叠图' },
+]
+function onSelectOverlayMode(val: string): void {
+  if (val === 'linear' || val === 'circular') viewMode.value = val
+}
 </script>
 
 <template>
@@ -125,24 +133,14 @@ void svgCanvasRef
           </option>
         </select>
 
-        <div class="mode-switch">
-          <button
-            type="button"
-            class="mode-btn"
-            :class="{ active: viewMode === 'linear' }"
-            @click="viewMode = 'linear'"
-          >
-            线性展开叠图
-          </button>
-          <button
-            type="button"
-            class="mode-btn"
-            :class="{ active: viewMode === 'circular' }"
-            @click="viewMode = 'circular'"
-          >
-            环形全长叠图
-          </button>
-        </div>
+        <BioTabs
+          :model-value="viewMode"
+          :items="overlayModeTabs"
+          variant="pill"
+          size="sm"
+          aria-label="叠图展示模式"
+          @update:model-value="onSelectOverlayMode"
+        />
       </div>
     </div>
 

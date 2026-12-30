@@ -7,7 +7,7 @@
  * 3. 切换筛选或翻页均不重新连接 IMAP 邮箱，消除筛选副作用与等待延迟。
  */
 import { ref, computed, watch } from 'vue'
-import { BioPagination } from '../../../components/ui'
+import { BioPagination, BioTabs, type BioTabItem } from '../../../components/ui'
 import type { ScannedMailItem, MailScanSummary, MailDedupStatus } from '../sangonTypes'
 
 type RecordFilterKey = 'all' | 'fresh' | 'existing' | 'non_sequencing' | 'history_skipped' | 'ignored'
@@ -61,6 +61,27 @@ const filterTabs = computed(() => {
     { key: 'ignored' as RecordFilterKey, label: '已忽略', count: ignored }
   ]
 })
+
+const filterBioTabs = computed<BioTabItem[]>(() =>
+  filterTabs.value.map((tab) => ({
+    value: tab.key,
+    label: tab.label,
+    count: tab.count,
+  }))
+)
+
+function onSelectMailFilter(val: string): void {
+  if (
+    val === 'all' ||
+    val === 'fresh' ||
+    val === 'existing' ||
+    val === 'non_sequencing' ||
+    val === 'history_skipped' ||
+    val === 'ignored'
+  ) {
+    activeFilter.value = val
+  }
+}
 
 const filteredMails = computed(() => {
   const f = activeFilter.value
@@ -143,18 +164,14 @@ defineExpose({
 
     <div v-if="expanded" class="records-body">
       <div class="filter-bar">
-        <div class="seg-group">
-          <button
-            type="button"
-            v-for="tab in filterTabs"
-            :key="tab.key"
-            :class="['seg-btn', { active: activeFilter === tab.key }]"
-            @click="activeFilter = tab.key"
-          >
-            <span>{{ tab.label }}</span>
-            <span class="seg-count">{{ tab.count }}</span>
-          </button>
-        </div>
+        <BioTabs
+          :model-value="activeFilter"
+          :items="filterBioTabs"
+          variant="pill"
+          size="sm"
+          aria-label="邮件记录筛选"
+          @update:model-value="onSelectMailFilter"
+        />
         <span class="filter-tip">本地缓存即时筛选，切换不重连邮箱</span>
       </div>
 

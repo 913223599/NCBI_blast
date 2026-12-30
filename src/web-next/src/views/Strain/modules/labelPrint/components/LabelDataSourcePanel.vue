@@ -323,11 +323,8 @@ function onSelectSourceTab(val: string): void {
   overflow: hidden;
 }
 .source-tabs {
-  display: flex;
-  gap: 4px;
   padding: 8px 12px 0;
-  background: #f8fafc;
-  border-bottom: 1px solid #e2e8f0;
+  background: var(--surface-card);
 }
 .source-body {
   padding: 12px;

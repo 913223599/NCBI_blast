@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import CopyAboveButton from '../../../../../components/common/CopyAboveButton.vue'
+import { BioAlertBanner } from '../../../../../components/ui'
 import type { DetectionReportSnapshot, HostDefinition, ReportMeta, SheetOption } from '../detectionReportTypes'
 
 const props = defineProps<{
@@ -165,7 +166,7 @@ const liveCategory = computed(() => {
         />
       </div>
 
-      <div v-if="sheetChoices.length > 0" class="dr-banner warn">
+      <BioAlertBanner v-if="sheetChoices.length > 0" tone="warning" compact>
         <div style="font-weight: 600; margin-bottom: 8px">检测到多个包含检测结果的工作表，请选择一个导入：</div>
         <div class="dr-bar-left">
           <button
@@ -179,7 +180,7 @@ const liveCategory = computed(() => {
             {{ s.name }}（表头第 {{ s.header_row }} 行）
           </button>
         </div>
-      </div>
+      </BioAlertBanner>
 
       <div v-if="snapshot.project" class="dr-meta-strip">
         <span>
@@ -207,19 +208,30 @@ const liveCategory = computed(() => {
         <button type="button" class="dr-btn primary" :disabled="busy" data-testid="save-meta-btn" @click="saveMeta">保存</button>
       </div>
 
-      <div
+      <BioAlertBanner
         v-if="liveCategory.conflict"
-        class="dr-banner error"
+        tone="error"
+        compact
         data-testid="live-category-banner"
       >
         {{ liveCategory.message }}
-      </div>
-      <div v-else-if="liveCategory.message" class="dr-banner warn" data-testid="live-category-banner">
+      </BioAlertBanner>
+      <BioAlertBanner
+        v-else-if="liveCategory.message"
+        tone="warning"
+        compact
+        data-testid="live-category-banner"
+      >
         {{ liveCategory.message }}
-      </div>
-      <div v-else-if="liveCategory.host && liveCategory.value" class="dr-banner ok" data-testid="live-category-banner">
+      </BioAlertBanner>
+      <BioAlertBanner
+        v-else-if="liveCategory.host && liveCategory.value"
+        tone="success"
+        compact
+        data-testid="live-category-banner"
+      >
         已自动识别宿主「{{ liveCategory.host }}」（养殖类别：{{ liveCategory.label }}），点击「保存」生效。
-      </div>
+      </BioAlertBanner>
 
       <div class="dr-grid-3">
         <div class="dr-field" style="grid-column: span 2">

@@ -96,11 +96,8 @@ function onSelectReviewTab(val: string): void {
 }
 
 .review-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 8px 10px;
-  border-bottom: 1px solid #e2e8f0;
-  background: #f8fafc;
+  padding: 8px 10px 4px;
+  background: var(--surface-card);
 }
 
 .tab-btn {

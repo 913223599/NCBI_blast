@@ -212,13 +212,7 @@
   border: 2px solid #e2e8f0;
   border-top-color: #2563eb;
   border-radius: 50%;
-  animation: ph-spin 0.8s linear infinite;
-}
-
-@keyframes ph-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: bio-spin 0.8s linear infinite;
 }
 
 .ph-empty {

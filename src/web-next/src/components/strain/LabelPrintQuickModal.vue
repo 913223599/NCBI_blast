@@ -17,7 +17,7 @@ import type { LabelInfoPatchFields } from '../../bridge/domains/biobankPreservat
 import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
 import { isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
-import { BioAlertBanner, BioDialog } from '../ui'
+import { BioAlertBanner, BioDialog, BioPagination } from '../ui'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { formatTiterScientific } from '../../utils/titerFormat'
 import { createLogger } from '../../utils/logger'
@@ -795,29 +795,22 @@ async function handleConfirmPrint(): Promise<void> {
               </button>
             </div>
 
-            <div class="pager-group">
-              <button
-                type="button"
-                class="wb-btn-outline"
-                :disabled="currentPage <= 0"
-                data-testid="qp-prev-page-btn"
-                @click="currentPage--"
-              >
-                上一组
-              </button>
-              <span class="page-indicator" data-testid="qp-page-indicator">
-                第 {{ pairs.length === 0 ? 0 : currentPage + 1 }} / {{ pairs.length }} 组
-              </span>
-              <button
-                type="button"
-                class="wb-btn-outline"
-                :disabled="currentPage >= pairs.length - 1"
-                data-testid="qp-next-page-btn"
-                @click="currentPage++"
-              >
-                下一组
-              </button>
-            </div>
+            <BioPagination
+              :page="pairs.length === 0 ? 1 : currentPage + 1"
+              :total="pairs.length"
+              :page-size="1"
+              :page-size-options="[]"
+              :show-first-last="false"
+              :show-page-numbers="false"
+              :compact="true"
+              prev-label="上一组"
+              next-label="下一组"
+              :indicator-text="`第 ${pairs.length === 0 ? 0 : currentPage + 1} / ${pairs.length} 组`"
+              prev-test-id="qp-prev-page-btn"
+              next-test-id="qp-next-page-btn"
+              indicator-test-id="qp-page-indicator"
+              @update:page="currentPage = $event - 1"
+            />
           </div>
 
           <div class="canvas-row">

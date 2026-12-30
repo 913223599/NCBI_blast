@@ -735,7 +735,7 @@ const reviewKpis = computed<BioMetricItem[]>(() => {
         </div>
       </div>
 
-      <div v-if="snapshot.stats.control_hits > 0" class="dr-banner warn">
+      <BioAlertBanner v-if="snapshot.stats.control_hits > 0" tone="warning" compact>
         <div style="font-weight: 600; margin-bottom: 8px">空白对照存在匹配记录，签发确认稿前须填写复核意见并勾选确认：</div>
         <div class="dr-bar-left" style="flex-wrap: wrap">
           <input v-model="qcReviewDraft" type="text" class="dr-input" style="flex: 1; min-width: 240px" placeholder="填写质控复核意见" />
@@ -744,9 +744,9 @@ const reviewKpis = computed<BioMetricItem[]>(() => {
             已复核确认
           </label>
         </div>
-      </div>
+      </BioAlertBanner>
 
-      <div v-if="pendingTaxonNames.length > 0" class="dr-banner warn">
+      <BioAlertBanner v-if="pendingTaxonNames.length > 0" tone="warning" compact>
         <div style="font-weight: 600; margin-bottom: 8px">待补充中文名菌种（{{ pendingTaxonNames.length }} 种）：</div>
         <div class="dr-grid-2">
           <div v-for="t in pendingTaxonNames" :key="t.latin" class="dr-field">
@@ -760,7 +760,7 @@ const reviewKpis = computed<BioMetricItem[]>(() => {
             />
           </div>
         </div>
-      </div>
+      </BioAlertBanner>
     </section>
 
     <section class="dr-panel" aria-labelledby="dr-review-heading">

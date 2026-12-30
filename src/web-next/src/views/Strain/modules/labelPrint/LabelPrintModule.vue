@@ -4,8 +4,8 @@
  * 全量内嵌于菌毒种管理工作台，直连打印机硬件、设计画布与入库批次队列。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { BioDialog, BioPagination } from '../../../../components/ui'
 import { useStrainStore } from '../../../../stores/strain'
-import { safeCloseDialog, safeShowModal } from '../../../../utils/dialogHelper'
 import LabelDataSourcePanel from './components/LabelDataSourcePanel.vue'
 import LabelDesignerCanvas from './components/LabelDesignerCanvas.vue'
 import LabelInspectorPanel from './components/LabelInspectorPanel.vue'
@@ -15,9 +15,7 @@ import { renderBlankLabelCanvas, renderLabelCanvas } from './engine/canvasRender
 const strainStore = useStrainStore()
 const wb = useLabelPrintWorkbench()
 
-const previewDialogRef = ref<HTMLDialogElement | null>(null)
-const zplDialogRef = ref<HTMLDialogElement | null>(null)
-const mediaDialogRef = ref<HTMLDialogElement | null>(null)
+const mediaModalOpen = ref(false)
 const modalLeftCanvasRef = ref<HTMLCanvasElement | null>(null)
 const modalRightCanvasRef = ref<HTMLCanvasElement | null>(null)
 
@@ -59,13 +57,9 @@ function redrawModalCanvases(): void {
 watch(
   () => wb.previewModalOpen.value,
   async (open) => {
+    if (!open) return
     await nextTick()
-    if (open) {
-      safeShowModal(previewDialogRef.value)
-      redrawModalCanvases()
-    } else {
-      safeCloseDialog(previewDialogRef.value, 'cancel')
-    }
+    redrawModalCanvases()
   }
 )
 
@@ -78,15 +72,6 @@ watch(
   }
 )
 
-watch(
-  () => wb.zplModalOpen.value,
-  async (open) => {
-    await nextTick()
-    if (open) safeShowModal(zplDialogRef.value)
-    else safeCloseDialog(zplDialogRef.value, 'cancel')
-  }
-)
-
 function openCustomMediaModal(): void {
   newMediaForm.value = {
     name: '',
@@ -96,7 +81,7 @@ function openCustomMediaModal(): void {
     col_gap_mm: 2,
     row_gap_mm: 2,
   }
-  safeShowModal(mediaDialogRef.value)
+  mediaModalOpen.value = true
 }
 
 function submitCustomMedia(): void {
@@ -109,7 +94,7 @@ function submitCustomMedia(): void {
     row_gap_mm: Number(newMediaForm.value.row_gap_mm) || 2,
     is_combo: false,
   })
-  safeCloseDialog(mediaDialogRef.value, 'confirm')
+  mediaModalOpen.value = false
 }
 
 onMounted(() => {
@@ -274,99 +259,89 @@ onMounted(() => {
     </div>
 
     <!-- 双列分页打印确认弹窗 -->
-    <dialog ref="previewDialogRef" class="studio-dialog" closedby="any" @close="wb.previewModalOpen.value = false">
-      <div v-if="wb.previewModalOpen.value" class="dialog-shell">
-        <header class="wb-dialog-header">
-          <div>
-            <h3>打印确认与双列排版预览</h3>
-            <p class="sub-txt">
-              目标设备：{{ wb.selectedPrinterName.value }} · 共 {{ wb.expandedPreviewRecords.value.length }} 张
-              （{{ wb.previewPairs.value.length }} 组）
-            </p>
+    <BioDialog
+      :open="wb.previewModalOpen.value"
+      title="打印确认与双列排版预览"
+      :subtitle="`目标设备：${wb.selectedPrinterName.value} · 共 ${wb.expandedPreviewRecords.value.length} 张（${wb.previewPairs.value.length} 组）`"
+      size="lg"
+      :teleport="false"
+      @update:open="wb.previewModalOpen.value = $event"
+    >
+      <div class="dialog-body">
+        <div class="pager-bar">
+          <div class="offset-pair">
+            <label>X 偏移 <input v-model.number="wb.offsetX.value" type="number" class="wb-input mini-num" /></label>
+            <label>Y 偏移 <input v-model.number="wb.offsetY.value" type="number" class="wb-input mini-num" /></label>
+            <label>浓度 <input v-model.number="wb.darkness.value" type="number" min="0" max="30" class="wb-input mini-num" /></label>
+            <label>速度 <input v-model.number="wb.speed.value" type="number" min="1" max="8" class="wb-input mini-num" /></label>
           </div>
-          <button type="button" class="wb-btn-outline" @click="wb.previewModalOpen.value = false">关闭</button>
-        </header>
-        <div class="wb-dialog-body dialog-body">
-          <div class="pager-bar">
-            <div class="offset-pair">
-              <label>X 偏移 <input v-model.number="wb.offsetX.value" type="number" class="wb-input mini-num" /></label>
-              <label>Y 偏移 <input v-model.number="wb.offsetY.value" type="number" class="wb-input mini-num" /></label>
-              <label>浓度 <input v-model.number="wb.darkness.value" type="number" min="0" max="30" class="wb-input mini-num" /></label>
-              <label>速度 <input v-model.number="wb.speed.value" type="number" min="1" max="8" class="wb-input mini-num" /></label>
-            </div>
-            <div class="pager-btns">
-              <button
-                type="button"
-                class="wb-btn-outline"
-                :disabled="wb.previewPairsPage.value <= 0"
-                @click="wb.previewPairsPage.value--"
-              >
-                上一组
-              </button>
-              <span>第 {{ wb.previewPairsPage.value + 1 }} / {{ wb.previewPairs.value.length }} 组</span>
-              <button
-                type="button"
-                class="wb-btn-outline"
-                :disabled="wb.previewPairsPage.value >= wb.previewPairs.value.length - 1"
-                @click="wb.previewPairsPage.value++"
-              >
-                下一组
-              </button>
-            </div>
-          </div>
-          <div class="preview-pair-stage">
-            <canvas ref="modalLeftCanvasRef" class="preview-canvas" />
-            <canvas v-if="wb.computedSpec.value.columns > 1" ref="modalRightCanvasRef" class="preview-canvas" />
-          </div>
+          <BioPagination
+            :page="wb.previewPairsPage.value + 1"
+            :total="Math.max(1, wb.previewPairs.value.length)"
+            :page-size="1"
+            :page-size-options="[]"
+            :show-first-last="false"
+            :show-page-numbers="false"
+            :compact="true"
+            prev-label="上一组"
+            next-label="下一组"
+            :indicator-text="`第 ${wb.previewPairs.value.length === 0 ? 0 : wb.previewPairsPage.value + 1} / ${wb.previewPairs.value.length} 组`"
+            @update:page="wb.previewPairsPage.value = $event - 1"
+          />
         </div>
-        <footer class="wb-dialog-footer dialog-footer">
-          <button type="button" class="wb-btn-outline" @click="wb.previewModalOpen.value = false">取消</button>
-          <button
-            type="button"
-            class="wb-btn-primary"
-            :disabled="wb.printing.value"
-            data-testid="lp-confirm-send-print-btn"
-            @click="wb.executePrintJob()"
-          >
-            {{ wb.printing.value ? '正在发送打印任务...' : '确认发送给打印机' }}
-          </button>
-        </footer>
+        <div class="preview-pair-stage">
+          <canvas ref="modalLeftCanvasRef" class="preview-canvas" />
+          <canvas v-if="wb.computedSpec.value.columns > 1" ref="modalRightCanvasRef" class="preview-canvas" />
+        </div>
       </div>
-    </dialog>
+      <template #footer>
+        <button type="button" class="wb-btn-outline" @click="wb.previewModalOpen.value = false">取消</button>
+        <button
+          type="button"
+          class="wb-btn-primary"
+          :disabled="wb.printing.value"
+          data-testid="lp-confirm-send-print-btn"
+          @click="wb.executePrintJob()"
+        >
+          {{ wb.printing.value ? '正在发送打印任务...' : '确认发送给打印机' }}
+        </button>
+      </template>
+    </BioDialog>
 
     <!-- ZPL 指令预览弹窗 -->
-    <dialog ref="zplDialogRef" class="studio-dialog" closedby="any" @close="wb.zplModalOpen.value = false">
-      <div class="dialog-shell">
-        <header class="wb-dialog-header">
-          <h3>原生 ZPL II 参考指令</h3>
-          <button type="button" class="wb-btn-outline" @click="wb.zplModalOpen.value = false">关闭</button>
-        </header>
-        <div class="wb-dialog-body">
-          <pre class="zpl-pre">{{ wb.zplInspectText.value }}</pre>
-        </div>
-      </div>
-    </dialog>
+    <BioDialog
+      :open="wb.zplModalOpen.value"
+      title="原生 ZPL II 参考指令"
+      size="lg"
+      :teleport="false"
+      @update:open="wb.zplModalOpen.value = $event"
+    >
+      <pre class="zpl-pre">{{ wb.zplInspectText.value }}</pre>
+      <template #footer>
+        <button type="button" class="wb-btn-outline" @click="wb.zplModalOpen.value = false">关闭</button>
+      </template>
+    </BioDialog>
 
     <!-- 自定义耗材弹窗 -->
-    <dialog ref="mediaDialogRef" class="studio-dialog small-dialog" closedby="any">
-      <div class="dialog-shell">
-        <header class="wb-dialog-header">
-          <h3>新增自定义耗材规格</h3>
-          <button type="button" class="wb-btn-outline" @click="safeCloseDialog(mediaDialogRef, 'cancel')">关闭</button>
-        </header>
-        <div class="wb-dialog-body media-form">
-          <label>名称 <input v-model="newMediaForm.name" class="wb-input" placeholder="如 双列 30x15mm" /></label>
-          <label>单标签宽 (mm) <input v-model.number="newMediaForm.width_mm" type="number" class="wb-input" /></label>
-          <label>单标签高 (mm) <input v-model.number="newMediaForm.height_mm" type="number" class="wb-input" /></label>
-          <label>列数 (1/2) <input v-model.number="newMediaForm.columns" type="number" min="1" max="3" class="wb-input" /></label>
-          <label>水平列距 (mm) <input v-model.number="newMediaForm.col_gap_mm" type="number" class="wb-input" /></label>
-        </div>
-        <footer class="wb-dialog-footer dialog-footer">
-          <button type="button" class="wb-btn-outline" @click="safeCloseDialog(mediaDialogRef, 'cancel')">取消</button>
-          <button type="button" class="wb-btn-primary" @click="submitCustomMedia">确认添加</button>
-        </footer>
+    <BioDialog
+      :open="mediaModalOpen"
+      title="新增自定义耗材规格"
+      size="sm"
+      :teleport="false"
+      @update:open="mediaModalOpen = $event"
+    >
+      <div class="media-form">
+        <label>名称 <input v-model="newMediaForm.name" class="wb-input" placeholder="如 双列 30x15mm" /></label>
+        <label>单标签宽 (mm) <input v-model.number="newMediaForm.width_mm" type="number" class="wb-input" /></label>
+        <label>单标签高 (mm) <input v-model.number="newMediaForm.height_mm" type="number" class="wb-input" /></label>
+        <label>列数 (1/2) <input v-model.number="newMediaForm.columns" type="number" min="1" max="3" class="wb-input" /></label>
+        <label>水平列距 (mm) <input v-model.number="newMediaForm.col_gap_mm" type="number" class="wb-input" /></label>
       </div>
-    </dialog>
+      <template #footer>
+        <button type="button" class="wb-btn-outline" @click="mediaModalOpen = false">取消</button>
+        <button type="button" class="wb-btn-primary" @click="submitCustomMedia">确认添加</button>
+      </template>
+    </BioDialog>
   </div>
 </template>
 
@@ -431,29 +406,6 @@ onMounted(() => {
 .right-col {
   min-width: 0;
 }
-.studio-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  width: min(760px, 92vw);
-  background: #ffffff;
-}
-.small-dialog {
-  width: min(440px, 92vw);
-}
-.studio-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.5);
-}
-.dialog-shell {
-  display: flex;
-  flex-direction: column;
-}
-.sub-txt {
-  margin: 4px 0 0;
-  font-size: 0.78rem;
-  color: #64748b;
-}
 .dialog-body {
   display: flex;
   flex-direction: column;
@@ -467,8 +419,7 @@ onMounted(() => {
   gap: 8px;
   font-size: 0.78rem;
 }
-.offset-pair,
-.pager-btns {
+.offset-pair {
   display: flex;
   align-items: center;
   gap: 8px;

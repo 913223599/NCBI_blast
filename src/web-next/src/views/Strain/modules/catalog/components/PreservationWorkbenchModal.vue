@@ -450,34 +450,37 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             :message="`远端实时拉取未完成（${remoteWarning}），当前按本地缓存分配编号，请确认编号或提交时重试。`"
           />
 
-          <div
+          <BioAlertBanner
             v-if="hasMissingGenusMatch || hasMissingRemoteSheet"
-            class="missing-sheet-banner"
+            tone="warning"
+            compact
             data-testid="missing-remote-sheets-banner"
           >
-            <div v-if="hasMissingGenusMatch" class="missing-sheet-line">
-              <strong>存在未匹配既有属码的菌株：</strong>
-              <span>建议先点击下方对应行的「按公式登记新属」新建属码并同步到远程建表，再提交保藏。</span>
-            </div>
-            <div
-              v-for="ms in missingRemoteSheets"
-              :key="ms.sheet_name"
-              class="missing-sheet-line"
-            >
-              <span>
-                远程在线表格缺失分表「<strong>{{ ms.sheet_name }}</strong>」（{{ ms.genus_cn }} · {{ ms.item_count }} 株），请先新建属表并同步到远程。
-              </span>
-              <button
-                type="button"
-                class="wb-btn-primary"
-                :disabled="creatingRemoteSheetKey === ms.sheet_name"
-                :data-testid="`create-remote-sheet-btn-${ms.sheet_name}`"
-                @click="createMissingRemoteSheet(ms)"
+            <div class="missing-sheet-list">
+              <div v-if="hasMissingGenusMatch" class="missing-sheet-line">
+                <strong>存在未匹配既有属码的菌株：</strong>
+                <span>建议先点击下方对应行的「按公式登记新属」新建属码并同步到远程建表，再提交保藏。</span>
+              </div>
+              <div
+                v-for="ms in missingRemoteSheets"
+                :key="ms.sheet_name"
+                class="missing-sheet-line"
               >
-                {{ creatingRemoteSheetKey === ms.sheet_name ? '正在远程建表...' : '立即在远程新建属表' }}
-              </button>
+                <span>
+                  远程在线表格缺失分表「<strong>{{ ms.sheet_name }}</strong>」（{{ ms.genus_cn }} · {{ ms.item_count }} 株），请先新建属表并同步到远程。
+                </span>
+                <button
+                  type="button"
+                  class="wb-btn-primary"
+                  :disabled="creatingRemoteSheetKey === ms.sheet_name"
+                  :data-testid="`create-remote-sheet-btn-${ms.sheet_name}`"
+                  @click="createMissingRemoteSheet(ms)"
+                >
+                  {{ creatingRemoteSheetKey === ms.sheet_name ? '正在远程建表...' : '立即在远程新建属表' }}
+                </button>
+              </div>
             </div>
-          </div>
+          </BioAlertBanner>
 
           <BioAlertBanner
             v-if="hasFormatErrors"
@@ -1842,11 +1845,8 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
 }
 
 .tabs-bar {
-  display: flex;
-  gap: 8px;
-  padding: 8px 20px;
-  background: #f8fafc;
-  border-bottom: 1px solid #e2e8f0;
+  padding: 8px 20px 0;
+  background: var(--surface-card);
 }
 
 .modal-body {
@@ -2329,16 +2329,10 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   border-radius: 999px;
 }
 
-.missing-sheet-banner {
-  border: 1px solid #fcd34d;
-  background: #fffbeb;
-  color: #92400e;
-  border-radius: 8px;
-  padding: 10px 12px;
+.missing-sheet-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 0.8rem;
 }
 
 .missing-sheet-line {

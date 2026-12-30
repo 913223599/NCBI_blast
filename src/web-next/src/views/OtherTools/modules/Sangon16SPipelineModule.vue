@@ -11,7 +11,7 @@ import {
   ORIGINAL_CODE_HEADER,
 } from '../../../utils/originalCodePaste'
 import { handleTableCellArrowNavigation } from '../../../utils/tableKeyboardNav'
-import { BioAlertBanner, BioPagination, BioTabs, type BioTabItem } from '../../../components/ui'
+import { BioAlertBanner, BioMetricStrip, BioPagination, BioTabs, type BioMetricItem, type BioTabItem } from '../../../components/ui'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
 import PopoverMenu from '../components/PopoverMenu.vue'
@@ -108,6 +108,44 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
   handleTableCellArrowNavigation(ev, resultTableBodyRef.value)
 }
 
+const sangonMetrics = computed<BioMetricItem[]>(() => [
+  {
+    key: 'root',
+    label: t('other.sangon.metric_root'),
+    value: rootExists.value ? t('other.sangon.ready') : t('other.sangon.missing_dir'),
+    tone: rootExists.value ? 'green' : 'amber',
+  },
+  {
+    key: 'db16s',
+    label: t('other.sangon.metric_db16s'),
+    value: db16sReady.value ? t('other.sangon.ready') : t('other.sangon.missing'),
+    tone: db16sReady.value ? 'green' : 'amber',
+  },
+  {
+    key: 'orders',
+    label: t('other.sangon.metric_orders'),
+    value: `${completedOrdersCount.value} / ${activeOrders.value.length}`,
+    sub: ignoredOrders.value.length > 0 ? t('other.sangon.ignored_orders', { count: ignoredOrders.value.length }) : undefined,
+    tone: 'blue',
+  },
+  {
+    key: 'samples',
+    label: t('other.sangon.metric_samples'),
+    value: totalIdentifiedSamples.value,
+    sub: totalFailedSamples.value > 0 ? `生工失败 ${totalFailedSamples.value}` : undefined,
+    tone: totalFailedSamples.value > 0 ? 'amber' : 'teal',
+  },
+  {
+    key: 'status',
+    label: t('other.sangon.metric_status'),
+    value: runtime.value.running
+      ? t('other.sangon.running_pct', { pct: runtime.value.progress })
+      : t('other.sangon.status_idle'),
+    sub: runtime.value.last_message || '-',
+    tone: runtime.value.running ? 'blue' : 'slate',
+  },
+])
+
 const orderFilterBioTabs = computed<BioTabItem[]>(() =>
   orderFilterTabs.value.map((tab) => ({
     value: tab.key,
@@ -143,35 +181,7 @@ function onSelectOrderFilter(val: string): void {
     </div>
 
     <!-- 指标 -->
-    <div class="metrics-row">
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.sangon.metric_root') }}</div>
-        <div class="metric-val" :class="rootExists ? 'ok' : 'warn'">{{ rootExists ? t('other.sangon.ready') : t('other.sangon.missing_dir') }}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.sangon.metric_db16s') }}</div>
-        <div class="metric-val" :class="db16sReady ? 'ok' : 'warn'">{{ db16sReady ? t('other.sangon.ready') : t('other.sangon.missing') }}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.sangon.metric_orders') }}</div>
-        <div class="metric-val">{{ completedOrdersCount }} / {{ activeOrders.length }}</div>
-        <div v-if="ignoredOrders.length > 0" class="metric-sub">{{ t('other.sangon.ignored_orders', { count: ignoredOrders.length }) }}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.sangon.metric_samples') }}</div>
-        <div class="metric-val">{{ totalIdentifiedSamples }}</div>
-        <div v-if="totalFailedSamples > 0" class="metric-sub metric-warn-sub">
-          生工失败 {{ totalFailedSamples }}
-        </div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">{{ t('other.sangon.metric_status') }}</div>
-        <div class="metric-val" :class="runtime.running ? 'running' : 'idle'">
-          {{ runtime.running ? t('other.sangon.running_pct', { pct: runtime.progress }) : t('other.sangon.status_idle') }}
-        </div>
-        <div class="metric-sub" :title="runtime.last_message || ''">{{ runtime.last_message || '-' }}</div>
-      </div>
-    </div>
+    <BioMetricStrip class="metrics-row" :columns="5" :items="sangonMetrics" />
 
     <!-- 目录完整路径展示与修改迁移 -->
     <div class="paths-panel">

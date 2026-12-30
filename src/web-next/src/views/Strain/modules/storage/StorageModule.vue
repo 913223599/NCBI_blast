@@ -4,6 +4,7 @@
  * 整合左侧冰箱/样本侧边栏、右侧四级物理拓扑面板与快捷键支持。
  */
 import { nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { BioTabs, type BioTabItem } from '../../../../components/ui'
 import AddFreezerDialog from '../../../../components/strain/AddFreezerDialog.vue'
 import FreezerDetailPanel from '../../../../components/strain/FreezerDetailPanel.vue'
 import Freezer3DStage, {
@@ -42,6 +43,17 @@ const showClaimLegacyModal = ref(false)
 const showMoveBoxesModal = ref(false)
 const moveBoxesInitialSelection = ref<BoxLocationRef[]>([])
 const is3DRelocateActive = ref(false)
+
+const storageViewTabs: BioTabItem[] = [
+  { value: '3d', label: '3D 视图', testId: 'storage-view-3d-btn' },
+  { value: '2d', label: '2D 视图', testId: 'storage-view-2d-btn' },
+]
+
+function onSelectStorageViewMode(val: string): void {
+  if (val === '3d' || val === '2d') {
+    viewMode.value = val
+  }
+}
 
 function openMoveBoxesModal(boxes: BoxLocationRef[] = []): void {
   moveBoxesInitialSelection.value = boxes
@@ -319,28 +331,14 @@ onUnmounted(() => {
         </div>
 
         <div class="toolbar-right">
-          <div class="view-mode-switch" role="group" aria-label="视图模式切换">
-            <button
-              type="button"
-              class="view-switch-btn"
-              :class="{ active: viewMode === '3d' }"
-              data-testid="storage-view-3d-btn"
-              :aria-pressed="viewMode === '3d'"
-              @click="viewMode = '3d'"
-            >
-              3D 视图
-            </button>
-            <button
-              type="button"
-              class="view-switch-btn"
-              :class="{ active: viewMode === '2d' }"
-              data-testid="storage-view-2d-btn"
-              :aria-pressed="viewMode === '2d'"
-              @click="viewMode = '2d'"
-            >
-              2D 视图
-            </button>
-          </div>
+          <BioTabs
+            :model-value="viewMode"
+            :items="storageViewTabs"
+            variant="pill"
+            size="sm"
+            aria-label="视图模式切换"
+            @update:model-value="onSelectStorageViewMode"
+          />
           <span class="shortcuts-hint">Ctrl+N 添加 | 1 2D / 2 3D | Ctrl+H 快捷键 | Esc 回退</span>
           <button
             type="button"

@@ -204,12 +204,8 @@ function pickExport(fmt: 'csv' | 'fasta' | 'json'): void {
   border: 2px solid rgba(239, 68, 68, 0.35);
   border-top-color: #dc2626;
   border-radius: 50%;
-  animation: toolbar-spin 0.8s linear infinite;
+  animation: bio-spin 0.8s linear infinite;
   flex: 0 0 auto;
-}
-
-@keyframes toolbar-spin {
-  to { transform: rotate(360deg); }
 }
 
 .record-stats {

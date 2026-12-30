@@ -3,11 +3,15 @@
  * 分层结构：
  * 1. components/ui/        基础原语层（BioDialog / BioDrawer / BioAlertBanner / BioCard / BioStatusBadge / BioEmptyState / BioMetricStrip / BioTabs / BioPagination）
  * 2. components/workbench/ 工作台模式层（AnalysisWorkbenchShell / WorkbenchQueueCard / WorkbenchProgressCard / WorkbenchHistoryList / WorkbenchHistoryCard）
- * 3. components/common/ & layout/ 全站通用交互件与布局壳（SearchableSampleSelect / SendToMenu / AppConfirmDialog / UniversalUpload / WorkbenchHubLayout / OperationOverlay）
+ * 3. components/common/ & layout/ 全站通用交互件与布局壳（AppIcon / AsyncModuleError / AsyncModuleLoading / CopyAboveButton / SearchableSampleSelect / SendToMenu / AppConfirmDialog / UniversalUpload / WorkbenchHubLayout / OperationOverlay）
  * 4. components/bio/       生信领域公共件（UnifiedBioInput / ContigSelector / BatchDirectoryPicker / TaskSampleLinkBadge）
  */
 export * from './ui'
 export * from './workbench'
+export { default as AppIcon } from './common/AppIcon.vue'
+export { default as AsyncModuleError } from './common/AsyncModuleError.vue'
+export { default as AsyncModuleLoading } from './common/AsyncModuleLoading.vue'
+export { default as CopyAboveButton } from './common/CopyAboveButton.vue'
 export { default as OperationOverlay } from './common/OperationOverlay.vue'
 export { default as SearchableSampleSelect } from './common/SearchableSampleSelect.vue'
 export type {
