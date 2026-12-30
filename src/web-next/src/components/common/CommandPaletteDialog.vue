@@ -359,7 +359,7 @@ onUnmounted(() => {
   font-size: 0.7rem;
   font-weight: 600;
   color: var(--text-muted);
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   border: 1px solid var(--border-color);
   border-radius: 4px;
   padding: 2px 6px;
@@ -397,8 +397,8 @@ onUnmounted(() => {
 
 .palette-item.active,
 .palette-item:hover {
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-hover);
 }
 
 .palette-item-label {
@@ -408,7 +408,7 @@ onUnmounted(() => {
 .palette-item-group {
   font-size: 0.72rem;
   color: var(--text-muted);
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   padding: 2px 8px;
   border-radius: 999px;
   flex-shrink: 0;
@@ -417,7 +417,7 @@ onUnmounted(() => {
 .palette-footer {
   padding: 8px 16px;
   border-top: 1px solid var(--border-color);
-  background: #f8fafc;
+  background: var(--bg-surface);
   display: flex;
   gap: 16px;
   font-size: 0.72rem;

@@ -21,9 +21,9 @@
 - **`tokens.css`**（单一设计令牌事实源）：
   - **Tier 1 基础色板**：中性灰阶（Slate 序列）与品牌蓝/青/红/琥珀/绿/紫等原色；仅允许被 Tier 2 语义层引用，组件内严禁直接引用 Tier 1 裸原色变量。
   - **Tier 2 语义令牌**：表面/文字/边框（`--surface-*` / `--text-*` / `--border-*`）、四语义提示（`--tone-{info,warning,error,success}-{bg,border,fg,accent}`）、任务生命周期（`--status-{completed,running,queued,failed,paused,cancelled}-{bg,fg,border}`）及品牌主色（`--accent-blue` 等）。
-  - **Tier 3 几何与动效令牌**：排版字族、圆角梯度（`--radius-*`）、多层阴影（`--shadow-*`）、遮罩与毛玻璃（`--backdrop-*`）、过渡时序（`--ease-*` / `--duration-*`）。
+  - **Tier 3 几何与动效令牌**：排版字族、圆角梯度（`--radius-*`）、多层阴影（`--shadow-*`）、遮罩与毛玻璃（`--backdrop-*`）、过渡时序（`--ease-*` / `--duration-*`）及堆叠层级（`--z-{base,sticky,dropdown,popover,overlay,modal,blocking,toast}`）。
   - **明确边界（不侵入范围）**：科研图表专属配色（Nature/NPG、Okabe-Ito）、生物序列碱基配色、基因组功能分类着色与 3D 渲染材质色值不在 `tokens.css` 统一范围，仍由各自图表/渲染模块独立维护。
-  - **渐进落地原则**：`components/ui/` 与 `global.css` / `workbench-shared.css` 须维持 100% Token 化；新增或修改通用组件/业务样式时优先消费语义 Token（不盲目批量替换未涉及的存量业务 CSS），杜绝主色、圆角、阴影与 `z-index` 风格分裂。
+  - **渐进落地原则**：`components/{ui,workbench,common,bio,layout}/` 与 `global.css` / `workbench-shared.css` 须维持 100% Token 化（零硬编码 UI hex 色值与散落 `z-index`）；新增或修改业务样式时优先消费语义 Token（不盲目批量替换未涉及的存量业务 CSS），杜绝主色、圆角、阴影与层级风格分裂。
 - **`global.css`**：
   - 顶部 `@import './tokens.css';`，维护全局基础重置、顶层原生 `<dialog.bio-dialog>` 的 `@starting-style` + `transition-behavior: allow-discrete` 入场过渡（含 `prefers-reduced-motion` 降级）；
   - 全站唯一标准动效原语：`@keyframes bio-spin`、`@keyframes bio-pulse`、`@keyframes bio-ring-pulse`（严禁业务 SFC 或 CSS 重复定义任何 `*spin*` 动画）。
@@ -75,6 +75,8 @@
 | **`UnifiedBioInput.vue`** | `components/bio/` | 本地上传 + 序列粘贴 + 历史导入 + `ContigSelector` 多 Contig 预检四合一输入件 |
 | **`ContigSelector.vue`** | `components/bio/` | FASTA 多 Contig 长度预检与勾选器 |
 | **`BatchDirectoryPicker.vue`** | `components/bio/` | 递归目录扫描与批量入队选件 |
+
+> **App 顶层单例壳专有（不经 `components/index.ts` 对业务页导出）**：`AppConfirmDialog.vue`（经 `useConfirmDialog()` 调用）、`CitationsDialog.vue`、`CommandPaletteDialog.vue`、`NotificationStack.vue`、`TaskCenterDrawer.vue`。业务页面禁止直接 import 以上壳组件，如需交互须走对应 composable / store。
 
 ---
 

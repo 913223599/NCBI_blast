@@ -42,10 +42,10 @@ const emit = defineEmits<{
   flex-shrink: 0;
   height: 24px;
   padding: 0 6px;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--border-strong);
   border-radius: 5px;
-  background: #f8fafc;
-  color: #475569;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
@@ -55,13 +55,13 @@ const emit = defineEmits<{
 }
 
 .copy-above-btn:hover:not(:disabled) {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #1d4ed8;
+  background: var(--accent-blue-soft);
+  border-color: var(--bio-blue-300);
+  color: var(--accent-blue-hover);
 }
 
 .copy-above-btn:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--accent-blue);
   outline-offset: 1px;
 }
 

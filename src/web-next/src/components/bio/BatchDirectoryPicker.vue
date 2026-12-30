@@ -267,9 +267,9 @@ function formatBadgeLabel(fmt?: string): string {
 
 <style scoped>
 .dir-batch-panel {
-  border: 1px dashed #cbd5e1;
+  border: 1px dashed var(--border-strong);
   border-radius: 10px;
-  background: #f8fafc;
+  background: var(--bg-surface);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
@@ -278,8 +278,8 @@ function formatBadgeLabel(fmt?: string): string {
 }
 
 .dir-batch-panel.dragging {
-  border-color: #2563eb;
-  background: #eff6ff;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
 }
 
 .dir-picker-row {
@@ -309,28 +309,28 @@ function formatBadgeLabel(fmt?: string): string {
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
-  color: #1e293b;
+  color: var(--text-primary);
   cursor: pointer;
 }
 
 .dir-hint {
   font-size: 11px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .dir-error-banner {
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #b91c1c;
+  background: var(--tone-error-bg);
+  border: 1px solid var(--tone-error-border);
+  color: var(--tone-error-fg);
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 12px;
 }
 
 .dir-warn-banner {
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
+  background: var(--tone-warning-bg);
+  border: 1px solid var(--tone-warning-border);
+  color: var(--tone-warning-fg);
   border-radius: 6px;
   padding: 6px 10px;
   font-size: 11px;
@@ -340,7 +340,7 @@ function formatBadgeLabel(fmt?: string): string {
   text-align: center;
   padding: 16px 12px;
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .dir-files-box {
@@ -359,7 +359,7 @@ function formatBadgeLabel(fmt?: string): string {
 
 .dir-summary-text {
   font-size: 12px;
-  color: #334155;
+  color: var(--bio-slate-700);
 }
 
 .dir-list-actions {
@@ -375,9 +375,9 @@ function formatBadgeLabel(fmt?: string): string {
 }
 
 .mini-link-btn {
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--border-strong);
   background: white;
-  color: #334155;
+  color: var(--bio-slate-700);
   border-radius: 5px;
   padding: 3px 8px;
   font-size: 11px;
@@ -386,14 +386,14 @@ function formatBadgeLabel(fmt?: string): string {
 }
 
 .mini-link-btn:hover {
-  border-color: #2563eb;
-  color: #2563eb;
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
 }
 
 .dir-file-list {
   max-height: 210px;
   overflow-y: auto;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   background: white;
 }
@@ -403,9 +403,9 @@ function formatBadgeLabel(fmt?: string): string {
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--border-light);
   font-size: 12px;
-  color: #1e293b;
+  color: var(--text-primary);
   cursor: pointer;
 }
 
@@ -414,7 +414,7 @@ function formatBadgeLabel(fmt?: string): string {
 }
 
 .dir-file-row.selected {
-  background: #f0f9ff;
+  background: var(--bio-sky-50);
 }
 
 .file-rel-path {
@@ -433,19 +433,19 @@ function formatBadgeLabel(fmt?: string): string {
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-hover);
 }
 
 .file-fmt-tag.genbank {
-  background: #ecfdf5;
-  color: #047857;
+  background: var(--bio-emerald-50);
+  color: var(--bio-emerald-700);
 }
 
 .file-size-text {
   flex-shrink: 0;
   font-size: 11px;
-  color: #64748b;
+  color: var(--text-muted);
   font-family: ui-monospace, 'Consolas', monospace;
   min-width: 62px;
   text-align: right;
@@ -455,6 +455,6 @@ function formatBadgeLabel(fmt?: string): string {
   text-align: center;
   padding: 14px;
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-subtle);
 }
 </style>

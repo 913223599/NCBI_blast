@@ -53,8 +53,8 @@ const emit = defineEmits<{
 .hub-tool-card {
   width: 100%;
   text-align: left;
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
   border-radius: 12px;
   padding: 18px;
   cursor: pointer;
@@ -66,22 +66,22 @@ const emit = defineEmits<{
 }
 
 .hub-tool-card.accent-blue:hover:not(.coming_soon) {
-  border-color: #3b82f6;
-  background: #f0f7ff;
+  border-color: var(--bio-blue-500);
+  background: var(--accent-blue-soft);
   box-shadow: 0 4px 12px rgba(59, 130, 246, 0.08);
   transform: translateY(-2px);
 }
 
 .hub-tool-card.accent-teal:hover:not(.coming_soon) {
-  border-color: #0d9488;
-  background: #f0fdfa;
+  border-color: var(--tone-teal-accent);
+  background: var(--tone-teal-bg);
   box-shadow: 0 4px 12px rgba(13, 148, 136, 0.08);
   transform: translateY(-2px);
 }
 
 .hub-tool-card.accent-indigo:hover:not(.coming_soon) {
-  border-color: #4f46e5;
-  background: #eef2ff;
+  border-color: var(--bio-indigo-600);
+  background: var(--bio-indigo-50);
   box-shadow: 0 4px 12px rgba(79, 70, 229, 0.08);
   transform: translateY(-2px);
 }
@@ -89,13 +89,13 @@ const emit = defineEmits<{
 .hub-tool-icon {
   width: 44px;
   height: 44px;
-  background: #f8fafc;
+  background: var(--bg-surface);
   border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-color);
 }
 
 .hub-tool-body {
@@ -114,7 +114,7 @@ const emit = defineEmits<{
 .hub-tool-title-row h3 {
   margin: 0;
   font-size: 15px;
-  color: #1e293b;
+  color: var(--text-primary);
   font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
@@ -125,8 +125,8 @@ const emit = defineEmits<{
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-hover);
   font-weight: 600;
   flex-shrink: 0;
 }
@@ -140,18 +140,18 @@ const emit = defineEmits<{
 }
 
 .hub-status-tag.beta {
-  background: #fff7ed;
-  color: #ea580c;
+  background: var(--bio-orange-50);
+  color: var(--bio-orange-600);
 }
 
 .hub-status-tag.coming_soon {
-  background: #f1f5f9;
-  color: #94a3b8;
+  background: var(--bg-subtle);
+  color: var(--text-subtle);
 }
 
 .hub-tool-desc {
   margin: 0;
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 12px;
   line-height: 1.45;
   display: -webkit-box;
@@ -164,6 +164,6 @@ const emit = defineEmits<{
 .hub-tool-card.coming_soon {
   opacity: 0.6;
   cursor: not-allowed;
-  background: #f8fafc;
+  background: var(--bg-surface);
 }
 </style>

@@ -237,6 +237,15 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     const dupSpinRe = /@keyframes\s+[\w-]*spin[\w-]*/
     const drBannerRe = /\bdr-banner\b/
     const deadCssOverlayRe = /\.(?:modal-backdrop|modal-overlay|drawer-overlay|drawer-backdrop|order-overlay|group-modal-backdrop|wb-dialog-overlay)\s*\{/
+    const sharedLayerPrefixes = [
+      'components/ui/',
+      'components/workbench/',
+      'components/common/',
+      'components/bio/',
+      'components/layout/',
+    ]
+    const hexColorRe = /#[0-9a-fA-F]{3,8}\b/
+    const rawZIndexRe = /z-index\s*:\s*\d+/
     const overlayAllowlist = new Set(['components/blast/DiversityAnalysisModal.vue'])
     const cssOverlayAllowlist = new Set(['components/blast/diversity/styles/shell.css'])
     const rawDialogAllowlist = new Set([
@@ -252,6 +261,7 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     const deadCssOverlayViolations: string[] = []
     const drBannerViolations: string[] = []
     const rawDialogViolations: string[] = []
+    const sharedTokenViolations: string[] = []
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === '__tests__' || entry.name === 'node_modules') continue
@@ -261,6 +271,7 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
           continue
         }
         const rel = path.relative(srcRoot, full).replace(/\\/g, '/')
+        const isSharedLayer = sharedLayerPrefixes.some((prefix) => rel.startsWith(prefix))
         if (entry.name.endsWith('.css')) {
           if (rel === 'assets/styles/global.css') continue
           const css = fs.readFileSync(full, 'utf-8')
@@ -273,12 +284,18 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
           if (drBannerRe.test(css)) {
             drBannerViolations.push(rel)
           }
+          if (isSharedLayer && (hexColorRe.test(css) || rawZIndexRe.test(css))) {
+            sharedTokenViolations.push(rel)
+          }
           continue
         }
         if (!entry.name.endsWith('.vue')) continue
         const content = fs.readFileSync(full, 'utf-8')
         const tplMatch = content.match(/<template\b[^>]*>([\s\S]*?)<\/template>/)
         const tpl = tplMatch?.[1] || ''
+        const styles = Array.from(content.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g))
+          .map((m) => m[1] || '')
+          .join('\n')
 
         const matches = tpl.match(dialogTagRe) || []
         for (const tag of matches) {
@@ -305,6 +322,9 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
         if (drBannerRe.test(tpl)) {
           drBannerViolations.push(rel)
         }
+        if (isSharedLayer && (hexColorRe.test(styles) || rawZIndexRe.test(styles))) {
+          sharedTokenViolations.push(rel)
+        }
       }
     }
     walk(srcRoot)
@@ -315,5 +335,6 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     expect(deadCssOverlayViolations).toEqual([])
     expect(drBannerViolations).toEqual([])
     expect(rawDialogViolations).toEqual([])
+    expect(sharedTokenViolations).toEqual([])
   })
 })

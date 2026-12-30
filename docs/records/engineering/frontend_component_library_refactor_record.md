@@ -129,3 +129,12 @@
 
 ### 5.3 第四轮后组件使用计数（全仓 238 Vue SFC + 36 CSS）
 - `BioDialog`: 31 -> **34** | `BioDrawer`: **6** | `BioAlertBanner`: 35 -> **38** | `BioCard`: **3** | `BioStatusBadge`: **21** | `BioEmptyState`: **58** | `BioMetricStrip`: 12 -> **15** | `BioTabs`: 39 -> **46** | `BioPagination`: 8 -> **11**。
+
+---
+
+## 6. 第五轮：公共组件全层 100% Token 化与层级令牌
+
+- 在 `tokens.css` 新增 `--z-{base,sticky,dropdown,popover,overlay,modal,blocking,toast}` 层级令牌及补齐标准色阶/深色终端语义令牌；
+- 完成 `components/workbench/*.vue`（161 hex -> **0 hex**，0.6% -> **100.0%**）与 `components/{common,bio,layout}/`（18 文件，324+ hex -> **0 hex**，19.0% -> **100.0%**）全部 Token 化与硬编码 `z-index` 清零；
+- 同步在 `frontend_component_library_spec.md` 注明 5 个 App 顶层单例壳组件（`AppConfirmDialog`、`CitationsDialog`、`CommandPaletteDialog`、`NotificationStack`、`TaskCenterDrawer`）不对业务页导出；
+- 验证：`components/{ui,workbench,common,bio,layout}` 及 `global.css`/`workbench-shared.css` 全部达 100% Token 化（0 hex、0 硬编码 `z-index`）；全量 `vitest run`（96 文件 / 555 用例）、`eslint`、`vue-tsc -b && vite build` 与 `test_repo_hygiene.py` 全部通过。

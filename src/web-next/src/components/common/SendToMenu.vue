@@ -176,9 +176,9 @@ onUnmounted(() => {
   height: 32px;
   padding: 0 11px;
   border-radius: var(--radius-sm, 6px);
-  border: 1px solid var(--border-color, #e2e8f0);
-  background: var(--bg-card, #ffffff);
-  color: var(--text-primary, #1e293b);
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
@@ -193,13 +193,13 @@ onUnmounted(() => {
 }
 
 .send-to-trigger:hover:not(:disabled) {
-  border-color: var(--accent-blue, #2563eb);
-  color: var(--accent-blue, #2563eb);
-  background: #eff6ff;
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+  background: var(--accent-blue-soft);
 }
 
 .send-to-trigger.is-open {
-  border-color: var(--accent-blue, #2563eb);
+  border-color: var(--accent-blue);
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
 }
 
@@ -230,9 +230,9 @@ onUnmounted(() => {
   top: calc(100% + 6px);
   right: 0;
   min-width: 230px;
-  z-index: 1200;
-  background: var(--bg-card, #ffffff);
-  border: 1px solid var(--border-color, #e2e8f0);
+  z-index: var(--z-modal);
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
   border-radius: var(--radius-md, 8px);
   box-shadow: var(--shadow-lg, 0 12px 28px rgba(15, 23, 42, 0.14));
   overflow: hidden;
@@ -243,14 +243,14 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 8px 12px;
-  background: var(--bg-surface, #f8fafc);
-  border-bottom: 1px solid var(--border-color, #e2e8f0);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-color);
 }
 
 .popover-title {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary);
 }
 
 .popover-kind {
@@ -258,8 +258,8 @@ onUnmounted(() => {
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: var(--status-running-bg);
+  color: var(--accent-blue-hover);
 }
 
 .popover-list {
@@ -280,7 +280,7 @@ onUnmounted(() => {
   border: none;
   border-radius: var(--radius-sm, 6px);
   background: transparent;
-  color: var(--text-primary, #1e293b);
+  color: var(--text-primary);
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
@@ -288,8 +288,8 @@ onUnmounted(() => {
 }
 
 .send-to-item:hover {
-  background: #eff6ff;
-  color: var(--accent-blue, #2563eb);
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
 }
 
 .item-label {
@@ -301,7 +301,7 @@ onUnmounted(() => {
 
 .item-group {
   font-size: 10.5px;
-  color: var(--text-muted, #64748b);
+  color: var(--text-muted);
   flex-shrink: 0;
 }
 

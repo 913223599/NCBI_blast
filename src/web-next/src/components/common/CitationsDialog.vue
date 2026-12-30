@@ -207,7 +207,7 @@ onMounted(() => {
 <style scoped>
 .citations-toolbar {
   padding: 12px 22px;
-  background: #f8fafc;
+  background: var(--bg-surface);
   border-bottom: 1px solid var(--border-color);
   display: flex;
   justify-content: space-between;
@@ -227,15 +227,15 @@ onMounted(() => {
   border-radius: 999px;
   font-size: 0.78rem;
   font-weight: 600;
-  background: #ffffff;
+  background: var(--bg-card);
   color: var(--text-secondary);
   border: 1px solid var(--border-color);
 }
 
 .mod-tab.active {
-  background: #0f766e;
-  color: #ffffff;
-  border-color: #0f766e;
+  background: var(--bio-teal-700);
+  color: var(--bio-white);
+  border-color: var(--bio-teal-700);
 }
 
 .export-btns {
@@ -252,22 +252,22 @@ onMounted(() => {
 }
 
 .btn-outline {
-  background: #ffffff;
+  background: var(--bg-card);
   color: var(--text-primary);
   border: 1px solid var(--border-color);
 }
 
 .btn-outline:hover:not(:disabled) {
-  background: #f1f5f9;
+  background: var(--bg-subtle);
 }
 
 .btn-primary {
-  background: #0f766e;
-  color: #ffffff;
+  background: var(--bio-teal-700);
+  color: var(--bio-white);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #115e59;
+  background: var(--bio-teal-800);
 }
 
 .btn-outline:disabled,
@@ -300,7 +300,7 @@ onMounted(() => {
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   padding: 12px 14px;
-  background: #ffffff;
+  background: var(--bg-card);
 }
 
 .cit-top {
@@ -326,8 +326,8 @@ onMounted(() => {
 .cit-badge {
   font-size: 0.7rem;
   font-weight: 600;
-  color: #0f766e;
-  background: #ccfbf1;
+  color: var(--bio-teal-700);
+  background: var(--bio-teal-100);
   padding: 1px 7px;
   border-radius: 999px;
 }
@@ -347,13 +347,13 @@ onMounted(() => {
   font-size: 0.74rem;
   font-weight: 600;
   border-radius: 5px;
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   color: var(--text-secondary);
   border: 1px solid var(--border-color);
 }
 
 .mini-btn:hover {
-  background: #e2e8f0;
+  background: var(--border-color);
   color: var(--text-primary);
 }
 

@@ -339,11 +339,11 @@ watch(
   width: 248px;
   min-width: 248px;
   height: 100vh;
-  background: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
+  background: linear-gradient(180deg, var(--bg-sidebar) 0%, var(--bio-slate-800) 100%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  z-index: 100;
+  z-index: var(--z-dropdown);
 }
 
 .sidebar.collapsed {
@@ -359,7 +359,7 @@ watch(
 }
 
 .brand-text {
-  color: #f8fafc;
+  color: var(--bg-surface);
   font-size: 1.12rem;
   font-weight: 800;
   letter-spacing: -0.4px;
@@ -368,7 +368,7 @@ watch(
 .brand-sub {
   font-size: 0.72em;
   font-weight: 500;
-  color: #60a5fa;
+  color: var(--bio-blue-400);
   margin-left: 4px;
 }
 
@@ -408,7 +408,7 @@ watch(
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 1.2px;
-  color: #94a3b8;
+  color: var(--text-subtle);
   padding: 14px 12px 6px;
 }
 
@@ -426,24 +426,24 @@ watch(
   margin: 2px 0;
   border-radius: 8px;
   cursor: pointer;
-  color: #cbd5e1;
+  color: var(--border-strong);
   transition: background-color 0.16s, color 0.16s;
   white-space: nowrap;
 }
 
 .nav-item:hover {
   background: rgba(255, 255, 255, 0.08);
-  color: #f8fafc;
+  color: var(--bg-surface);
 }
 
 .nav-item.active {
   background: rgba(59, 130, 246, 0.22);
-  color: #93c5fd;
+  color: var(--bio-blue-300);
 }
 
 .nav-item:focus-visible,
 .toggle-btn:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--bio-blue-400);
   outline-offset: -2px;
 }
 
@@ -487,13 +487,13 @@ watch(
   padding: 8px;
   border-radius: 6px;
   cursor: pointer;
-  color: #94a3b8;
+  color: var(--text-subtle);
   transition: background-color 0.16s, color 0.16s;
 }
 
 .toggle-btn:hover {
   background: rgba(255, 255, 255, 0.08);
-  color: #f8fafc;
+  color: var(--bg-surface);
 }
 
 .collapsed .toggle-btn svg {

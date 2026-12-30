@@ -41,7 +41,7 @@ withDefaults(
 .op-overlay {
   position: fixed;
   inset: 0;
-  z-index: 9000;
+  z-index: var(--z-blocking);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -57,7 +57,7 @@ withDefaults(
   max-width: 460px;
   padding: 22px 26px;
   border-radius: 14px;
-  background: #ffffff;
+  background: var(--bg-card);
   box-shadow: 0 18px 48px rgba(15, 23, 42, 0.25);
 }
 
@@ -66,8 +66,8 @@ withDefaults(
   width: 26px;
   height: 26px;
   margin-top: 2px;
-  border: 3px solid #dbeafe;
-  border-top-color: #2563eb;
+  border: 3px solid var(--status-running-bg);
+  border-top-color: var(--accent-blue);
   border-radius: 50%;
   animation: bio-spin 0.8s linear infinite;
 }
@@ -82,14 +82,14 @@ withDefaults(
   margin: 0;
   font-size: 0.95rem;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .op-detail {
   margin: 0;
   font-size: 0.82rem;
   line-height: 1.55;
-  color: #475569;
+  color: var(--text-secondary);
 }
 
 .op-overlay-fade-enter-active,

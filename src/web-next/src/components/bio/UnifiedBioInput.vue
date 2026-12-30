@@ -427,7 +427,7 @@ defineExpose({
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid var(--border-color);
   padding-bottom: 10px;
   flex-wrap: wrap;
 }
@@ -452,8 +452,8 @@ defineExpose({
 }
 
 .drop-col.has-file {
-  border-color: #10b981;
-  background: #f0fdf4;
+  border-color: var(--accent-green);
+  background: var(--bio-green-50);
 }
 
 .drop-text {
@@ -466,14 +466,14 @@ defineExpose({
 .file-name-highlight {
   font-size: 14px;
   font-weight: 700;
-  color: #065f46;
+  color: var(--bio-emerald-800);
 }
 
 .file-path-hint,
 .selected-path-hint {
   font-size: 11px;
-  color: #047857;
-  background: #d1fae5;
+  color: var(--bio-emerald-700);
+  background: var(--bio-emerald-100);
   padding: 2px 8px;
   border-radius: 4px;
   max-width: 100%;
@@ -485,13 +485,13 @@ defineExpose({
 
 .main-tip {
   font-size: 13px;
-  color: #334155;
+  color: var(--bio-slate-700);
   font-weight: 500;
 }
 
 .sub-tip {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-subtle);
 }
 
 .paste-zone {
@@ -508,7 +508,7 @@ defineExpose({
 
 .paste-tip {
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .paste-actions {
@@ -519,14 +519,14 @@ defineExpose({
 
 .char-count {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-subtle);
   font-weight: 600;
 }
 
 .clear-btn {
   background: transparent;
   border: none;
-  color: #ef4444;
+  color: var(--accent-red);
   font-size: 11px;
   cursor: pointer;
   font-weight: 600;
@@ -546,12 +546,12 @@ defineExpose({
 .select-label {
   font-size: 12px;
   font-weight: 600;
-  color: #475569;
+  color: var(--text-secondary);
 }
 
 .zone-msg {
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
   text-align: center;
   padding: 8px 0;
 }
@@ -560,11 +560,11 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 8px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
+  background: var(--accent-blue-soft);
+  border: 1px solid var(--accent-blue-border);
   border-radius: 8px;
   padding: 10px 14px;
-  color: #1d4ed8;
+  color: var(--accent-blue-hover);
   font-size: 12px;
   font-weight: 600;
 }
@@ -572,8 +572,8 @@ defineExpose({
 .mini-spin {
   width: 14px;
   height: 14px;
-  border: 2px solid #93c5fd;
-  border-top-color: #1d4ed8;
+  border: 2px solid var(--bio-blue-300);
+  border-top-color: var(--accent-blue-hover);
   border-radius: 50%;
   animation: bio-spin 0.9s linear infinite;
 }
@@ -583,11 +583,11 @@ defineExpose({
   flex-wrap: wrap;
   gap: 14px;
   align-items: center;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   padding: 10px 14px;
   font-size: 12px;
-  color: #334155;
+  color: var(--bio-slate-700);
 }
 </style>

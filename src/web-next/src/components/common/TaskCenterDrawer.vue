@@ -197,14 +197,14 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
   border-radius: 6px;
   font-size: 11px;
   font-weight: 600;
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
-  color: #334155;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  color: var(--bio-slate-700);
   cursor: pointer;
 }
 .drawer-action-btn:hover:not(:disabled) {
-  border-color: #3b82f6;
-  color: #2563eb;
+  border-color: var(--bio-blue-500);
+  color: var(--accent-blue);
 }
 .drawer-action-btn:disabled {
   opacity: 0.45;
@@ -212,7 +212,7 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
 }
 .engine-filter-bar {
   padding: 10px 16px;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--border-light);
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -225,16 +225,16 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  background: #f1f5f9;
-  color: #475569;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
   border: 1px solid transparent;
   cursor: pointer;
 }
-.filter-chip:hover { background: #e2e8f0; }
+.filter-chip:hover { background: var(--border-color); }
 .filter-chip.active {
-  background: #eff6ff;
-  color: #1d4ed8;
-  border-color: #bfdbfe;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-hover);
+  border-color: var(--accent-blue-border);
 }
 .filter-count {
   background: rgba(15, 23, 42, 0.08);
@@ -257,10 +257,10 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
   gap: 10px;
 }
 .task-card {
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-color);
   border-radius: 10px;
   padding: 12px;
-  background: #ffffff;
+  background: var(--bg-card);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -281,26 +281,26 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 4px;
-  background: #f1f5f9;
-  color: #334155;
+  background: var(--bg-subtle);
+  color: var(--bio-slate-700);
 }
 .task-progress-num {
   font-size: 12px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  color: #334155;
+  color: var(--bio-slate-700);
 }
 .task-name {
   font-size: 13px;
   font-weight: 600;
-  color: #0f172a;
+  color: var(--text-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .task-stage {
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -309,19 +309,19 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
   width: 100%;
   height: 6px;
   border-radius: 999px;
-  background: #e2e8f0;
+  background: var(--border-color);
   overflow: hidden;
 }
 .progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: #2563eb;
+  background: var(--accent-blue);
   transition: width 0.2s ease;
 }
-.progress-fill.status-queued { background: #f59e0b; }
-.progress-fill.status-completed { background: #10b981; }
-.progress-fill.status-failed { background: #ef4444; }
-.progress-fill.status-cancelled { background: #94a3b8; }
+.progress-fill.status-queued { background: var(--tone-warning-accent); }
+.progress-fill.status-completed { background: var(--accent-green); }
+.progress-fill.status-failed { background: var(--accent-red); }
+.progress-fill.status-cancelled { background: var(--text-subtle); }
 .task-card-actions {
   display: flex;
   align-items: center;
@@ -334,22 +334,22 @@ async function handleCancel(item: GlobalTaskItem): Promise<void> {
   border-radius: 6px;
   font-size: 11px;
   font-weight: 600;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1d4ed8;
+  background: var(--accent-blue-soft);
+  border: 1px solid var(--accent-blue-border);
+  color: var(--accent-blue-hover);
   cursor: pointer;
 }
-.task-goto-btn:hover { background: #dbeafe; }
+.task-goto-btn:hover { background: var(--status-running-bg); }
 .task-cancel-btn {
   padding: 4px 10px;
   border-radius: 6px;
   font-size: 11px;
   font-weight: 600;
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #b91c1c;
+  background: var(--tone-error-bg);
+  border: 1px solid var(--tone-error-border);
+  color: var(--tone-error-fg);
   cursor: pointer;
 }
-.task-cancel-btn:hover:not(:disabled) { background: #fee2e2; }
+.task-cancel-btn:hover:not(:disabled) { background: var(--status-failed-bg); }
 .task-cancel-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>

@@ -144,25 +144,25 @@ function handleDrop(e: DragEvent) {
 
 <style scoped>
 .universal-upload-zone {
-  border: 2px dashed #cbd5e1;
+  border: 2px dashed var(--border-strong);
   border-radius: 12px;
   padding: 32px 20px;
   text-align: center;
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  background: #f8fafc;
+  background: var(--bg-surface);
   cursor: pointer;
   position: relative;
   overflow: hidden;
 }
 
 .universal-upload-zone:hover {
-  border-color: #2563eb;
-  background: #f0f7ff;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
 }
 
 .universal-upload-zone.is-dragging {
-  border-color: #2563eb;
-  background: #eff6ff;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
   transform: scale(1.02);
   box-shadow: 0 10px 25px -5px rgba(37, 99, 235, 0.1);
 }
@@ -186,7 +186,7 @@ function handleDrop(e: DragEvent) {
 
 .upload-text {
   font-size: 0.85rem;
-  color: #64748b;
+  color: var(--text-muted);
   font-weight: 600;
 }
 </style>

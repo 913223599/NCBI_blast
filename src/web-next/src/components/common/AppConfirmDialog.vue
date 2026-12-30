@@ -210,7 +210,7 @@ onUnmounted(() => {
   border-radius: var(--radius-sm);
   font-size: 0.875rem;
   color: var(--text-primary);
-  background: #ffffff;
+  background: var(--bg-card);
 }
 
 .dialog-prompt-input:focus {
@@ -235,22 +235,22 @@ onUnmounted(() => {
 }
 
 .btn-cancel {
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   color: var(--text-primary);
   border: 1px solid var(--border-color);
 }
 
 .btn-cancel:hover {
-  background: #e2e8f0;
+  background: var(--border-color);
 }
 
 .btn-confirm {
   background: var(--accent-blue);
-  color: #ffffff;
+  color: var(--bio-white);
 }
 
 .btn-confirm:hover {
-  background: #2563eb;
+  background: var(--accent-blue);
 }
 
 .btn-confirm.danger {
@@ -258,6 +258,6 @@ onUnmounted(() => {
 }
 
 .btn-confirm.danger:hover {
-  background: #dc2626;
+  background: var(--bio-red-600);
 }
 </style>

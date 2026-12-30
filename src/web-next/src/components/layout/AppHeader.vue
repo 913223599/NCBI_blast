@@ -449,7 +449,7 @@ onUnmounted(() => {
 }
 
 .crumb-home:hover {
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   color: var(--accent-blue);
 }
 
@@ -487,21 +487,21 @@ onUnmounted(() => {
   gap: 6px;
   padding: 3px 8px;
   border-radius: 999px;
-  background: var(--bg-subtle, #f1f5f9);
-  border: 1px solid var(--border-color, #e2e8f0);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
   font-size: 12px;
 }
 
 .header-auth-name {
   font-weight: 600;
-  color: var(--text-primary, #0f172a);
+  color: var(--text-primary);
 }
 
 .header-auth-role {
   padding: 1px 6px;
   border-radius: 999px;
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: var(--status-running-bg);
+  color: var(--accent-blue-hover);
   font-size: 11px;
   font-weight: 600;
 }
@@ -509,7 +509,7 @@ onUnmounted(() => {
 .header-auth-logout {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
@@ -517,7 +517,7 @@ onUnmounted(() => {
 }
 
 .header-auth-logout:hover {
-  color: #b91c1c;
+  color: var(--tone-error-fg);
 }
 
 .header-search-btn {
@@ -528,14 +528,14 @@ onUnmounted(() => {
   border-radius: var(--radius-sm);
   font-size: 0.78rem;
   color: var(--text-secondary);
-  background: #f8fafc;
+  background: var(--bg-surface);
   border: 1px solid var(--border-color);
   transition: background-color 0.15s, border-color 0.15s, color 0.15s;
 }
 
 .header-search-btn:hover {
-  background: #f1f5f9;
-  border-color: #cbd5e1;
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
   color: var(--text-primary);
 }
 
@@ -543,7 +543,7 @@ onUnmounted(() => {
   font-size: 0.68rem;
   font-weight: 600;
   color: var(--text-muted);
-  background: #ffffff;
+  background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: 4px;
   padding: 1px 5px;
@@ -557,38 +557,38 @@ onUnmounted(() => {
   border-radius: 999px;
   font-size: 0.78rem;
   font-weight: 600;
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   color: var(--text-secondary);
   border: 1px solid var(--border-color);
   transition: background-color 0.15s, border-color 0.15s;
 }
 
 .header-pill:hover {
-  background: #e2e8f0;
+  background: var(--border-color);
 }
 
 .metrics-pill {
   font-variant-numeric: tabular-nums;
-  background: #f8fafc;
-  color: #334155;
+  background: var(--bg-surface);
+  color: var(--bio-slate-700);
 }
 
 .metrics-pill.metrics-busy {
-  background: #fffbeb;
-  color: #b45309;
-  border-color: #fde68a;
+  background: var(--tone-warning-bg);
+  color: var(--bio-amber-700);
+  border-color: var(--tone-warning-border);
 }
 
 .metrics-pill.metrics-high {
-  background: #fef2f2;
-  color: #b91c1c;
-  border-color: #fecaca;
+  background: var(--tone-error-bg);
+  color: var(--tone-error-fg);
+  border-color: var(--tone-error-border);
 }
 
 .pill-running {
-  background: #eff6ff;
-  color: #1d4ed8;
-  border-color: #bfdbfe;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-hover);
+  border-color: var(--accent-blue-border);
 }
 
 .task-count-badge {
@@ -599,8 +599,8 @@ onUnmounted(() => {
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  color: var(--bio-white);
   font-size: 0.7rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -614,19 +614,19 @@ onUnmounted(() => {
 }
 
 .dot-pulse {
-  background: #2563eb;
+  background: var(--accent-blue);
 }
 
 .status-online .status-dot {
-  background: #10b981;
+  background: var(--accent-green);
 }
 
 .status-offline .status-dot {
-  background: #ef4444;
+  background: var(--accent-red);
 }
 
 .status-checking .status-dot {
-  background: #f59e0b;
+  background: var(--tone-warning-accent);
 }
 
 .header-icon-btn {
@@ -646,7 +646,7 @@ onUnmounted(() => {
 }
 
 .header-icon-btn:hover {
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   color: var(--text-primary);
   border-color: var(--border-color);
 }

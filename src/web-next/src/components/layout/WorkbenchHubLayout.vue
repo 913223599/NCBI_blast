@@ -97,13 +97,13 @@ const emit = defineEmits<{
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #f8fafc;
+  background: var(--bg-surface);
 }
 
 .hub-header {
   padding: 12px 24px;
-  background: #ffffff;
-  border-bottom: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border-color);
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -113,7 +113,7 @@ const emit = defineEmits<{
 .hub-header.compact {
   padding: 5px 14px;
   min-height: 38px;
-  background: #f8fafc;
+  background: var(--bg-surface);
 }
 
 .compact-left {
@@ -126,7 +126,7 @@ const emit = defineEmits<{
 .compact-tool-title {
   font-size: 13px;
   font-weight: 600;
-  color: #1e293b;
+  color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -135,13 +135,13 @@ const emit = defineEmits<{
 .header-content h1 {
   margin: 0;
   font-size: 18px;
-  color: #1e293b;
+  color: var(--text-primary);
   letter-spacing: -0.4px;
 }
 
 .header-content p {
   margin: 2px 0 0;
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 12px;
 }
 
@@ -156,32 +156,32 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   gap: 6px;
-  background: #f1f5f9;
+  background: var(--bg-subtle);
   padding: 4px 10px;
   border-radius: 6px;
   font-size: 12px;
 }
 
 .stat-badge .label {
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .accent-blue .stat-badge .value {
-  color: #2563eb;
+  color: var(--accent-blue);
   font-weight: 700;
 }
 
 .accent-teal .stat-badge .value {
-  color: #0f766e;
+  color: var(--bio-teal-700);
   font-weight: 700;
 }
 
 .back-btn {
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
   padding: 5px 12px;
   border-radius: 6px;
-  color: #334155;
+  color: var(--bio-slate-700);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -190,8 +190,8 @@ const emit = defineEmits<{
 }
 
 .back-btn:hover {
-  background: #e2e8f0;
-  color: #0f172a;
+  background: var(--border-color);
+  color: var(--text-strong);
 }
 
 .hub-content {

@@ -114,7 +114,7 @@ async function copyNotificationError(notif: NotificationItem): Promise<void> {
   border: none;
   background: transparent;
   overflow: visible;
-  z-index: 9999;
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -129,7 +129,7 @@ async function copyNotificationError(notif: NotificationItem): Promise<void> {
   gap: 10px;
   padding: 11px 14px;
   border-radius: 8px;
-  color: #fff;
+  color: var(--bio-white);
   font-size: 0.875rem;
   font-weight: 500;
   max-width: 380px;
@@ -152,7 +152,7 @@ async function copyNotificationError(notif: NotificationItem): Promise<void> {
 .notif-copy-btn {
   border: 1px solid rgba(255, 255, 255, 0.45);
   background: rgba(255, 255, 255, 0.16);
-  color: #fff;
+  color: var(--bio-white);
   border-radius: 5px;
   font-size: 0.72rem;
   font-weight: 600;
@@ -178,7 +178,7 @@ async function copyNotificationError(notif: NotificationItem): Promise<void> {
 
 .notif-close-btn:hover {
   background: rgba(255, 255, 255, 0.2);
-  color: #fff;
+  color: var(--bio-white);
 }
 
 .notification.info { background: rgba(59, 130, 246, 0.94); }
