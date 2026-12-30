@@ -115,3 +115,14 @@
   - `src/analysis/detection_report/knowledge_contract.py`：`text_errors()` 新增拦截内部返工/自贬措辞（`重新送样`、`重新反应`、`重测质控`、`测序失败`、`已测序N次`）；`quality_warnings()` 新增口语化表达静态告警。
 - **验证**：后端 `ruff` + `pyright`（0 errors）+ 检测报告及网关离线单测（35 passed）；历史旧口语文本与最新上下文脱敏均完成离线核验。
 
+## 9. v2.7.185：检测报告页脚空行清理、附录分页、审核人居中与物流/样本状态迁移
+
+- **背景**：导出的 Word/HTML 检测报告存在三项版式缺陷（页脚模板残留历史空段落致权限文案与报告编号间多出一行空白、附录 A 紧接正文末节未新起一页、正文末审核人与报告状态左对齐紧贴声明段落），同时原项目中的物流信息、样本状态（收样状态）与报告日期填写项未迁移至前端元信息表单。
+- **改动**：
+  - **页脚去空行紧凑居中**：清理 `src/resources/detection_report/report_template.docx` 中 `word/footer1.xml` 的残留空 `<w:p>`；`src/analysis/detection_report/docx_renderer.py` 的 `_rewrite_footer()` 自动过滤非页码空白段落，并统一对版权文案段与报告编号页码段设置居中对齐、0 段后距及宋体 9pt；`src/analysis/detection_report/html_renderer.py` 将 `.report-footer p` 调整为 `margin:0`。
+  - **附录强制另起新页**：`src/analysis/detection_report/content_tree.py` 将 `附录A 比对结果明细` 的角色调整为 `h1break`（Word 自动写入 `<w:pageBreakBefore/>`），`html_renderer.py` 为 `.h1break` 补充屏幕预览虚线分页与 `@media print` 下的 `break-before:page;page-break-before:always`。
+  - **正文末审核人与报告状态空一行后同行居中**：`content_tree.py` 将声明末「审核人 / 报告状态」行改为 `role="end"`；`docx_renderer.py` 为 `end` 角色补齐段前距 `320 twips`（空一行）与 10.5pt 五号宋体居中样式；`html_renderer.py` 补齐 `.end` 居中及顶部留白样式。
+  - **物流信息、样本状态与报告日期完整迁移**：`StepImportAndMeta.vue` 补齐 `logistics`（物流信息）、`received`（样本状态 / 收样状态）与 `report_date`（报告日期）表单控件，并在 `detectionReport.css` 中将 `.dr-grid-3` 升级为 `repeat(3, minmax(0, 1fr))` 配合 `.dr-field-span-2` 及窄屏单列降级防溢出；`project_store.py` 补齐 `report_date` 日期校验、`logistics`/`received` 长度校验、历史项目缺键自愈与非空透传至 AI 上下文；`content_tree.py` 对物流与收样状态先去空白再渲染。
+- **验证**：后端 `ruff` + `pyright`（0 errors）+ 4 份检测报告离线单测与仓库卫生检查（51 passed）；前端 `vitest`（`detectionReportPipeline.test.ts` + `bioUiLibrary.test.ts` + `phase3UiAndA11y.test.ts`）+ `eslint`（0 errors）+ `vue-tsc -b && vite build` 通过。
+
+

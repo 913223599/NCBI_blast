@@ -914,4 +914,39 @@ describe('Automation Pipelines & Detection Report Integration', () => {
     expect(groupWrap.emitted('remove-manual-group')?.[0]).toEqual(['2202'])
     groupWrap.unmount()
   })
+
+  it('supports editing logistics, sample condition (received), and report date in StepImportAndMeta', async () => {
+    const snap = makeSnapshot()
+    const wrapper = mount(StepImportAndMeta, {
+      props: {
+        snapshot: snap,
+        categories: ['淡水水产', '海水水产', '特种养殖'],
+        hosts: [{ name: '鳜鱼', group: '鱼类', categories: ['淡水水产'], aliases: ['鳜鱼'] }],
+        busy: false,
+        pendingFile: null,
+        sheetChoices: [],
+      },
+    })
+
+    const logisticsInput = wrapper.find('#dr-meta-logistics')
+    const receivedInput = wrapper.find('#dr-meta-received')
+    const reportDateInput = wrapper.find('#dr-meta-report-date')
+    expect(logisticsInput.exists()).toBe(true)
+    expect(receivedInput.exists()).toBe(true)
+    expect(reportDateInput.exists()).toBe(true)
+
+    await logisticsInput.setValue('顺丰冷链 SF998877')
+    await receivedInput.setValue('冰袋完好，包装无渗漏')
+    await reportDateInput.setValue('2026-12-30')
+    await wrapper.find('[data-testid="save-meta-btn"]').trigger('click')
+
+    const emitted = wrapper.emitted('save-meta')
+    expect(emitted).toBeTruthy()
+    expect(emitted?.[0]?.[0]).toMatchObject({
+      logistics: '顺丰冷链 SF998877',
+      received: '冰袋完好，包装无渗漏',
+      report_date: '2026-12-30',
+    })
+    wrapper.unmount()
+  })
 })

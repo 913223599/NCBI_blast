@@ -699,3 +699,109 @@ def test_prompt_formal_register_context_sanitization_and_colloquial_warnings() -
     assert any("口语" in w and "建议优先核查" in w for w in warns)
 
 
+def test_report_layout_footer_appendix_pagebreak_reviewer_and_logistics(tmp_path) -> None:
+    from lxml import etree as E
+
+    from src.analysis.detection_report import content_tree as CT
+    from src.analysis.detection_report import docx_renderer as DR
+    from src.analysis.detection_report import html_renderer as HR
+    from src.analysis.detection_report import project_store as PS
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    p = _complete_project()
+    p["meta"].update(
+        report_date="2026-12-30",
+        logistics="顺丰冷链 SF123456",
+        received="冰袋冷链完好，包装无破损",
+        reviewer="张工",
+    )
+    PS.validate_project(p, storage_root=tmp_path)
+
+    # 非法报告日期与超长物流/样本状态校验
+    bad_date = PS.ProjectStore(tmp_path).copy_project(p)
+    bad_date["meta"]["report_date"] = "2026/99/99"
+    with pytest.raises(ValueError, match="日期"):
+        PS.validate_project(bad_date, storage_root=tmp_path)
+
+    bad_logistics = PS.ProjectStore(tmp_path).copy_project(p)
+    bad_logistics["meta"]["logistics"] = "x" * 501
+    with pytest.raises(ValueError, match="物流"):
+        PS.validate_project(bad_logistics, storage_root=tmp_path)
+
+    stats = PS.compute_stats(p)
+    blocks = CT.build(p, final=True, stats_data=stats)
+
+    # 1. 附录 A 起始强制分页（h1break），后续附录维持 h1
+    app_a = next(b for b in blocks if b.get("kind") == "p" and str(b.get("text", "")).startswith("附录A"))
+    app_b = next(b for b in blocks if b.get("kind") == "p" and str(b.get("text", "")).startswith("附录B"))
+    assert app_a["role"] == "h1break"
+    assert app_b["role"] == "h1"
+
+    # 2. 正文末审核人与报告状态：同行且 role="end"（空一行后居中）
+    end_block = next(b for b in blocks if b.get("kind") == "p" and "审核人：张工" in str(b.get("text", "")))
+    assert end_block["role"] == "end"
+    assert end_block.get("readonly") is True
+    assert "\n" not in str(end_block["text"])
+    assert "报告状态：审核确认稿" in str(end_block["text"])
+
+    # 3. 物流信息与样本状态写入正文与 AI 提示词
+    logistics_block = next(b for b in blocks if b.get("kind") == "p" and "物流信息：顺丰冷链 SF123456" in str(b.get("text", "")))
+    assert "收样状态：冰袋冷链完好，包装无破损。" in str(logistics_block["text"])
+    prompt = PS.build_ai_prompt(p)
+    assert "顺丰冷链 SF123456" in prompt
+    assert "冰袋冷链完好，包装无破损" in prompt
+
+    # 纯空格不应输出空物流句
+    blank_p = PS.ProjectStore(tmp_path).copy_project(p)
+    blank_p["meta"]["logistics"] = "   "
+    blank_p["meta"]["received"] = "   "
+    blank_blocks = CT.build(blank_p, final=True, stats_data=PS.compute_stats(blank_p))
+    assert not any("物流信息：" in str(b.get("text", "")) or "收样状态：" in str(b.get("text", "")) for b in blank_blocks)
+
+    # 4. Word 导出校验：页脚无多余空段落、附录 A 带 pageBreakBefore、正文末审核人段前距空一行且居中
+    cfg = {"org_header": "测试实验室", "footer_copyright": "未经许可，部分复制本报告内容无效。"}
+    docx_bytes = DR.make_docx(p, final=True, stats_data=stats, config=cfg, storage_root=tmp_path)
+    with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+        footer_tree = E.fromstring(zf.read("word/footer1.xml"))
+        footer_paras = footer_tree.findall("w:p", ns)
+        assert len(footer_paras) == 2
+        assert "".join(footer_paras[0].itertext()).strip() == "未经许可，部分复制本报告内容无效。"
+        assert "RPT-2026-001" in "".join(footer_paras[1].itertext())
+        for fp in footer_paras:
+            jc = fp.find("w:pPr/w:jc", ns)
+            assert jc is not None and jc.get(f"{{{ns['w']}}}val") == "center"
+            sp = fp.find("w:pPr/w:spacing", ns)
+            assert sp is not None and sp.get(f"{{{ns['w']}}}after") == "0"
+
+        doc_tree = E.fromstring(zf.read("word/document.xml"))
+        doc_paras = doc_tree.findall("w:body/w:p", ns)
+        app_a_p = next(x for x in doc_paras if "".join(x.itertext()).startswith("附录A"))
+        assert app_a_p.find("w:pPr/w:pageBreakBefore", ns) is not None
+
+        reviewer_p = next(x for x in doc_paras if "审核人：张工" in "".join(x.itertext()))
+        assert reviewer_p.find(".//w:br", ns) is None
+        rev_jc = reviewer_p.find("w:pPr/w:jc", ns)
+        assert rev_jc is not None and rev_jc.get(f"{{{ns['w']}}}val") == "center"
+        rev_sp = reviewer_p.find("w:pPr/w:spacing", ns)
+        assert rev_sp is not None and int(rev_sp.get(f"{{{ns['w']}}}before") or "0") >= 280
+        rev_sz = reviewer_p.find("w:r/w:rPr/w:sz", ns)
+        assert rev_sz is not None and rev_sz.get(f"{{{ns['w']}}}val") == "21"
+
+    # 版权文案为空时页脚仅保留 1 个段落
+    docx_no_copy = DR.make_docx(p, final=True, stats_data=stats, config={"org_header": "", "footer_copyright": ""}, storage_root=tmp_path)
+    with zipfile.ZipFile(io.BytesIO(docx_no_copy), "r") as zf:
+        footer_paras_empty = E.fromstring(zf.read("word/footer1.xml")).findall("w:p", ns)
+        assert len(footer_paras_empty) == 1
+        assert "RPT-2026-001" in "".join(footer_paras_empty[0].itertext())
+
+    # 5. HTML 渲染校验：页脚紧凑无空距、附录分页样式、审核人同行居中且顶部留空行
+    html_doc = HR.render_report_html(p, final=True, editing=False, stats_data=stats, config=cfg, storage_root=tmp_path)
+    assert '<h2 class="h1break">附录A 比对结果明细</h2>' in html_doc
+    assert "break-before:page" in html_doc
+    assert '<p class="end">审核人：张工    报告状态：审核确认稿</p>' in html_doc
+    assert ".end{text-align:center" in html_doc
+    assert ".report-footer p{margin:0}" in html_doc
+    assert "物流信息：顺丰冷链 SF123456；收样状态：冰袋冷链完好，包装无破损。" in html_doc
+
+
+

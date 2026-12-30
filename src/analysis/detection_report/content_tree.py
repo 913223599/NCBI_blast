@@ -280,7 +280,7 @@ def _append_appendices(
     def table(head: List[str], data: List[List[str]], widths: List[int], nums: Sequence[int] = ()) -> None:
         blocks.append({"kind": "table", "head": head, "rows": data, "widths": widths, "numeric_columns": list(nums)})
 
-    para("附录A 比对结果明细", "h1")
+    para("附录A 比对结果明细", "h1break")
     para("菌名采用当前核对名称；候选分布、E值和访问号保留原文件内容，相似度统一以百分数显示；未提供的值以“—”表示。")
     for label, records in (("样本记录", rows), ("质控记录", controls)):
         if not records:
@@ -473,7 +473,9 @@ def build(
     )
     para("统计单位为序列记录和样本组，不代表动物个体数或生物学重复数。")
     logistics = "；".join(
-        f"{label}：{meta[key]}" for label, key in (("物流信息", "logistics"), ("收样状态", "received")) if meta.get(key)
+        f"{label}：{str(meta.get(key) or '').strip()}"
+        for label, key in (("物流信息", "logistics"), ("收样状态", "received"))
+        if str(meta.get(key) or "").strip()
     )
     if logistics:
         para(logistics + "。", "info")
@@ -530,7 +532,7 @@ def build(
     sec_label = "五" if show_knowledge else "四"
     para(f"{sec_label} 声明与审核信息", "h1")
     para("本报告为送检序列的比对及人工分类结果，不能单独用于疾病确诊或处理效果评价。", keep_next=True)
-    para(f"审核人：{meta.get('reviewer') or '待填写'}    报告状态：{state_text}", "info", readonly=True)
+    para(f"审核人：{meta.get('reviewer') or '待填写'}    报告状态：{state_text}", "end", readonly=True)
 
     _append_appendices(blocks, project, rows, controls, sp_map, show_knowledge, valid_knowledge, final)
     return blocks

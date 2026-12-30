@@ -17,9 +17,10 @@ _BASE_CSS = (
     "article{box-sizing:border-box;max-width:850px;margin:24px auto;padding:56px 72px;background:#fff;box-shadow:0 2px 16px rgba(15,23,42,.06)}"
     "h1{text-align:center;font:700 26px/1.4 'SimHei','Heiti SC','Noto Sans CJK SC',sans-serif;margin:0 0 18px}"
     "h2{font:700 19px/1.4 'SimHei','Heiti SC','Noto Sans CJK SC',sans-serif;margin:24px 0 12px;break-after:avoid}"
+    "h2.h1break{margin-top:36px;padding-top:24px;border-top:2px dashed #cbd5e1}"
     "h3{font:700 16px/1.4 'SimHei','Heiti SC','Noto Sans CJK SC',sans-serif;margin:18px 0 10px;break-after:avoid}"
-    ".numeric{text-align:center}.meta{text-align:center;font-size:13px}.reference{font-size:13px;overflow-wrap:anywhere;white-space:pre-line;text-indent:0}"
-    "p{margin:0 0 8px}p.body{text-indent:2em;text-align:left}p.info,p.meta{text-indent:0}p.info{font-size:13px}"
+    ".numeric{text-align:center}.meta{text-align:center;font-size:13px}.end{text-align:center;font-size:13px;text-indent:0;margin:24px 0 8px}.reference{font-size:13px;overflow-wrap:anywhere;white-space:pre-line;text-indent:0}"
+    "p{margin:0 0 8px}p.body{text-indent:2em;text-align:left}p.info,p.meta,p.end{text-indent:0}p.info{font-size:13px}"
     "table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:13px;line-height:1.4;margin:12px 0 16px}"
     "th,td{border:1px solid #d9d9d9;padding:7px 8px;vertical-align:middle;overflow-wrap:anywhere;white-space:pre-line}"
     "th{background:#d9e2f3;text-align:center}"
@@ -28,9 +29,9 @@ _BASE_CSS = (
     "figcaption{font-size:13px;line-height:1.5;margin:8px 0 14px;overflow-wrap:anywhere}"
     ".figure-pair{display:flex;justify-content:center;align-items:flex-start;gap:18px;break-inside:avoid}.figure-pair figure{flex:0 1 calc(50% - 9px);min-width:0}"
     ".report-identity{text-align:center;font-size:13px;color:#475569;margin:0 0 22px;padding-bottom:8px;border-bottom:1px solid #e2e8f0}"
-    ".report-footer{font-size:12px;line-height:1.5;margin-top:26px;padding-top:10px;border-top:1px solid #e2e8f0;text-align:center;color:#475569}"
-    ".report-footer p{margin:0 0 4px}"
-    "@media print{body{background:#fff}article{margin:0;max-width:none;padding:0;box-shadow:none}thead{display:table-header-group}tr{break-inside:avoid}}"
+    ".report-footer{font-size:12px;line-height:1.5;margin-top:26px;padding-top:10px;border-top:1px solid #e2e8f0;text-align:center;color:#475569;break-inside:avoid}"
+    ".report-footer p{margin:0}"
+    "@media print{body{background:#fff}article{margin:0;max-width:none;padding:0;box-shadow:none}.h1break{break-before:page;page-break-before:always;margin-top:0;padding-top:0;border-top:none}thead{display:table-header-group}tr{break-inside:avoid}}"
 )
 
 _EDIT_CSS = (

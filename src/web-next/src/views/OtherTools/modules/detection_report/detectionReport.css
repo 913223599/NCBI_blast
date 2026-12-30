@@ -254,8 +254,22 @@
 
 .dr-root .dr-grid-3 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px 16px;
+}
+
+.dr-root .dr-field-span-2 {
+  grid-column: span 2;
+}
+
+@media (max-width: 820px) {
+  .dr-root .dr-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dr-root .dr-field-span-2 {
+    grid-column: auto;
+  }
 }
 
 .dr-root .dr-field,

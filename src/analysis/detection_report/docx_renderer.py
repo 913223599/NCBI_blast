@@ -47,6 +47,9 @@ def _build_pnode(E: Any, text: str, role: str = "body", size: Optional[int] = No
     if role in ("body", "meta", "reference", "info"):
         sp_attrs[_q("before")] = "0"
         sp_attrs[_q("after")] = "100"
+    elif role == "end":
+        sp_attrs[_q("before")] = "320"
+        sp_attrs[_q("after")] = "100"
     elif role == "title":
         sp_attrs[_q("before")] = "120"
         sp_attrs[_q("after")] = "160"
@@ -76,7 +79,7 @@ def _build_pnode(E: Any, text: str, role: str = "body", size: Optional[int] = No
     elif role.startswith("sub"):
         E.SubElement(rpr, _q("b"))
         size = size or 24
-    elif role in ("info", "meta"):
+    elif role in ("info", "meta", "end"):
         size = size or 21
     elif role == "body":
         size = size or 24
@@ -192,6 +195,26 @@ def _build_figure_nodes(
     return node, cap
 
 
+def _set_compact_footer_ppr(E: Any, para: Any) -> Any:
+    props = para.find("w:pPr", _NS)
+    if props is None:
+        props = E.Element(_q("pPr"))
+        para.insert(0, props)
+    for tag in ("tabs", "ind", "spacing"):
+        for child in props.findall(f"w:{tag}", _NS):
+            props.remove(child)
+    jc = props.find("w:jc", _NS)
+    if jc is None:
+        jc = E.SubElement(props, _q("jc"))
+    jc.set(_q("val"), "center")
+    E.SubElement(
+        props,
+        _q("spacing"),
+        {_q("before"): "0", _q("after"): "0", _q("line"): "240", _q("lineRule"): "auto"},
+    )
+    return props
+
+
 def _rewrite_footer(E: Any, payload: bytes, rpt_num: str, copyright_text: str) -> bytes:
     raw = payload.decode("utf-8").replace("{{FOOTER_COPYRIGHT}}", copyright_text)
     footer = E.fromstring(raw.encode("utf-8"))
@@ -199,25 +222,31 @@ def _rewrite_footer(E: Any, payload: bytes, rpt_num: str, copyright_text: str) -
         (n for n in footer.findall("w:p", _NS) if any("PAGE" in (f.text or "") for f in n.findall(".//w:instrText", _NS))),
         None,
     )
+    # 清理模板中残留或版权文案为空导致的空白段落，避免权限文案与报告编号间出现空行
+    for para in list(footer.findall("w:p", _NS)):
+        if para is page_para:
+            continue
+        if not "".join(para.itertext()).strip():
+            footer.remove(para)
+        else:
+            _set_compact_footer_ppr(E, para)
+
     if page_para is not None:
         for child in list(page_para):
             if child.tag != _q("pPr"):
                 page_para.remove(child)
-        props = page_para.find("w:pPr", _NS)
-        if props is None:
-            props = E.SubElement(page_para, _q("pPr"))
-        for tag in ("tabs", "ind"):
-            for child in props.findall(f"w:{tag}", _NS):
-                props.remove(child)
-        jc = props.find("w:jc", _NS)
-        if jc is None:
-            jc = E.SubElement(props, _q("jc"))
-        jc.set(_q("val"), "center")
+        _set_compact_footer_ppr(E, page_para)
 
         def add_text(txt: str) -> None:
             run = E.SubElement(page_para, _q("r"))
             rpr = E.SubElement(run, _q("rPr"))
+            E.SubElement(
+                rpr,
+                _q("rFonts"),
+                {_q("ascii"): "宋体", _q("hAnsi"): "宋体", _q("eastAsia"): "宋体", _q("cs"): "宋体"},
+            )
             E.SubElement(rpr, _q("sz"), {_q("val"): "18"})
+            E.SubElement(rpr, _q("szCs"), {_q("val"): "18"})
             t = E.SubElement(run, _q("t"))
             t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             t.text = txt

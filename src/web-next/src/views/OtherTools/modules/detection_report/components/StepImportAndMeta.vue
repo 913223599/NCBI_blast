@@ -25,16 +25,26 @@ const emit = defineEmits<{
   (e: 'save-meta', meta: ReportMeta): void
 }>()
 
+function buildMetaDraft(meta?: ReportMeta | null): ReportMeta | null {
+  if (!meta) return null
+  return {
+    ...meta,
+    report_date: meta.report_date ?? '',
+    collection_date: meta.collection_date ?? '',
+    received_date: meta.received_date ?? '',
+    logistics: meta.logistics ?? '',
+    received: meta.received ?? '',
+  }
+}
+
 const tableInputRef = ref<HTMLInputElement | null>(null)
 const annInputRef = ref<HTMLInputElement | null>(null)
-const metaDraft = ref<ReportMeta | null>(
-  props.snapshot.project ? { ...props.snapshot.project.meta } : null
-)
+const metaDraft = ref<ReportMeta | null>(buildMetaDraft(props.snapshot.project?.meta))
 
 watch(
   () => [props.snapshot.project?.project_id, props.snapshot.project?.modified] as const,
   () => {
-    metaDraft.value = props.snapshot.project ? { ...props.snapshot.project.meta } : null
+    metaDraft.value = buildMetaDraft(props.snapshot.project?.meta)
   }
 )
 
@@ -203,7 +213,7 @@ const liveCategory = computed(() => {
       <div class="dr-section-head">
         <div>
           <h4 id="dr-meta-heading">2. 报告元信息与宿主设置</h4>
-          <p class="dr-section-sub">填写宿主物种与审核信息，签发正式确认稿前必须填写审核人。</p>
+          <p class="dr-section-sub">填写宿主物种、送检物流、样本状态与审核信息，签发正式确认稿前必须填写审核人。</p>
         </div>
         <button type="button" class="dr-btn primary" :disabled="busy" data-testid="save-meta-btn" @click="saveMeta">保存</button>
       </div>
@@ -234,41 +244,46 @@ const liveCategory = computed(() => {
       </BioAlertBanner>
 
       <div class="dr-grid-3">
-        <div class="dr-field" style="grid-column: span 2">
+        <div class="dr-field dr-field-span-2">
           <label for="dr-meta-title">报告标题</label>
-          <input id="dr-meta-title" v-model="metaDraft.title" type="text" class="dr-input" />
+          <input id="dr-meta-title" v-model="metaDraft.title" name="title" type="text" class="dr-input" />
         </div>
         <div class="dr-field">
           <label for="dr-meta-number">报告编号（留空自动生成）</label>
-          <input id="dr-meta-number" v-model="metaDraft.report_number" type="text" class="dr-input" />
+          <input
+            id="dr-meta-number"
+            v-model="metaDraft.report_number"
+            name="report_number"
+            type="text"
+            class="dr-input"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          />
         </div>
         <div class="dr-field">
           <label for="dr-meta-species">检测对象（宿主物种）</label>
-          <input id="dr-meta-species" v-model="metaDraft.species" type="text" class="dr-input" placeholder="如：鳜鱼、牛蛙、中华鳖" />
+          <input id="dr-meta-species" v-model="metaDraft.species" name="species" type="text" class="dr-input" placeholder="如：鳜鱼、牛蛙、中华鳖" />
         </div>
         <div class="dr-field">
           <label for="dr-meta-category">养殖类别</label>
-          <select id="dr-meta-category" v-model="metaDraft.animal_category" class="dr-input" data-testid="meta-category-select">
+          <select id="dr-meta-category" v-model="metaDraft.animal_category" name="animal_category" class="dr-input" data-testid="meta-category-select">
             <option value="">自动识别（当前：{{ liveCategory.label }}）</option>
             <option v-for="cat in categories" :key="cat" :value="cat">{{ cat }}</option>
           </select>
         </div>
         <div class="dr-field">
           <label for="dr-meta-client">委托方</label>
-          <input id="dr-meta-client" v-model="metaDraft.client" type="text" class="dr-input" />
-        </div>
-        <div class="dr-field">
-          <label for="dr-meta-reviewer">审核人（签发确认稿必填）</label>
-          <input id="dr-meta-reviewer" v-model="metaDraft.reviewer" type="text" class="dr-input" placeholder="请填写审核人姓名" />
+          <input id="dr-meta-client" v-model="metaDraft.client" name="client" type="text" class="dr-input" />
         </div>
         <div class="dr-field">
           <label for="dr-meta-cdate">采样日期</label>
-          <input id="dr-meta-cdate" v-model="metaDraft.collection_date" type="date" class="dr-input" />
+          <input id="dr-meta-cdate" v-model="metaDraft.collection_date" name="collection_date" type="date" class="dr-input" />
         </div>
         <div class="dr-field">
           <label for="dr-meta-rdate">收样日期</label>
           <div class="dr-inline-copy">
-            <input id="dr-meta-rdate" v-model="metaDraft.received_date" type="date" class="dr-input" />
+            <input id="dr-meta-rdate" v-model="metaDraft.received_date" name="received_date" type="date" class="dr-input" />
             <CopyAboveButton
               label="同采样"
               title="复制采样日期到收样日期"
@@ -278,12 +293,44 @@ const liveCategory = computed(() => {
           </div>
         </div>
         <div class="dr-field">
-          <label for="dr-meta-method">检测方法</label>
-          <input id="dr-meta-method" v-model="metaDraft.method" type="text" class="dr-input" />
+          <label for="dr-meta-report-date">报告日期</label>
+          <input id="dr-meta-report-date" v-model="metaDraft.report_date" name="report_date" type="date" class="dr-input" />
         </div>
-        <div class="dr-field" style="grid-column: span 2">
+        <div class="dr-field">
+          <label for="dr-meta-logistics">物流信息</label>
+          <input
+            id="dr-meta-logistics"
+            v-model="metaDraft.logistics"
+            name="logistics"
+            type="text"
+            maxlength="500"
+            class="dr-input"
+            placeholder="如：顺丰冷链、快递单号、现场送样"
+          />
+        </div>
+        <div class="dr-field">
+          <label for="dr-meta-received">样本状态（收样状态）</label>
+          <input
+            id="dr-meta-received"
+            v-model="metaDraft.received"
+            name="received"
+            type="text"
+            maxlength="500"
+            class="dr-input"
+            placeholder="如：冰袋冷链完好、包装无破损、活体送检"
+          />
+        </div>
+        <div class="dr-field">
+          <label for="dr-meta-reviewer">审核人（签发确认稿必填）</label>
+          <input id="dr-meta-reviewer" v-model="metaDraft.reviewer" name="reviewer" type="text" class="dr-input" placeholder="请填写审核人姓名" />
+        </div>
+        <div class="dr-field">
+          <label for="dr-meta-method">检测方法</label>
+          <input id="dr-meta-method" v-model="metaDraft.method" name="method" type="text" class="dr-input" />
+        </div>
+        <div class="dr-field dr-field-span-2">
           <label for="dr-meta-db">比对数据库</label>
-          <input id="dr-meta-db" v-model="metaDraft.database" type="text" class="dr-input" />
+          <input id="dr-meta-db" v-model="metaDraft.database" name="database" type="text" class="dr-input" />
         </div>
       </div>
     </section>

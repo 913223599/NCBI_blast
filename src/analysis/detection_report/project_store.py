@@ -292,6 +292,12 @@ def build_ai_prompt(project: Dict[str, Any]) -> str:
     }
     if no_growth_samples:
         ctx["未见菌落生长样本"] = no_growth_samples
+    logistics_text = str(project["meta"].get("logistics") or "").strip()
+    received_text = str(project["meta"].get("received") or "").strip()
+    if logistics_text:
+        ctx["物流信息"] = logistics_text
+    if received_text:
+        ctx["收样状态"] = received_text
     return KC.build_prompt(ctx, mode=KC.reference_mode(project.get("knowledge", {})))
 
 
@@ -368,13 +374,19 @@ def validate_project(project: Dict[str, Any], storage_root: Optional[Path] = Non
         or (not project["rows"] and not project["groups"])
     ):
         raise ValueError("项目没有有效数据")
-    for date_key in ("collection_date", "received_date"):
+    for date_key in ("collection_date", "received_date", "report_date"):
         val = meta.get(date_key, "")
         if val:
             try:
                 dt.date.fromisoformat(str(val))
             except ValueError as exc:
-                raise ValueError("采样日期及收样日期请使用有效的年-月-日") from exc
+                raise ValueError("采样日期、收样日期及报告日期请使用有效的年-月-日") from exc
+    for field_key, label in (("logistics", "物流信息"), ("received", "样本状态")):
+        raw_val = meta.get(field_key, "")
+        if raw_val is None:
+            meta[field_key] = ""
+        elif not isinstance(raw_val, str) or len(raw_val) > 500:
+            raise ValueError(f"{label}需为不超过 500 字符的文本")
 
     seen: set[str] = set()
     for r in project["rows"]:
@@ -414,6 +426,10 @@ def _heal_meta(meta: Dict[str, Any]) -> bool:
         new_db = str(cfg.get("default_database") or "").strip()
         if new_db and new_db != db_val:
             meta["database"] = new_db
+            changed = True
+    for optional_key in ("logistics", "received", "report_date"):
+        if optional_key not in meta:
+            meta[optional_key] = ""
             changed = True
     return changed
 
