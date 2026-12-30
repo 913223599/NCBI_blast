@@ -202,12 +202,12 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
 .wb-queue-card {
   width: 100%;
   max-width: 580px;
-  background: var(--bg-card, #ffffff);
-  border: 1px solid #fde68a;
-  border-radius: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--tone-warning-border);
+  border-radius: var(--radius-xl);
   padding: 28px 24px;
   text-align: center;
-  box-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -215,7 +215,7 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   box-sizing: border-box;
 }
 .wb-queue-card.accent-blue {
-  border-color: #bfdbfe;
+  border-color: var(--accent-blue-border);
 }
 .wb-queue-anim {
   position: relative;
@@ -229,24 +229,24 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   width: 58px;
   height: 58px;
   border-radius: 50%;
-  background: #fef3c7;
+  background: var(--status-queued-bg);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 2;
+  z-index: var(--z-base);
 }
 .wb-queue-card.accent-blue .wb-queue-icon-circle {
-  background: #eff6ff;
+  background: var(--accent-blue-soft);
 }
 .wb-pulse-ring {
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  border: 2px solid #f59e0b;
+  border: 2px solid var(--tone-warning-accent);
   animation: bio-ring-pulse 2s ease-out infinite;
 }
 .wb-queue-card.accent-blue .wb-pulse-ring {
-  border-color: #3b82f6;
+  border-color: var(--bio-blue-500);
 }
 .wb-queue-status-row {
   display: flex;
@@ -259,22 +259,22 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   margin: 0;
   font-size: 16px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .wb-queue-task {
   margin: 0;
   font-size: 13px;
-  color: #475569;
+  color: var(--text-secondary);
   max-width: 100%;
   word-break: break-word;
 }
 .wb-queue-task-name {
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .wb-queue-desc {
   margin: 0;
   font-size: 12.5px;
-  color: #64748b;
+  color: var(--text-muted);
   line-height: 1.55;
   max-width: 480px;
 }
@@ -285,9 +285,9 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   justify-content: space-between;
   gap: 10px;
   padding: 9px 12px;
-  border-radius: 8px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
+  border-radius: var(--radius-md);
+  background: var(--accent-blue-soft);
+  border: 1px solid var(--accent-blue-border);
   text-align: left;
   box-sizing: border-box;
 }
@@ -301,25 +301,25 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
 .wb-qr-name {
   font-size: 12.5px;
   font-weight: 600;
-  color: #1e293b;
+  color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .wb-qr-link {
-  border: 1px solid #93c5fd;
-  background: #ffffff;
-  color: #2563eb;
+  border: 1px solid var(--bio-blue-300);
+  background: var(--bg-card);
+  color: var(--accent-blue);
   font-size: 11.5px;
   font-weight: 600;
   padding: 4px 10px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
 }
 .wb-qr-link:hover {
-  background: #dbeafe;
+  background: var(--status-running-bg);
 }
 .wb-queue-details {
   width: 100%;
@@ -327,9 +327,9 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
   text-align: left;
   box-sizing: border-box;
 }
@@ -344,18 +344,18 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
 }
 .wb-qd-label {
   font-size: 11px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 .wb-qd-val {
   font-size: 12px;
   font-weight: 600;
-  color: #0f172a;
+  color: var(--text-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .wb-qd-val.is-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
 }
 .wb-queue-waiting {
@@ -364,16 +364,16 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   flex-direction: column;
   gap: 4px;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
   text-align: left;
   box-sizing: border-box;
 }
 .wb-qw-head {
   font-size: 11.5px;
   font-weight: 700;
-  color: #475569;
+  color: var(--text-secondary);
   margin-bottom: 2px;
 }
 .wb-qw-row {
@@ -381,18 +381,18 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
   align-items: center;
   gap: 8px;
   padding: 4px 6px;
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   font-size: 12px;
-  color: #334155;
+  color: var(--text-primary);
 }
 .wb-qw-row.is-self {
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-hover);
   font-weight: 600;
 }
 .wb-qw-pos {
   font-weight: 700;
-  color: #d97706;
+  color: var(--bio-amber-600);
   flex-shrink: 0;
 }
 .wb-qw-name {
@@ -405,14 +405,14 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
 .wb-qw-self {
   font-size: 10.5px;
   padding: 1px 6px;
-  border-radius: 999px;
-  background: #dbeafe;
-  color: #1d4ed8;
+  border-radius: var(--radius-pill);
+  background: var(--status-running-bg);
+  color: var(--status-running-fg);
   flex-shrink: 0;
 }
 .wb-qw-more {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-subtle);
   margin-top: 2px;
 }
 .wb-queue-actions {
@@ -426,35 +426,36 @@ const accentStroke = computed(() => (props.accent === 'blue' ? '#2563eb' : '#d97
 .wb-qbtn {
   height: 34px;
   padding: 0 14px;
-  border-radius: 7px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #334155;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+  transition: background-color var(--bio-transition-fast), border-color var(--bio-transition-fast), color var(--bio-transition-fast);
 }
 .wb-qbtn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
+  background: var(--bg-surface);
+  border-color: var(--text-subtle);
 }
 .wb-qbtn.primary {
-  border-color: #2563eb;
-  background: #2563eb;
-  color: #ffffff;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue);
+  color: var(--bio-white);
+  box-shadow: var(--shadow-primary-btn);
 }
 .wb-qbtn.primary:hover {
-  background: #1d4ed8;
+  background: var(--accent-blue-hover);
 }
 .wb-qbtn.danger {
-  border-color: #fecaca;
-  background: #fef2f2;
-  color: #dc2626;
+  border-color: var(--tone-error-border);
+  background: var(--tone-error-bg);
+  color: var(--bio-red-600);
 }
 .wb-qbtn.danger:hover {
-  background: #fee2e2;
-  border-color: #fca5a5;
+  background: var(--bio-red-100);
+  border-color: var(--bio-red-300);
 }
 </style>

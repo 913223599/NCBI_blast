@@ -102,29 +102,29 @@ function isActiveRun(status?: string): boolean {
   flex: 0 0 auto;
   width: 100%;
   min-width: 0;
-  background: var(--bg-card, #ffffff);
-  border: 1px solid var(--border-color, #e2e8f0);
-  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 9px 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
   cursor: pointer;
   box-sizing: border-box;
-  transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+  transition: border-color var(--bio-transition-fast), background-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
 }
 .wb-hcard:hover {
-  border-color: #93c5fd;
-  background: #fafcff;
+  border-color: var(--bio-blue-300);
+  background: var(--bg-card-hover);
 }
 .wb-hcard.is-active {
-  border-color: #2563eb;
-  background: #eff6ff;
-  box-shadow: 0 0 0 1px #2563eb inset;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+  box-shadow: 0 0 0 1px var(--accent-blue) inset;
 }
 .wb-hcard.is-selected {
-  border-color: #0d9488;
-  background: #f0fdfa;
+  border-color: var(--tone-teal-accent);
+  background: var(--tone-teal-bg);
 }
 .wb-hcard-top {
   display: flex;
@@ -141,7 +141,7 @@ function isActiveRun(status?: string): boolean {
   display: block;
   font-size: 12.5px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -165,13 +165,13 @@ function isActiveRun(status?: string): boolean {
   flex-wrap: wrap;
   gap: 4px 8px;
   font-size: 10.5px;
-  color: #64748b;
-  background: #f8fafc;
+  color: var(--text-muted);
+  background: var(--bg-surface);
   padding: 3px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 .wb-hcard.is-active .wb-hcard-metrics {
-  background: rgba(255, 255, 255, 0.8);
+  background: color-mix(in srgb, var(--bg-card) 82%, transparent);
 }
 .wb-hcard-progress-wrap {
   display: flex;
@@ -180,23 +180,23 @@ function isActiveRun(status?: string): boolean {
 }
 .wb-hcard-progress-track {
   height: 4px;
-  border-radius: 999px;
-  background: #e2e8f0;
+  border-radius: var(--radius-pill);
+  background: var(--border-color);
   overflow: hidden;
 }
 .wb-hcard-progress-fill {
   height: 100%;
-  border-radius: 999px;
-  background: #2563eb;
-  transition: width 0.25s ease;
+  border-radius: var(--radius-pill);
+  background: var(--accent-blue);
+  transition: width 0.25s var(--bio-ease);
 }
 .wb-hcard-progress-fill.st-queued,
 .wb-hcard-progress-fill.st-pending {
-  background: #f59e0b;
+  background: var(--tone-warning-accent);
 }
 .wb-hcard-step {
   font-size: 10.5px;
-  color: #64748b;
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -211,7 +211,7 @@ function isActiveRun(status?: string): boolean {
 }
 .wb-hcard-time {
   font-size: 10.5px;
-  color: #94a3b8;
+  color: var(--text-subtle);
   white-space: nowrap;
 }
 .wb-hcard-actions {

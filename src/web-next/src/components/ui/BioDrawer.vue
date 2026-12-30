@@ -123,7 +123,7 @@ onUnmounted(() => {
 .bio-drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--z-modal);
   background: var(--backdrop-bg);
   backdrop-filter: var(--backdrop-blur);
   display: flex;

@@ -232,9 +232,9 @@ async function handleCopyLogs(): Promise<void> {
 
 <style scoped>
 .wb-progress-card {
-  background: var(--bg-card, #ffffff);
-  border: 1px solid var(--border-color, #e2e8f0);
-  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
   padding: 20px;
   display: flex;
   flex-direction: column;
@@ -242,6 +242,7 @@ async function handleCopyLogs(): Promise<void> {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
+  box-shadow: var(--shadow-xs);
 }
 .wb-prog-header {
   display: flex;
@@ -261,15 +262,15 @@ async function handleCopyLogs(): Promise<void> {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  border: 2.5px solid #dbeafe;
-  border-top-color: #2563eb;
+  border: 2.5px solid var(--bio-blue-100);
+  border-top-color: var(--accent-blue);
   animation: bio-spin 0.9s linear infinite;
   flex-shrink: 0;
 }
 .wb-prog-spinner.is-done {
   animation: none;
-  border-color: #bbf7d0;
-  background: #16a34a;
+  border-color: var(--status-completed-border);
+  background: var(--bio-green-600);
 }
 .wb-prog-titles {
   min-width: 0;
@@ -278,7 +279,7 @@ async function handleCopyLogs(): Promise<void> {
   margin: 0;
   font-size: 15.5px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
   word-break: break-word;
 }
 .wb-prog-sub {
@@ -288,10 +289,10 @@ async function handleCopyLogs(): Promise<void> {
   flex-wrap: wrap;
   margin-top: 2px;
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 .wb-prog-taskid {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
 }
 .wb-prog-actions {
@@ -303,34 +304,35 @@ async function handleCopyLogs(): Promise<void> {
 .wb-pbtn {
   height: 32px;
   padding: 0 12px;
-  border-radius: 7px;
-  border: 1px solid #cbd5e1;
-  background: #f8fafc;
-  color: #334155;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: border-color var(--bio-transition-fast), background-color var(--bio-transition-fast);
 }
 .wb-pbtn:hover {
-  border-color: #94a3b8;
-  background: #f1f5f9;
+  border-color: var(--text-subtle);
+  background: var(--bg-subtle);
 }
 .wb-pbtn.primary {
-  border-color: #16a34a;
-  background: #16a34a;
-  color: #ffffff;
+  border-color: var(--bio-green-600);
+  background: var(--bio-green-600);
+  color: var(--bio-white);
 }
 .wb-pbtn.primary:hover {
-  background: #15803d;
+  background: var(--bio-emerald-700);
 }
 .wb-pbtn.danger {
-  border-color: #fecaca;
-  background: #fef2f2;
-  color: #dc2626;
+  border-color: var(--tone-error-border);
+  background: var(--tone-error-bg);
+  color: var(--bio-red-600);
 }
 .wb-pbtn.danger:hover {
-  background: #fee2e2;
+  background: var(--bio-red-100);
 }
 
 .wb-prog-bar-wrap {
@@ -346,7 +348,7 @@ async function handleCopyLogs(): Promise<void> {
   font-size: 12.5px;
 }
 .wb-prog-step {
-  color: #334155;
+  color: var(--text-primary);
   font-weight: 500;
   min-width: 0;
   overflow: hidden;
@@ -355,24 +357,24 @@ async function handleCopyLogs(): Promise<void> {
 }
 .wb-prog-pct {
   font-weight: 700;
-  color: #2563eb;
+  color: var(--accent-blue);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 .wb-prog-track {
   height: 10px;
-  border-radius: 999px;
-  background: #e2e8f0;
+  border-radius: var(--radius-pill);
+  background: var(--border-color);
   overflow: hidden;
 }
 .wb-prog-fill {
   height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #2563eb, #0ea5e9);
-  transition: width 0.28s ease;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, var(--accent-blue), var(--bio-sky-500));
+  transition: width 0.28s var(--bio-ease);
 }
 .wb-prog-fill.is-done {
-  background: linear-gradient(90deg, #16a34a, #22c55e);
+  background: linear-gradient(90deg, var(--bio-green-600), var(--bio-green-500));
 }
 
 .wb-phase-stepper {
@@ -380,9 +382,9 @@ async function handleCopyLogs(): Promise<void> {
   grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   gap: 8px;
   padding: 10px 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
 }
 .wb-phase-item {
   display: flex;
@@ -390,14 +392,14 @@ async function handleCopyLogs(): Promise<void> {
   gap: 7px;
   min-width: 0;
   font-size: 11.5px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 .wb-phase-dot {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: #e2e8f0;
-  color: #475569;
+  background: var(--border-color);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 700;
   display: flex;
@@ -406,19 +408,19 @@ async function handleCopyLogs(): Promise<void> {
   flex-shrink: 0;
 }
 .wb-phase-item.is-done {
-  color: #15803d;
+  color: var(--status-completed-fg);
 }
 .wb-phase-item.is-done .wb-phase-dot {
-  background: #dcfce7;
-  color: #15803d;
+  background: var(--status-completed-bg);
+  color: var(--status-completed-fg);
 }
 .wb-phase-item.is-current {
-  color: #1d4ed8;
+  color: var(--accent-blue-hover);
   font-weight: 600;
 }
 .wb-phase-item.is-current .wb-phase-dot {
-  background: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  color: var(--bio-white);
 }
 .wb-phase-name {
   min-width: 0;
@@ -428,45 +430,45 @@ async function handleCopyLogs(): Promise<void> {
 }
 
 .wb-log-panel {
-  border: 1px solid #1e293b;
-  border-radius: 10px;
+  border: 1px solid var(--bg-terminal-header);
+  border-radius: var(--radius-md);
   overflow: hidden;
-  background: #0f172a;
+  background: var(--bg-terminal);
 }
 .wb-log-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 8px 12px;
-  background: #1e293b;
-  color: #cbd5e1;
+  background: var(--bg-terminal-header);
+  color: var(--border-strong);
   font-size: 12px;
   font-weight: 600;
 }
 .wb-log-copy-btn {
-  border: 1px solid #475569;
+  border: 1px solid var(--border-terminal);
   background: transparent;
-  color: #e2e8f0;
+  color: var(--text-terminal);
   font-size: 11px;
   padding: 2px 8px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   cursor: pointer;
 }
 .wb-log-copy-btn:hover {
-  background: #334155;
+  background: var(--bio-slate-700);
 }
 .wb-log-body {
   max-height: 280px;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 10px 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.55;
-  color: #e2e8f0;
+  color: var(--text-terminal);
 }
 .wb-log-empty {
-  color: #94a3b8;
+  color: var(--text-terminal-muted);
   text-align: center;
   padding: 18px 0;
 }
@@ -477,13 +479,13 @@ async function handleCopyLogs(): Promise<void> {
 }
 .wb-log-row.warn,
 .wb-log-row.warning {
-  color: #fcd34d;
+  color: var(--bio-amber-300);
 }
 .wb-log-row.error {
-  color: #fca5a5;
+  color: var(--bio-red-300);
 }
 .wb-log-idx {
-  color: #64748b;
+  color: var(--text-muted);
   flex-shrink: 0;
   user-select: none;
 }

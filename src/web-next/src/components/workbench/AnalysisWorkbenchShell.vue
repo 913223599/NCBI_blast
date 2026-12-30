@@ -196,20 +196,20 @@ const emit = defineEmits<{
 
 .wb-shell-container.mode-sticky .wb-shell-sidebar {
   flex-shrink: 0;
-  background: #ffffff;
-  border-radius: 12px;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-color);
   padding: 16px 14px;
   position: sticky;
   top: 10px;
   max-height: calc(100vh - 140px);
   display: flex;
   flex-direction: column;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.02);
+  box-shadow: var(--shadow-xs);
 }
 
 .wb-shell-container.mode-sticky.is-compact .wb-shell-sidebar {
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   padding: 10px;
   top: 14px;
 }
@@ -244,7 +244,7 @@ const emit = defineEmits<{
   flex-direction: column;
   height: 100%;
   width: 100%;
-  background: #f8fafc;
+  background: var(--bg-surface);
   overflow: hidden;
 }
 
@@ -257,8 +257,8 @@ const emit = defineEmits<{
 
 .wb-shell-container.mode-full .wb-shell-sidebar {
   flex-shrink: 0;
-  background: #ffffff;
-  border-right: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border-right: 1px solid var(--border-color);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -271,7 +271,7 @@ const emit = defineEmits<{
   justify-content: space-between;
   gap: 8px;
   padding: 14px 16px;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--border-light);
 }
 
 .wb-shell-container.mode-full .wb-sidebar-list {
@@ -300,7 +300,7 @@ const emit = defineEmits<{
   align-items: center;
   gap: 7px;
   font-weight: 700;
-  color: #1e293b;
+  color: var(--text-primary);
   font-size: 14px;
   flex: 1 0 auto;
   max-width: 100%;
@@ -328,42 +328,42 @@ const emit = defineEmits<{
 
 .queue-counter-tag {
   font-size: 11px;
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: var(--status-running-bg);
+  color: var(--status-running-fg);
   font-weight: 700;
   padding: 1px 6px;
-  border-radius: 10px;
-  border: 1px solid #bfdbfe;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--status-running-border);
   white-space: nowrap;
 }
 
 .mode-full .queue-counter-tag {
-  background: #fef3c7;
-  color: #b45309;
-  border-color: #fde68a;
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  border-color: var(--status-queued-border);
 }
 
 .new-task-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #2563eb;
+  background: var(--accent-blue-soft);
+  border: 1px solid var(--accent-blue-border);
+  color: var(--accent-blue);
   padding: 4px 10px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: all 0.2s;
+  transition: background-color var(--bio-transition-fast), color var(--bio-transition-fast), border-color var(--bio-transition-fast);
 }
 
 .new-task-btn:hover {
-  background: #2563eb;
-  color: #ffffff;
-  border-color: #2563eb;
+  background: var(--accent-blue);
+  color: var(--bio-white);
+  border-color: var(--accent-blue);
 }
 
 .wb-section-pane {
@@ -373,33 +373,10 @@ const emit = defineEmits<{
   width: 100%;
 }
 
-.error-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  background: #fef2f2;
-  border: 1px solid #fee2e2;
-  color: #b91c1c;
-  padding: 12px 16px;
-  border-radius: 8px;
-  font-size: 13px;
-}
-
-.err-icon {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.err-msg {
-  flex: 1;
-  font-weight: 500;
-}
-
 .status-box {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
   padding: 40px 20px;
   text-align: center;
 }
@@ -423,41 +400,43 @@ const emit = defineEmits<{
 }
 
 .status-icon.failed {
-  background: #fee2e2;
-  color: #dc2626;
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
 }
 
 .status-icon.cancelled {
-  background: #f1f5f9;
-  color: #64748b;
+  background: var(--status-cancelled-bg);
+  color: var(--status-cancelled-fg);
 }
 
 .status-box h3 {
   margin: 0;
-  color: #1e293b;
+  color: var(--text-primary);
   font-size: 16px;
 }
 
 .status-box p {
   margin: 0;
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 13px;
 }
 
 .retry-btn {
   margin-top: 10px;
-  background: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  color: var(--bio-white);
   border: none;
   padding: 8px 18px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  box-shadow: var(--shadow-primary-btn);
+  transition: background-color var(--bio-transition-fast);
 }
 
 .retry-btn:hover {
-  background: #1d4ed8;
+  background: var(--accent-blue-hover);
 }
 
 .wb-slide-fade-enter-active,

@@ -28,33 +28,59 @@
   --bio-blue-100: #dbeafe;
   --bio-blue-200: #bfdbfe;
   --bio-blue-300: #93c5fd;
+  --bio-blue-400: #60a5fa;
   --bio-blue-500: #3b82f6;
   --bio-blue-600: #2563eb;
   --bio-blue-700: #1d4ed8;
   --bio-blue-800: #1e40af;
 
+  --bio-sky-50: #f0f9ff;
+  --bio-sky-500: #0ea5e9;
+
+  --bio-indigo-50: #eef2ff;
+  --bio-indigo-100: #e0e7ff;
+  --bio-indigo-600: #4f46e5;
+  --bio-indigo-800: #3730a3;
+
   --bio-teal-50: #f0fdfa;
+  --bio-teal-100: #ccfbf1;
   --bio-teal-200: #99f6e4;
   --bio-teal-600: #0d9488;
   --bio-teal-700: #0f766e;
+  --bio-teal-800: #115e59;
 
-  --bio-emerald-50: #f0fdf4;
-  --bio-emerald-100: #dcfce7;
-  --bio-emerald-200: #bbf7d0;
-  --bio-emerald-300: #a7f3d0;
+  --bio-emerald-50: #ecfdf5;
+  --bio-emerald-100: #d1fae5;
+  --bio-emerald-200: #a7f3d0;
+  --bio-emerald-300: #6ee7b7;
+  --bio-emerald-400: #34d399;
   --bio-emerald-500: #10b981;
-  --bio-emerald-700: #15803d;
-  --bio-emerald-800: #166534;
+  --bio-emerald-600: #059669;
+  --bio-emerald-700: #047857;
+  --bio-emerald-800: #065f46;
+
+  --bio-green-50: #f0fdf4;
+  --bio-green-100: #dcfce7;
+  --bio-green-200: #bbf7d0;
+  --bio-green-300: #86efac;
+  --bio-green-500: #22c55e;
+  --bio-green-600: #16a34a;
+  --bio-green-700: #15803d;
+  --bio-green-800: #166534;
 
   --bio-amber-50: #fffbeb;
   --bio-amber-100: #fef3c7;
   --bio-amber-200: #fde68a;
+  --bio-amber-300: #fcd34d;
   --bio-amber-500: #f59e0b;
+  --bio-amber-600: #d97706;
   --bio-amber-700: #b45309;
   --bio-amber-800: #92400e;
 
+  --bio-orange-50: #fff7ed;
   --bio-orange-100: #ffedd5;
   --bio-orange-200: #fed7aa;
+  --bio-orange-600: #ea580c;
   --bio-orange-700: #c2410c;
 
   --bio-red-50: #fef2f2;
@@ -65,6 +91,8 @@
   --bio-red-600: #dc2626;
   --bio-red-700: #b91c1c;
 
+  --bio-violet-100: #ede9fe;
+  --bio-violet-700: #6d28d9;
   --bio-purple-50: #faf5ff;
   --bio-purple-200: #e9d5ff;
   --bio-purple-600: #9333ea;
@@ -77,9 +105,15 @@
   --bg-surface: var(--bio-slate-50);
   --bg-card: var(--bio-white);
   --bg-subtle: var(--bio-slate-100);
-  --bg-hover: #f1f5f9;
+  --bg-hover: var(--bio-slate-100);
+  --bg-card-hover: #fafcff;
   --bg-sidebar: var(--bio-slate-900);
   --bg-studio: var(--bio-slate-900);
+  --bg-terminal: var(--bio-slate-900);
+  --bg-terminal-header: var(--bio-slate-800);
+  --text-terminal: var(--bio-slate-200);
+  --text-terminal-muted: var(--bio-slate-400);
+  --border-terminal: var(--bio-slate-600);
 
   --text-strong: var(--bio-slate-900);
   --text-primary: var(--bio-slate-800);
@@ -188,6 +222,16 @@
   --bio-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --bio-transition-fast: 140ms var(--bio-ease);
   --bio-transition-base: 200ms var(--bio-ease);
+
+  /* 堆叠层级（z-index 统一令牌，避免散落硬编码撞层） */
+  --z-base: 1;
+  --z-sticky: 10;
+  --z-dropdown: 100;
+  --z-popover: 200;
+  --z-overlay: 1000;
+  --z-modal: 1200;
+  --z-blocking: 9000;
+  --z-toast: 9999;
 
   /* 标准滚动条语义变量（满足 WCAG 1.4.11 >= 3:1 非文本对比度） */
   --scrollbar-thumb: var(--bio-slate-500);

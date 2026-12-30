@@ -134,7 +134,7 @@ const emit = defineEmits<{
 .wb-hl-count {
   font-size: 11.5px;
   font-weight: 600;
-  color: #64748b;
+  color: var(--text-muted);
   white-space: nowrap;
 }
 .wb-hl-tools {
@@ -147,10 +147,10 @@ const emit = defineEmits<{
 .wb-hl-icon-btn {
   height: 26px;
   padding: 0 7px;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
-  background: #f8fafc;
-  color: #475569;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
   display: inline-flex;
@@ -158,6 +158,7 @@ const emit = defineEmits<{
   justify-content: center;
   cursor: pointer;
   white-space: nowrap;
+  transition: border-color var(--bio-transition-fast), color var(--bio-transition-fast), background-color var(--bio-transition-fast);
 }
 .wb-hl-icon-btn {
   width: 26px;
@@ -165,9 +166,9 @@ const emit = defineEmits<{
 }
 .wb-hl-btn:hover,
 .wb-hl-icon-btn:hover {
-  border-color: #93c5fd;
-  color: #2563eb;
-  background: #eff6ff;
+  border-color: var(--bio-blue-300);
+  color: var(--accent-blue);
+  background: var(--accent-blue-soft);
 }
 .wb-hl-icon-btn.is-spinning svg {
   animation: bio-spin 0.8s linear infinite;
@@ -182,16 +183,18 @@ const emit = defineEmits<{
   min-width: 0;
   height: 30px;
   padding: 0 9px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
   font-size: 12px;
-  color: #0f172a;
-  background: #ffffff;
+  color: var(--text-strong);
+  background: var(--bg-card);
   box-sizing: border-box;
+  transition: border-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
 }
 .wb-hl-search:focus {
   outline: none;
-  border-color: #2563eb;
+  border-color: var(--accent-blue);
+  box-shadow: var(--shadow-focus);
 }
 .wb-hl-loading {
   display: flex;
@@ -199,15 +202,15 @@ const emit = defineEmits<{
   justify-content: center;
   gap: 8px;
   padding: 20px 10px;
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 12px;
 }
 .wb-hl-spinner {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  border: 2px solid #cbd5e1;
-  border-top-color: #2563eb;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent-blue);
   animation: bio-spin 0.8s linear infinite;
 }
 .wb-hl-scroll {
