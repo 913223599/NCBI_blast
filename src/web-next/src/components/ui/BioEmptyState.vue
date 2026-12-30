@@ -61,55 +61,67 @@ withDefaults(
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 28px 16px;
-  gap: 6px;
-  color: var(--text-muted, #64748b);
-  border-radius: var(--radius-md, 8px);
+  padding: 32px 20px;
+  gap: 8px;
+  color: var(--text-muted);
+  border-radius: var(--radius-lg);
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
 }
 .bio-empty-state.is-dashed {
-  background: var(--bg-surface, #f8fafc);
-  border: 1px dashed #cbd5e1;
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--surface-subtle) 100%);
+  border: 1px dashed var(--border-strong);
 }
 .bio-empty-state.is-compact {
-  padding: 18px 12px;
-  gap: 4px;
+  padding: 20px 14px;
+  gap: 6px;
 }
 .bio-empty-icon {
-  color: #94a3b8;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-faint);
   display: flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 2px;
+  margin-bottom: 4px;
+  box-shadow: var(--shadow-xs);
+}
+.bio-empty-state.is-compact .bio-empty-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-md);
 }
 .bio-empty-spinner {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
-  border: 2.5px solid #e2e8f0;
-  border-top-color: #2563eb;
+  border: 2.5px solid var(--border-default);
+  border-top-color: var(--accent-blue);
   animation: bio-spin 0.8s linear infinite;
 }
 .bio-empty-title {
   margin: 0;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 .bio-empty-state.is-compact .bio-empty-title {
-  font-size: 12px;
+  font-size: 12.5px;
 }
 .bio-empty-desc {
   margin: 0;
-  font-size: 11.5px;
-  color: #94a3b8;
-  line-height: 1.5;
-  max-width: 360px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.55;
+  max-width: 380px;
 }
 .bio-empty-actions {
-  margin-top: 6px;
+  margin-top: 8px;
   display: flex;
   gap: 8px;
   flex-wrap: wrap;

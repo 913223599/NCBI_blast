@@ -82,44 +82,65 @@ const ariaRole = computed(() =>
 
 <style scoped>
 .bio-alert-banner {
+  --_alert-bg: var(--tone-info-bg);
+  --_alert-border: var(--tone-info-border);
+  --_alert-fg: var(--tone-info-fg);
+  --_alert-accent: var(--tone-info-accent);
+
   display: flex;
   align-items: flex-start;
-  gap: 9px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md, 8px);
-  border: 1px solid #bfdbfe;
-  background: #eff6ff;
-  color: #1e40af;
-  font-size: 12px;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--_alert-border);
+  border-inline-start: 3px solid var(--_alert-accent);
+  background: var(--_alert-bg);
+  color: var(--_alert-fg);
+  font-size: 12.5px;
   line-height: 1.5;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
+  box-shadow: var(--shadow-xs);
 }
 .bio-alert-banner.is-compact {
-  padding: 7px 10px;
-  font-size: 11.5px;
+  padding: 7px 11px;
+  gap: 8px;
+  font-size: 12px;
 }
 .bio-alert-banner.tone-warning {
-  background: #fffbeb;
-  border-color: #fde68a;
-  color: #92400e;
+  --_alert-bg: var(--tone-warning-bg);
+  --_alert-border: var(--tone-warning-border);
+  --_alert-fg: var(--tone-warning-fg);
+  --_alert-accent: var(--tone-warning-accent);
 }
 .bio-alert-banner.tone-error {
-  background: #fef2f2;
-  border-color: #fecaca;
-  color: #b91c1c;
+  --_alert-bg: var(--tone-error-bg);
+  --_alert-border: var(--tone-error-border);
+  --_alert-fg: var(--tone-error-fg);
+  --_alert-accent: var(--tone-error-accent);
 }
 .bio-alert-banner.tone-success {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
-  color: #166534;
+  --_alert-bg: var(--tone-success-bg);
+  --_alert-border: var(--tone-success-border);
+  --_alert-fg: var(--tone-success-fg);
+  --_alert-accent: var(--tone-success-accent);
 }
 .bio-alert-icon {
   display: inline-flex;
   align-items: center;
-  margin-top: 1px;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--_alert-accent) 13%, transparent);
+  color: var(--_alert-accent);
+  margin-top: 0;
   flex-shrink: 0;
+}
+.bio-alert-banner.is-compact .bio-alert-icon {
+  width: 18px;
+  height: 18px;
 }
 .bio-alert-content {
   flex: 1;
@@ -130,6 +151,7 @@ const ariaRole = computed(() =>
 }
 .bio-alert-title {
   font-weight: 700;
+  letter-spacing: 0.01em;
 }
 .bio-alert-body {
   word-break: break-word;
@@ -147,18 +169,19 @@ const ariaRole = computed(() =>
   border: none;
   background: transparent;
   color: currentColor;
-  opacity: 0.7;
+  opacity: 0.65;
   width: 22px;
   height: 22px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+  transition: opacity var(--bio-transition-fast), background-color var(--bio-transition-fast);
 }
 .bio-alert-close:hover {
   opacity: 1;
-  background: rgba(15, 23, 42, 0.08);
+  background: color-mix(in srgb, var(--_alert-accent) 14%, transparent);
 }
 </style>

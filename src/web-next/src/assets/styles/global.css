@@ -1,85 +1,9 @@
+@import './tokens.css';
+
 /**
- * 全局浅色科研设计系统 - CSS Design Tokens & 基础样式
- * 规范：
- * 1. 移除旧 PyQt WebEngine 时代的全局 box-shadow/backdrop-filter 暴力覆盖
- * 2. 允许科研数据与结果文本自由划词复制，仅对按钮/导航等交互控件禁止误选
- * 3. 提供高对比度 :focus-visible 键盘焦点轮廓与 WCAG 3:1 标准滚动条
+ * 全局浅色科研设计系统 - 基础样式与全局动效
+ * Token 定义已统一抽离至 ./tokens.css
  */
-
-:root {
-  color-scheme: light;
-
-  /* 浅色科研色彩系统 */
-  --bg-page: #f1f5f9;
-  --bg-surface: #f8fafc;
-  --bg-card: #ffffff;
-  --bg-sidebar: #0f172a;
-  --bg-studio: #0f172a;
-
-  --text-primary: #1e293b;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
-
-  /* 渲染质量增强 */
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-
-  --accent-blue: #2563eb;
-  --accent-green: #10b981;
-  --accent-orange: #f59e0b;
-  --accent-red: #ef4444;
-
-  --border-color: #e2e8f0;
-  --border-light: #f1f5f9;
-
-  /* 语义化别名 */
-  --primary-color: var(--accent-blue);
-  --success-color: var(--accent-green);
-  --warning-color: var(--accent-orange);
-  --error-color: var(--accent-red);
-
-  /* 任务状态语义色彩 Token（供 BioStatusBadge 与工作台模式组件共用） */
-  --status-completed-bg: #dcfce7;
-  --status-completed-fg: #15803d;
-  --status-completed-border: #bbf7d0;
-  --status-running-bg: #dbeafe;
-  --status-running-fg: #1d4ed8;
-  --status-running-border: #bfdbfe;
-  --status-queued-bg: #fef3c7;
-  --status-queued-fg: #b45309;
-  --status-queued-border: #fde68a;
-  --status-failed-bg: #fee2e2;
-  --status-failed-fg: #b91c1c;
-  --status-failed-border: #fecaca;
-  --status-paused-bg: #ffedd5;
-  --status-paused-fg: #c2410c;
-  --status-paused-border: #fed7aa;
-  --status-cancelled-bg: #f1f5f9;
-  --status-cancelled-fg: #475569;
-  --status-cancelled-border: #e2e8f0;
-
-  /* 圆角 */
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
-
-  /* 克制的科研级层级阴影 */
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
-  --shadow-lg: 0 12px 28px rgba(15, 23, 42, 0.14);
-
-  /* 标准滚动条语义变量（满足 WCAG 1.4.11 >= 3:1 非文本对比度） */
-  --scrollbar-thumb: #64748b;
-  --scrollbar-track: #e2e8f0;
-
-  /* 间距 */
-  --space-xs: 4px;
-  --space-sm: 8px;
-  --space-md: 16px;
-  --space-lg: 24px;
-  --space-xl: 32px;
-}
 
 /* 全局重置 */
 *,
@@ -95,9 +19,12 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   color: var(--text-primary);
   background: var(--bg-page);
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
@@ -218,9 +145,64 @@ button {
   }
 }
 
+/* BioDialog 原生顶层柔和入场过渡（遵守 allow-discrete 与 prefers-reduced-motion 规范） */
+dialog.bio-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: var(--bio-ease);
+  transition-behavior: allow-discrete;
+}
+
+dialog.bio-dialog[open] {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.bio-dialog[open] {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.bio-dialog {
+    transform: translateY(6px) scale(0.985);
+  }
+  dialog.bio-dialog[open] {
+    transform: translateY(0) scale(1);
+  }
+  @starting-style {
+    dialog.bio-dialog[open] {
+      transform: translateY(8px) scale(0.98);
+    }
+  }
+}
+
+dialog.bio-dialog::backdrop {
+  background-color: rgba(15, 23, 42, 0);
+  transition-property: background-color, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: var(--bio-ease);
+  transition-behavior: allow-discrete;
+}
+
+dialog.bio-dialog[open]::backdrop {
+  background-color: var(--backdrop-bg);
+}
+
+@starting-style {
+  dialog.bio-dialog[open]::backdrop {
+    background-color: rgba(15, 23, 42, 0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bio-status-dot,
   .wb-pulse-ring {
     animation: none !important;
+  }
+  dialog.bio-dialog,
+  dialog.bio-dialog::backdrop {
+    transition-duration: 0.08s;
   }
 }

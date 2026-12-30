@@ -1,0 +1,202 @@
+/**
+ * NCBI Bio-Station 设计系统底层 Tokens (tokens.css)
+ * 分层结构：
+ * 1. 基础色板（Neutral Slate + 科研语义色阶）
+ * 2. 语义化 UI Tokens（表面、文本、边框、主色、语义 tone、任务状态）
+ * 3. 形状、分层阴影、排版与动效时序
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ------------------------------------------------------------------
+   * Tier 1: 基础色板 (Primitives)
+   * ------------------------------------------------------------------ */
+  --bio-white: #ffffff;
+  --bio-slate-50: #f8fafc;
+  --bio-slate-100: #f1f5f9;
+  --bio-slate-200: #e2e8f0;
+  --bio-slate-300: #cbd5e1;
+  --bio-slate-400: #94a3b8;
+  --bio-slate-500: #64748b;
+  --bio-slate-600: #475569;
+  --bio-slate-700: #334155;
+  --bio-slate-800: #1e293b;
+  --bio-slate-900: #0f172a;
+
+  --bio-blue-50: #eff6ff;
+  --bio-blue-100: #dbeafe;
+  --bio-blue-200: #bfdbfe;
+  --bio-blue-300: #93c5fd;
+  --bio-blue-500: #3b82f6;
+  --bio-blue-600: #2563eb;
+  --bio-blue-700: #1d4ed8;
+  --bio-blue-800: #1e40af;
+
+  --bio-teal-50: #f0fdfa;
+  --bio-teal-200: #99f6e4;
+  --bio-teal-600: #0d9488;
+  --bio-teal-700: #0f766e;
+
+  --bio-emerald-50: #f0fdf4;
+  --bio-emerald-100: #dcfce7;
+  --bio-emerald-200: #bbf7d0;
+  --bio-emerald-300: #a7f3d0;
+  --bio-emerald-500: #10b981;
+  --bio-emerald-700: #15803d;
+  --bio-emerald-800: #166534;
+
+  --bio-amber-50: #fffbeb;
+  --bio-amber-100: #fef3c7;
+  --bio-amber-200: #fde68a;
+  --bio-amber-500: #f59e0b;
+  --bio-amber-700: #b45309;
+  --bio-amber-800: #92400e;
+
+  --bio-orange-100: #ffedd5;
+  --bio-orange-200: #fed7aa;
+  --bio-orange-700: #c2410c;
+
+  --bio-red-50: #fef2f2;
+  --bio-red-100: #fee2e2;
+  --bio-red-200: #fecaca;
+  --bio-red-300: #fca5a5;
+  --bio-red-500: #ef4444;
+  --bio-red-600: #dc2626;
+  --bio-red-700: #b91c1c;
+
+  --bio-purple-50: #faf5ff;
+  --bio-purple-200: #e9d5ff;
+  --bio-purple-600: #9333ea;
+  --bio-purple-700: #7e22ce;
+
+  /* ------------------------------------------------------------------
+   * Tier 2: 语义化 UI Tokens (Semantic)
+   * ------------------------------------------------------------------ */
+  --bg-page: var(--bio-slate-100);
+  --bg-surface: var(--bio-slate-50);
+  --bg-card: var(--bio-white);
+  --bg-subtle: var(--bio-slate-100);
+  --bg-hover: #f1f5f9;
+  --bg-sidebar: var(--bio-slate-900);
+  --bg-studio: var(--bio-slate-900);
+
+  --text-strong: var(--bio-slate-900);
+  --text-primary: var(--bio-slate-800);
+  --text-secondary: var(--bio-slate-600);
+  --text-muted: var(--bio-slate-500);
+  --text-subtle: var(--bio-slate-400);
+
+  --border-light: var(--bio-slate-100);
+  --border-color: var(--bio-slate-200);
+  --border-strong: var(--bio-slate-300);
+
+  --accent-blue: var(--bio-blue-600);
+  --accent-blue-hover: var(--bio-blue-700);
+  --accent-blue-soft: var(--bio-blue-50);
+  --accent-blue-border: var(--bio-blue-200);
+  --accent-green: var(--bio-emerald-500);
+  --accent-orange: var(--bio-amber-500);
+  --accent-red: var(--bio-red-500);
+
+  /* 语义别名（兼容存量样式） */
+  --primary-color: var(--accent-blue);
+  --success-color: var(--accent-green);
+  --warning-color: var(--accent-orange);
+  --error-color: var(--accent-red);
+
+  /* 通用 Tone 映射（供 BioAlertBanner / BioMetricStrip / BioStatusBadge 共用） */
+  --tone-info-bg: var(--bio-blue-50);
+  --tone-info-border: var(--bio-blue-200);
+  --tone-info-fg: var(--bio-blue-800);
+  --tone-info-accent: var(--bio-blue-600);
+
+  --tone-success-bg: var(--bio-emerald-50);
+  --tone-success-border: var(--bio-emerald-200);
+  --tone-success-fg: var(--bio-emerald-800);
+  --tone-success-accent: var(--bio-emerald-500);
+
+  --tone-warning-bg: var(--bio-amber-50);
+  --tone-warning-border: var(--bio-amber-200);
+  --tone-warning-fg: var(--bio-amber-800);
+  --tone-warning-accent: var(--bio-amber-500);
+
+  --tone-error-bg: var(--bio-red-50);
+  --tone-error-border: var(--bio-red-200);
+  --tone-error-fg: var(--bio-red-700);
+  --tone-error-accent: var(--bio-red-500);
+
+  --tone-neutral-bg: var(--bio-slate-100);
+  --tone-neutral-border: var(--bio-slate-200);
+  --tone-neutral-fg: var(--bio-slate-600);
+  --tone-neutral-accent: var(--bio-slate-400);
+
+  --tone-teal-bg: var(--bio-teal-50);
+  --tone-teal-border: var(--bio-teal-200);
+  --tone-teal-fg: var(--bio-teal-700);
+  --tone-teal-accent: var(--bio-teal-600);
+
+  --tone-purple-bg: var(--bio-purple-50);
+  --tone-purple-border: var(--bio-purple-200);
+  --tone-purple-fg: var(--bio-purple-700);
+  --tone-purple-accent: var(--bio-purple-600);
+
+  /* 任务生命周期状态色 */
+  --status-completed-bg: var(--bio-emerald-100);
+  --status-completed-fg: var(--bio-emerald-700);
+  --status-completed-border: var(--bio-emerald-200);
+  --status-running-bg: var(--bio-blue-100);
+  --status-running-fg: var(--bio-blue-700);
+  --status-running-border: var(--bio-blue-200);
+  --status-queued-bg: var(--bio-amber-100);
+  --status-queued-fg: var(--bio-amber-700);
+  --status-queued-border: var(--bio-amber-200);
+  --status-failed-bg: var(--bio-red-100);
+  --status-failed-fg: var(--bio-red-700);
+  --status-failed-border: var(--bio-red-200);
+  --status-paused-bg: var(--bio-orange-100);
+  --status-paused-fg: var(--bio-orange-700);
+  --status-paused-border: var(--bio-orange-200);
+  --status-cancelled-bg: var(--bio-slate-100);
+  --status-cancelled-fg: var(--bio-slate-600);
+  --status-cancelled-border: var(--bio-slate-200);
+
+  /* ------------------------------------------------------------------
+   * Tier 3: 排版、圆角、阴影、遮罩与动效
+   * ------------------------------------------------------------------ */
+  --font-sans: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+
+  /* 克制的科研级多层阴影 */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.08), 0 2px 4px -2px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 16px 36px -6px rgba(15, 23, 42, 0.16), 0 4px 10px -2px rgba(15, 23, 42, 0.06);
+  --shadow-focus: 0 0 0 3px rgba(37, 99, 235, 0.16);
+  --shadow-primary-btn: 0 1px 2px rgba(37, 99, 235, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+
+  --backdrop-bg: rgba(15, 23, 42, 0.42);
+  --backdrop-blur: blur(3px);
+
+  --bio-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --bio-transition-fast: 140ms var(--bio-ease);
+  --bio-transition-base: 200ms var(--bio-ease);
+
+  /* 标准滚动条语义变量（满足 WCAG 1.4.11 >= 3:1 非文本对比度） */
+  --scrollbar-thumb: var(--bio-slate-500);
+  --scrollbar-track: var(--bio-slate-200);
+
+  /* 间距 */
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 32px;
+}

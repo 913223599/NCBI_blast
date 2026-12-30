@@ -84,72 +84,74 @@ const showDot = computed(() => {
   align-items: center;
   gap: 5px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1.25;
   white-space: nowrap;
   flex-shrink: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   border: 1px solid transparent;
   box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
 }
 .bio-status-badge.is-pill {
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
 .bio-status-badge.size-xs {
   font-size: 10px;
-  padding: 1px 6px;
+  padding: 1.5px 6px;
 }
 .bio-status-badge.size-sm {
   font-size: 11px;
-  padding: 2px 8px;
+  padding: 2.5px 9px;
 }
 .bio-status-badge.size-md {
   font-size: 12px;
-  padding: 4px 11px;
+  padding: 4px 12px;
 }
 
 .bio-status-badge.tone-completed {
-  background: var(--status-completed-bg, #dcfce7);
-  color: var(--status-completed-fg, #15803d);
-  border-color: var(--status-completed-border, #bbf7d0);
+  background: var(--status-completed-bg);
+  color: var(--status-completed-fg);
+  border-color: var(--status-completed-border);
 }
 .bio-status-badge.tone-running {
-  background: var(--status-running-bg, #dbeafe);
-  color: var(--status-running-fg, #1d4ed8);
-  border-color: var(--status-running-border, #bfdbfe);
+  background: var(--status-running-bg);
+  color: var(--status-running-fg);
+  border-color: var(--status-running-border);
 }
 .bio-status-badge.tone-queued,
 .bio-status-badge.tone-warning {
-  background: var(--status-queued-bg, #fef3c7);
-  color: var(--status-queued-fg, #b45309);
-  border-color: var(--status-queued-border, #fde68a);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  border-color: var(--status-queued-border);
 }
 .bio-status-badge.tone-failed {
-  background: var(--status-failed-bg, #fee2e2);
-  color: var(--status-failed-fg, #b91c1c);
-  border-color: var(--status-failed-border, #fecaca);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  border-color: var(--status-failed-border);
 }
 .bio-status-badge.tone-paused {
-  background: var(--status-paused-bg, #ffedd5);
-  color: var(--status-paused-fg, #c2410c);
-  border-color: var(--status-paused-border, #fed7aa);
+  background: var(--status-paused-bg);
+  color: var(--status-paused-fg);
+  border-color: var(--status-paused-border);
 }
 .bio-status-badge.tone-cancelled,
 .bio-status-badge.tone-neutral {
-  background: var(--status-cancelled-bg, #f1f5f9);
-  color: var(--status-cancelled-fg, #475569);
-  border-color: var(--status-cancelled-border, #e2e8f0);
+  background: var(--status-cancelled-bg);
+  color: var(--status-cancelled-fg);
+  border-color: var(--status-cancelled-border);
 }
 .bio-status-badge.tone-info {
-  background: #eff6ff;
-  color: #2563eb;
-  border-color: #bfdbfe;
+  background: var(--tone-info-bg);
+  color: var(--accent-blue);
+  border-color: var(--tone-info-border);
 }
 
 .bio-status-dot {
+  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: currentColor;
-  animation: bio-pulse 1.5s ease-in-out infinite;
+  animation: bio-pulse 1.6s ease-in-out infinite;
 }
 </style>

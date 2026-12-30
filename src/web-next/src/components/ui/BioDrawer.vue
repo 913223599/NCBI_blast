@@ -124,7 +124,8 @@ onUnmounted(() => {
   position: fixed;
   inset: 0;
   z-index: 1200;
-  background: rgba(15, 23, 42, 0.42);
+  background: var(--backdrop-bg);
+  backdrop-filter: var(--backdrop-blur);
   display: flex;
   overscroll-behavior: contain;
 }
@@ -137,15 +138,17 @@ onUnmounted(() => {
 .bio-drawer-panel {
   height: 100%;
   max-width: calc(100% - 24px);
-  background: var(--bg-card, #ffffff);
+  background: var(--bg-card);
   display: flex;
   flex-direction: column;
-  box-shadow: -8px 0 28px rgba(15, 23, 42, 0.18);
+  border-inline-start: 1px solid var(--border-color);
+  box-shadow: var(--shadow-lg);
   min-width: 0;
   box-sizing: border-box;
 }
 .bio-drawer-panel.side-left {
-  box-shadow: 8px 0 28px rgba(15, 23, 42, 0.18);
+  border-inline-start: none;
+  border-inline-end: 1px solid var(--border-color);
 }
 .bio-drawer-panel.size-sm { width: 340px; }
 .bio-drawer-panel.size-md { width: 440px; }
@@ -157,9 +160,9 @@ onUnmounted(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border-color, #e2e8f0);
-  background: var(--bg-surface, #f8fafc);
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-surface);
   flex-shrink: 0;
 }
 .bio-drawer-heading {
@@ -170,12 +173,13 @@ onUnmounted(() => {
   margin: 0;
   font-size: 15px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
+  letter-spacing: -0.01em;
 }
 .bio-drawer-subtitle {
   margin: 3px 0 0;
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
 }
 .bio-drawer-head-right {
   display: flex;
@@ -184,20 +188,22 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 .bio-drawer-close {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: #64748b;
+  color: var(--text-muted);
   width: 28px;
   height: 28px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition: background-color var(--bio-transition-fast), border-color var(--bio-transition-fast), color var(--bio-transition-fast);
 }
 .bio-drawer-close:hover {
-  background: #e2e8f0;
-  color: #0f172a;
+  background: var(--bg-subtle);
+  border-color: var(--border-color);
+  color: var(--text-strong);
 }
 .bio-drawer-body {
   flex: 1;
@@ -216,16 +222,30 @@ onUnmounted(() => {
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 18px;
-  border-top: 1px solid var(--border-color, #e2e8f0);
-  background: var(--bg-surface, #f8fafc);
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-surface);
   flex-shrink: 0;
 }
 .bio-drawer-fade-enter-active,
 .bio-drawer-fade-leave-active {
-  transition: opacity 0.18s ease;
+  transition: opacity var(--bio-transition-base);
 }
 .bio-drawer-fade-enter-from,
 .bio-drawer-fade-leave-to {
   opacity: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bio-drawer-fade-enter-active .bio-drawer-panel,
+  .bio-drawer-fade-leave-active .bio-drawer-panel {
+    transition: transform var(--bio-transition-base);
+  }
+  .bio-drawer-fade-enter-from .bio-drawer-panel.side-right,
+  .bio-drawer-fade-leave-to .bio-drawer-panel.side-right {
+    transform: translateX(28px);
+  }
+  .bio-drawer-fade-enter-from .bio-drawer-panel.side-left,
+  .bio-drawer-fade-leave-to .bio-drawer-panel.side-left {
+    transform: translateX(-28px);
+  }
 }
 </style>

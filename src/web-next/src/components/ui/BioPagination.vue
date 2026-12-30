@@ -16,7 +16,13 @@ const props = withDefaults(
     summaryText?: string
     loading?: boolean
     compact?: boolean
+    prevLabel?: string
+    nextLabel?: string
+    indicatorText?: string
     barTestId?: string
+    infoTestId?: string
+    sizeSelectTestId?: string
+    indicatorTestId?: string
     prevTestId?: string
     nextTestId?: string
   }>(),
@@ -27,7 +33,13 @@ const props = withDefaults(
     summaryText: '',
     loading: false,
     compact: false,
+    prevLabel: '上一页',
+    nextLabel: '下一页',
+    indicatorText: '',
     barTestId: undefined,
+    infoTestId: undefined,
+    sizeSelectTestId: undefined,
+    indicatorTestId: undefined,
     prevTestId: undefined,
     nextTestId: undefined,
   }
@@ -90,7 +102,7 @@ function handleSizeChange(ev: Event): void {
     :data-testid="barTestId"
     aria-label="分页导航"
   >
-    <div class="bio-pg-info">
+    <div class="bio-pg-info" :data-testid="infoTestId">
       <slot name="summary">
         <template v-if="summaryText">{{ summaryText }}</template>
         <template v-else>
@@ -106,6 +118,7 @@ function handleSizeChange(ev: Event): void {
           :value="pageSize"
           :disabled="loading"
           class="bio-pg-select"
+          :data-testid="sizeSelectTestId"
           aria-label="每页显示条数"
           @change="handleSizeChange"
         >
@@ -132,7 +145,7 @@ function handleSizeChange(ev: Event): void {
           :disabled="loading || safePage <= 1"
           @click="goPage(safePage - 1)"
         >
-          上一页
+          {{ prevLabel }}
         </button>
 
         <template v-if="showPageNumbers">
@@ -151,7 +164,9 @@ function handleSizeChange(ev: Event): void {
             </button>
           </template>
         </template>
-        <span v-else class="bio-pg-indicator">第 {{ safePage }} / {{ totalPages }} 页</span>
+        <span v-else class="bio-pg-indicator" :data-testid="indicatorTestId">
+          {{ indicatorText || `第 ${safePage} / ${totalPages} 页` }}
+        </span>
 
         <button
           type="button"
@@ -160,7 +175,7 @@ function handleSizeChange(ev: Event): void {
           :disabled="loading || safePage >= totalPages"
           @click="goPage(safePage + 1)"
         >
-          下一页
+          {{ nextLabel }}
         </button>
         <button
           v-if="showFirstLast"
@@ -183,17 +198,17 @@ function handleSizeChange(ev: Event): void {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 9px 14px;
-  background: var(--bg-surface, #f8fafc);
-  border-top: 1px solid var(--border-color, #e2e8f0);
+  padding: 10px 14px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-color);
   font-size: 12px;
-  color: #475569;
+  color: var(--text-secondary);
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
 }
 .bio-pagination.is-compact {
-  padding: 6px 10px;
+  padding: 6px 8px;
   background: transparent;
   border-top: none;
   gap: 8px;
@@ -202,7 +217,7 @@ function handleSizeChange(ev: Event): void {
   font-variant-numeric: tabular-nums;
 }
 .bio-pg-info strong {
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .bio-pg-controls {
   display: flex;
@@ -216,12 +231,18 @@ function handleSizeChange(ev: Event): void {
   gap: 6px;
 }
 .bio-pg-select {
-  padding: 3px 6px;
-  border: 1px solid #cbd5e1;
-  border-radius: 5px;
-  background: #ffffff;
+  padding: 3.5px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
   font-size: 12px;
-  color: #334155;
+  color: var(--bio-slate-700);
+  transition: border-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
+}
+.bio-pg-select:focus {
+  outline: none;
+  border-color: var(--accent-blue);
+  box-shadow: var(--shadow-focus);
 }
 .bio-pg-buttons {
   display: inline-flex;
@@ -232,36 +253,40 @@ function handleSizeChange(ev: Event): void {
 .bio-pg-btn {
   min-width: 28px;
   padding: 4px 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 5px;
-  background: #ffffff;
-  color: #334155;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--bio-slate-700);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+  box-shadow: var(--shadow-xs);
+  transition: background-color var(--bio-transition-fast), border-color var(--bio-transition-fast), color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
 }
 .bio-pg-btn:hover:not(:disabled) {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #2563eb;
+  background: var(--tone-info-bg);
+  border-color: var(--bio-blue-300);
+  color: var(--accent-blue);
 }
 .bio-pg-btn.active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+  color: var(--bio-white);
   font-weight: 600;
+  box-shadow: var(--shadow-primary-btn);
 }
 .bio-pg-btn:disabled {
   opacity: 0.45;
+  box-shadow: none;
   cursor: not-allowed;
 }
 .bio-pg-ellipsis {
   padding: 0 4px;
-  color: #94a3b8;
+  color: var(--text-subtle);
 }
 .bio-pg-indicator {
   font-size: 12px;
-  color: #475569;
+  color: var(--text-secondary);
   padding: 0 4px;
   font-variant-numeric: tabular-nums;
 }

@@ -239,14 +239,14 @@ onUnmounted(() => {
 <style scoped>
 .bio-dialog {
   padding: 0;
-  border: 1px solid var(--border-color, #e2e8f0);
-  border-radius: var(--radius-lg, 12px);
-  background: var(--bg-card, #ffffff);
-  color: var(--text-primary, #1e293b);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl);
+  background: var(--bg-card);
+  color: var(--text-primary);
   margin: auto;
   max-height: min(88dvh, 860px);
   width: calc(100% - 32px);
-  box-shadow: var(--shadow-lg, 0 12px 28px rgba(15, 23, 42, 0.14));
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
   box-sizing: border-box;
 }
@@ -264,7 +264,8 @@ onUnmounted(() => {
   overscroll-behavior: contain;
 }
 .bio-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.48);
+  background: var(--backdrop-bg);
+  backdrop-filter: var(--backdrop-blur);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -283,7 +284,8 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 12px;
   padding: 16px 20px;
-  border-bottom: 1px solid var(--border-color, #e2e8f0);
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-card);
   flex-shrink: 0;
 }
 .bio-dialog-heading {
@@ -294,31 +296,34 @@ onUnmounted(() => {
   margin: 0;
   font-size: 1rem;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
+  letter-spacing: -0.01em;
   line-height: 1.35;
 }
 .bio-dialog-subtitle {
   margin: 4px 0 0;
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted);
   line-height: 1.45;
 }
 .bio-dialog-close {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: #64748b;
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
+  color: var(--text-muted);
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background-color var(--bio-transition-fast), border-color var(--bio-transition-fast), color var(--bio-transition-fast);
 }
 .bio-dialog-close:hover {
-  background: #f1f5f9;
-  color: #0f172a;
+  background: var(--bg-subtle);
+  border-color: var(--border-color);
+  color: var(--text-strong);
 }
 .bio-dialog-body {
   flex: 1;
@@ -337,8 +342,8 @@ onUnmounted(() => {
   justify-content: flex-end;
   gap: 10px;
   padding: 12px 20px;
-  border-top: 1px solid var(--border-color, #e2e8f0);
-  background: var(--bg-surface, #f8fafc);
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-surface);
   flex-shrink: 0;
 }
 </style>

@@ -91,17 +91,22 @@ const emit = defineEmits<{
   }
 }
 .bio-metric-card {
-  background: var(--bg-card, #ffffff);
-  border: 1px solid var(--border-color, #e2e8f0);
-  border-left: 3px solid #2563eb;
-  border-radius: var(--radius-md, 8px);
-  padding: 10px 12px;
+  --_metric-accent: var(--tone-info-accent);
+  --_metric-bg: var(--tone-info-bg);
+
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-inline-start: 3px solid var(--_metric-accent);
+  border-radius: var(--radius-md);
+  padding: 11px 14px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   text-align: left;
   min-width: 0;
   box-sizing: border-box;
+  box-shadow: var(--shadow-xs);
+  transition: border-color var(--bio-transition-fast), background-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast), transform var(--bio-transition-fast);
 }
 .bio-metric-head {
   display: flex;
@@ -109,52 +114,57 @@ const emit = defineEmits<{
   gap: 6px;
 }
 .bio-metric-strip.is-compact .bio-metric-card {
-  padding: 8px 10px;
+  padding: 8px 11px;
+  gap: 2px;
 }
 .bio-metric-card.is-clickable {
   cursor: pointer;
-  transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
 }
 .bio-metric-card.is-clickable:hover {
-  border-color: #93c5fd;
-  background: #fafcff;
+  border-color: var(--bio-blue-300);
+  border-inline-start-color: var(--_metric-accent);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
 }
 .bio-metric-card.is-active {
-  background: #eff6ff;
-  box-shadow: 0 0 0 1px #2563eb inset;
+  background: var(--_metric-bg);
+  border-color: var(--_metric-accent);
+  box-shadow: var(--shadow-xs);
 }
 
-.bio-metric-card.tone-blue { border-left-color: #2563eb; }
-.bio-metric-card.tone-green { border-left-color: #16a34a; }
-.bio-metric-card.tone-teal { border-left-color: #0d9488; }
-.bio-metric-card.tone-amber { border-left-color: #d97706; }
-.bio-metric-card.tone-red { border-left-color: #dc2626; }
-.bio-metric-card.tone-purple { border-left-color: #7c3aed; }
-.bio-metric-card.tone-slate { border-left-color: #64748b; }
+.bio-metric-card.tone-blue { --_metric-accent: var(--tone-info-accent); --_metric-bg: var(--tone-info-bg); }
+.bio-metric-card.tone-green { --_metric-accent: var(--tone-success-accent); --_metric-bg: var(--tone-success-bg); }
+.bio-metric-card.tone-teal { --_metric-accent: var(--tone-teal-accent); --_metric-bg: var(--tone-teal-bg); }
+.bio-metric-card.tone-amber { --_metric-accent: var(--tone-warning-accent); --_metric-bg: var(--tone-warning-bg); }
+.bio-metric-card.tone-red { --_metric-accent: var(--tone-error-accent); --_metric-bg: var(--tone-error-bg); }
+.bio-metric-card.tone-purple { --_metric-accent: var(--tone-purple-accent); --_metric-bg: var(--tone-purple-bg); }
+.bio-metric-card.tone-slate { --_metric-accent: var(--tone-neutral-accent); --_metric-bg: var(--tone-neutral-bg); }
 
 .bio-metric-label {
-  font-size: 11px;
-  color: #64748b;
+  font-size: 11.5px;
+  color: var(--text-muted);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .bio-metric-value {
-  font-size: 19px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   line-height: 1.25;
-  color: #0f172a;
+  color: var(--text-strong);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .bio-metric-strip.is-compact .bio-metric-value {
-  font-size: 16px;
+  font-size: 16.5px;
 }
 .bio-metric-sub {
-  font-size: 10.5px;
-  color: #94a3b8;
+  font-size: 11px;
+  color: var(--text-subtle);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

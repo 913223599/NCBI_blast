@@ -1,23 +1,24 @@
 /* ==========================================================================
  * NCBI Bio-Station 共享工作台设计基座样式 (workbench-shared.css)
- * 统一沉淀全站高频复用的卡片、标签页、拖拽上传区、表单控件、按钮、徽章、
- * KPI 看板与弹窗布局类，消除跨组件 CSS 重复并确保视觉一致性。
+ * 统一引用 ./tokens.css 语义变量，提供卡片、标签、控件、按钮、徽章、
+ * KPI 看板与弹窗布局类，消除跨组件 CSS 硬编码与重复。
  * ========================================================================== */
 
 .wb-card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  box-shadow: var(--shadow-xs);
 }
 
 .wb-surface-muted {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 12px;
 }
 
@@ -29,20 +30,21 @@
 
 .wb-tab-btn {
   padding: 6px 12px;
-  border-radius: 8px;
-  border: 1px solid #cbd5e1;
-  background: #f8fafc;
-  color: #475569;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
   font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 0.16s, border-color 0.16s, color 0.16s;
+  transition: background-color var(--bio-transition-fast), border-color var(--bio-transition-fast), color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
 }
 
 .wb-tab-btn.active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+  color: var(--bio-white);
+  box-shadow: var(--shadow-xs);
 }
 
 .wb-tab-btn.soft {
@@ -51,33 +53,41 @@
 }
 
 .wb-tab-btn.soft.active {
-  background: #eff6ff;
-  border-color: #bfdbfe;
-  color: #2563eb;
+  background: var(--tone-info-bg);
+  border-color: var(--tone-info-border);
+  color: var(--accent-blue);
 }
 
 .wb-input,
 .wb-select,
 .wb-textarea {
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
   padding: 6px 10px;
   font-size: 0.84rem;
-  color: #0f172a;
-  background: #ffffff;
+  color: var(--text-strong);
+  background: var(--bg-card);
   box-sizing: border-box;
+  transition: border-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
+}
+
+.wb-input:hover:not(:disabled),
+.wb-select:hover:not(:disabled),
+.wb-textarea:hover:not(:disabled) {
+  border-color: var(--bio-slate-400);
 }
 
 .wb-input:focus,
 .wb-select:focus,
 .wb-textarea:focus {
   outline: none;
-  border-color: #2563eb;
+  border-color: var(--accent-blue);
+  box-shadow: var(--shadow-focus);
 }
 
 .wb-textarea {
   width: 100%;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   resize: vertical;
 }
 
@@ -86,23 +96,25 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: none;
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
   padding: 8px 18px;
-  background: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  color: var(--bio-white);
   font-size: 0.86rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 0.16s, opacity 0.16s;
+  box-shadow: var(--shadow-primary-btn);
+  transition: background-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast), opacity var(--bio-transition-fast);
 }
 
 .wb-btn-primary:hover:not(:disabled) {
-  background: #1d4ed8;
+  background: var(--accent-blue-hover);
 }
 
 .wb-btn-primary:disabled {
-  background: #94a3b8;
+  background: var(--bio-slate-400);
+  box-shadow: none;
   opacity: 0.65;
   cursor: not-allowed;
 }
@@ -113,41 +125,54 @@
   justify-content: center;
   gap: 5px;
   padding: 5px 11px;
-  border-radius: 7px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #334155;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--bio-slate-700);
   font-size: 0.78rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 0.16s, border-color 0.16s, color 0.16s;
+  box-shadow: var(--shadow-xs);
+  transition: background-color var(--bio-transition-fast), border-color var(--bio-transition-fast), color var(--bio-transition-fast);
 }
 
 .wb-btn-outline:hover:not(:disabled) {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #2563eb;
+  background: var(--tone-info-bg);
+  border-color: var(--bio-blue-300);
+  color: var(--accent-blue);
+}
+
+.wb-btn-outline:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .wb-btn-outline.danger {
-  color: #dc2626;
-  border-color: #fecaca;
+  color: var(--bio-red-600);
+  border-color: var(--tone-error-border);
 }
 
 .wb-btn-outline.danger:hover:not(:disabled) {
-  background: #fef2f2;
-  border-color: #fca5a5;
-  color: #b91c1c;
+  background: var(--tone-error-bg);
+  border-color: var(--bio-red-300);
+  color: var(--tone-error-fg);
 }
 
 .wb-btn-link {
   border: none;
   background: transparent;
-  color: #2563eb;
+  color: var(--accent-blue);
   font-size: 0.82rem;
   font-weight: 600;
   cursor: pointer;
   padding: 0;
+  transition: color var(--bio-transition-fast);
+}
+
+.wb-btn-link:hover:not(:disabled) {
+  color: var(--accent-blue-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .wb-chip {
@@ -157,40 +182,45 @@
   font-size: 0.72rem;
   font-weight: 600;
   padding: 2px 8px;
-  border-radius: 999px;
-  background: #f1f5f9;
-  color: #475569;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--tone-neutral-border);
+  background: var(--tone-neutral-bg);
+  color: var(--tone-neutral-fg);
 }
 
 .wb-chip.ok {
-  background: #dcfce7;
-  color: #15803d;
+  background: var(--status-completed-bg);
+  border-color: var(--status-completed-border);
+  color: var(--status-completed-fg);
 }
 
 .wb-chip.warn {
-  background: #fee2e2;
-  color: #b91c1c;
+  background: var(--status-failed-bg);
+  border-color: var(--status-failed-border);
+  color: var(--status-failed-fg);
 }
 
 .wb-chip.info {
-  background: #eff6ff;
-  color: #2563eb;
+  background: var(--tone-info-bg);
+  border-color: var(--tone-info-border);
+  color: var(--accent-blue);
 }
 
 .wb-drop-zone {
-  border: 2px dashed #cbd5e1;
-  border-radius: 10px;
-  padding: 18px 14px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: 20px 16px;
   text-align: center;
-  background: #f8fafc;
+  background: var(--bg-surface);
   cursor: pointer;
-  transition: border-color 0.16s, background-color 0.16s;
+  transition: border-color var(--bio-transition-fast), background-color var(--bio-transition-fast), box-shadow var(--bio-transition-fast);
 }
 
 .wb-drop-zone:hover,
 .wb-drop-zone.dragging {
-  border-color: #2563eb;
-  background: #eff6ff;
+  border-color: var(--accent-blue);
+  background: var(--tone-info-bg);
+  box-shadow: var(--shadow-focus);
 }
 
 .wb-kpi-grid {
@@ -200,26 +230,27 @@
 }
 
 .wb-kpi-card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 14px 16px;
+  box-shadow: var(--shadow-xs);
 }
 
 .wb-kpi-card.primary {
-  border-color: #93c5fd;
-  background: #f8faff;
+  border-color: var(--bio-blue-300);
+  background: var(--tone-info-bg);
 }
 
 .wb-kpi-card.success {
-  border-color: #a7f3d0;
-  background: #f0fdf4;
+  border-color: var(--bio-emerald-300);
+  background: var(--tone-success-bg);
 }
 
 .wb-dialog-content {
-  background: #ffffff;
-  border-radius: 12px;
-  max-height: 85vh;
+  background: var(--bg-card);
+  border-radius: var(--radius-lg);
+  max-height: 85dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -229,21 +260,21 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 18px 24px;
-  border-bottom: 1px solid #e2e8f0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-color);
 }
 
 .wb-dialog-body {
   flex: 1;
   overflow-y: auto;
-  padding: 20px 24px;
+  padding: 18px 20px;
 }
 
 .wb-dialog-footer {
   display: flex;
   justify-content: flex-end;
-  gap: 12px;
-  padding: 14px 24px;
-  border-top: 1px solid #e2e8f0;
-  background: #f8fafc;
+  gap: 10px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-surface);
 }
