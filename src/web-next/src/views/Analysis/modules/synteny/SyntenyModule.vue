@@ -50,7 +50,7 @@ const {
     layout-mode="sticky"
     :compact="true"
     sidebar-title="共线性历史"
-    :sidebar-width="252"
+    :sidebar-width="268"
     :queue-count="queueStatus.waiting_count || 0"
     :queue-count-text="`排队中 ${queueStatus.waiting_count || 0}`"
     new-button-label="新建比较"

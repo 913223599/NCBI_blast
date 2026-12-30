@@ -153,49 +153,57 @@ async function handleDelete(item: SyntenyHistoryItem): Promise<void> {
 <style scoped>
 .syn-history-wrap {
   padding: 8px;
+  min-width: 0;
+  box-sizing: border-box;
 }
 .syn-rename-input {
   width: 100%;
   min-width: 0;
   height: 24px;
   padding: 0 6px;
-  border: 1px solid #3b82f6;
-  border-radius: 4px;
+  border: 1px solid var(--accent-blue);
+  border-radius: var(--radius-xs);
   font-size: 12px;
+  color: var(--text-strong);
+  background: var(--bg-card);
   box-sizing: border-box;
 }
 .syn-chip {
   font-size: 10.5px;
-  color: #475569;
-  background: #f1f5f9;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
 }
 .syn-chip.inv {
-  background: #fee2e2;
-  color: #b91c1c;
+  background: var(--tone-error-bg);
+  color: var(--tone-error-fg);
   font-weight: 600;
 }
 .mini-act {
-  border: 1px solid #e2e8f0;
-  background: #ffffff;
-  color: #475569;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-secondary);
   font-size: 10.5px;
+  line-height: 1.4;
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 .mini-act:hover {
-  border-color: #93c5fd;
-  color: #2563eb;
+  border-color: var(--accent-blue-border);
+  color: var(--accent-blue);
 }
 .mini-act.warn {
-  color: #b45309;
-  border-color: #fde68a;
-  background: #fffbeb;
+  color: var(--tone-warning-fg);
+  border-color: var(--tone-warning-border);
+  background: var(--tone-warning-bg);
 }
 .mini-act.danger {
-  color: #dc2626;
-  border-color: #fecaca;
+  color: var(--tone-error-fg);
+  border-color: var(--tone-error-border);
 }
 </style>

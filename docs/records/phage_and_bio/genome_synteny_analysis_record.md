@@ -80,3 +80,6 @@
 3. **修复绘图工坊渲染标签退化为 `task_id` 与同名任务无法区分问题**：
    - `src/backend/routes/figure_studio.py` 构造 `SyntenyGenomeSource` 时改传 `label=""`，交由 `loader.py` 解析真实可读任务名（不再显示 `Assembly_1798559865819`）；
    - `src/analysis/synteny/engine.py` 新增 `_disambiguate_duplicate_labels()`，同批存在同名基因组时自动附加 `(<sample_type>·#<idx>)` 后缀便于图件区分，并补齐 `test_duplicate_genome_labels_disambiguated_and_studio_assembly_labels_resolved` 单测验证。
+4. **修复运行中历史卡片底部操作按钮溢出（公共底座根治 + Token 收敛）**：
+   - 根因：`WorkbenchHistoryCard.vue` 的 `.wb-hcard-foot` 缺少 `flex-wrap: wrap`，且 `.wb-hcard-actions` 固定 `flex-shrink: 0` 且无 `flex-wrap: wrap`，当共线性运行态同时展示「取消 / 复用 / 改名 / 删除」4 个按钮与时间戳时，「删除」按钮直接超出卡片右边框。
+   - 修复：在 `WorkbenchHistoryCard.vue` 为 `.wb-hcard-foot` 与 `.wb-hcard-actions` 补齐 `flex-wrap: wrap`、`max-width: 100%`、`min-width: 0` 与 `margin-inline-start: auto`（单行放得下时保持右对齐，放不下时自动折行右对齐，6 大分析工作台同步受益）；同步将 `SyntenyModule.vue` 侧栏宽度微调为 `268px`，为 `SyntenyHistoryPanel.vue` 与 `HistoryPanel.vue` 的迷你操作按钮补齐 `white-space: nowrap` 防折字并收敛硬编码色值至 `tokens.css` 语义令牌；在 `bioUiLibrary.test.ts` 新增防溢出回归守卫单测。

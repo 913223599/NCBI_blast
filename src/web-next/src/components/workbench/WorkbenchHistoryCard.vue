@@ -101,6 +101,7 @@ function isActiveRun(status?: string): boolean {
 .wb-hcard {
   flex: 0 0 auto;
   width: 100%;
+  max-width: 100%;
   min-width: 0;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
@@ -164,6 +165,8 @@ function isActiveRun(status?: string): boolean {
   align-items: center;
   flex-wrap: wrap;
   gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 10.5px;
   color: var(--text-muted);
   background: var(--bg-surface);
@@ -177,6 +180,8 @@ function isActiveRun(status?: string): boolean {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+  max-width: 100%;
 }
 .wb-hcard-progress-track {
   height: 4px;
@@ -205,19 +210,26 @@ function isActiveRun(status?: string): boolean {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   padding-top: 2px;
   min-width: 0;
+  max-width: 100%;
 }
 .wb-hcard-time {
   font-size: 10.5px;
   color: var(--text-subtle);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .wb-hcard-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 4px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  margin-inline-start: auto;
 }
 </style>

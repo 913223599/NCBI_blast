@@ -76,23 +76,27 @@ function statusLabel(status: string): string {
 .ph-tag {
   font-size: 10px;
   font-weight: 600;
-  color: #475569;
-  background: #f1f5f9;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
 }
 .btn-mini {
-  border: 1px solid #cbd5e1;
-  background: #fff;
-  color: #334155;
-  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border-radius: var(--radius-xs);
   padding: 2px 7px;
   font-size: 10px;
   font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 .btn-mini.danger {
-  color: #dc2626;
-  border-color: #fecaca;
+  color: var(--tone-error-fg);
+  border-color: var(--tone-error-border);
 }
 </style>

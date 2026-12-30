@@ -337,4 +337,21 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     expect(rawDialogViolations).toEqual([])
     expect(sharedTokenViolations).toEqual([])
   })
+
+  it('WorkbenchHistoryCard 底部操作区支持窄侧栏自动换行防溢出', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const cardPath = path.resolve(__dirname, '../../workbench/WorkbenchHistoryCard.vue')
+    const source = fs.readFileSync(cardPath, 'utf-8')
+    const styleMatch = source.match(/<style\b[^>]*>([\s\S]*?)<\/style>/)
+    const css = styleMatch?.[1] || ''
+
+    const footBlock = css.match(/\.wb-hcard-foot\s*\{([^}]*)\}/)?.[1] || ''
+    const actionsBlock = css.match(/\.wb-hcard-actions\s*\{([^}]*)\}/)?.[1] || ''
+
+    expect(footBlock).toMatch(/flex-wrap\s*:\s*wrap/)
+    expect(actionsBlock).toMatch(/flex-wrap\s*:\s*wrap/)
+    expect(actionsBlock).toMatch(/max-width\s*:\s*100%/)
+    expect(actionsBlock).not.toMatch(/flex-shrink\s*:\s*0/)
+  })
 })
