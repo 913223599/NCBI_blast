@@ -185,7 +185,7 @@
   "studio.abundance.granularity_product": "By specific gene product",
   "studio.abundance.chk_hypothetical": "Include hypothetical / unknown proteins",
   "studio.abundance.gbk_hint": "Upload an annotated GenBank file (.gbk / .gb) to summarize functional gene counts.",
-  "studio.abundance.highlight_label": "Highlight terms in red (comma or newline separated)",
+  "studio.abundance.highlight_label": "Highlight terms in red (separated by , or ;)",
   "studio.abundance.highlight_placeholder": "e.g., antioxidant activity, Lysis",
   "studio.abundance.xscale_label": "X-Axis Scale",
   "studio.abundance.xscale_free": "Independent per column (multi-metric)",

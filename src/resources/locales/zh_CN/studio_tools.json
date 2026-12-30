@@ -185,7 +185,7 @@
   "studio.abundance.granularity_product": "按具体基因产物汇总",
   "studio.abundance.chk_hypothetical": "包含假设蛋白（Hypothetical / 未知功能）",
   "studio.abundance.gbk_hint": "上传带 CDS 注释的 GenBank 文件（.gbk / .gb），自动统计功能基因分布。",
-  "studio.abundance.highlight_label": "标红高亮的关键条目（逗号或换行分隔）",
+  "studio.abundance.highlight_label": "标红高亮的关键条目（英文逗号或英文分号分隔）",
   "studio.abundance.highlight_placeholder": "如 antioxidant activity, Lysis",
   "studio.abundance.xscale_label": "横轴刻度",
   "studio.abundance.xscale_free": "各列独立刻度（推荐多指标）",

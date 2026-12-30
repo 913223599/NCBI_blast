@@ -103,7 +103,7 @@ export function summarizeGeneAbundanceCsv(csvText: string): GeneAbundanceCsvSumm
 export function parseHighlightTerms(raw: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const part of raw.split(/[\n,，;；]+/)) {
+  for (const part of raw.split(/[,;]+/)) {
     const trimmed = part.trim()
     if (!trimmed) continue
     const key = trimmed.toLowerCase()

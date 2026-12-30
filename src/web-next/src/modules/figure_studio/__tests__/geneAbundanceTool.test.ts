@@ -96,13 +96,14 @@ describe('基因类别丰度分面条形图工具与表格解析', () => {
     expect(ungrouped?.colNames).toEqual(['z4-27', 'k13-2'])
   })
 
-  it('2. 应正确拆分中英文逗号与换行分隔的高亮条目', () => {
-    expect(parseHighlightTerms('antioxidant activity, Lysis，尾部\nTail Fiber')).toEqual([
+  it('2. 应仅按英文逗号或英文分号分隔高亮条目并去重', () => {
+    expect(parseHighlightTerms('antioxidant activity, Lysis; Tail Fiber, lysis')).toEqual([
       'antioxidant activity',
       'Lysis',
-      '尾部',
       'Tail Fiber',
     ])
+    // 中文逗号不作为分隔符，保留在原条目内
+    expect(parseHighlightTerms('基因A，说明; 基因B')).toEqual(['基因A，说明', '基因B'])
   })
 
   it('3. 点击载入 GO 示例与自定义表格渲染应向后端传递正确参数', async () => {
