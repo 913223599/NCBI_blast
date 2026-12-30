@@ -227,22 +227,31 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     // 校验全仓：
     // 1. 原生 <dialog> 不含冗余 role="dialog" 或 aria-modal；
     // 2. 模板中无伪弹窗 role="dialog" / aria-modal；
-    // 3. 禁止新增手写 modal-backdrop / modal-overlay / drawer-overlay / drawer-backdrop（唯一白名单：embedded 双态 DiversityAnalysisModal）
-    // 4. Vue SFC 与外部 CSS 禁重复声明 @keyframes spin / spin-kf，且外置 CSS 禁残留手写全屏遮罩类
+    // 3. 禁止新增手写 modal-backdrop / modal-overlay / drawer-overlay / drawer-backdrop（唯一白名单：embedded 双态 DiversityAnalysisModal）；
+    // 4. Vue SFC 与外部 CSS 禁重复声明任何 @keyframes *spin*（统一复用 global.css 的 bio-spin）；
+    // 5. 模板禁残留手写 dr-banner，非白名单禁止新增常规原生 <dialog> 标签（须复用 BioDialog）。
     const srcRoot = path.resolve(__dirname, '../../..')
     const dialogTagRe = /<dialog\b[^>]*>/g
     const pseudoDialogRe = /<(?!dialog\b)[a-zA-Z0-9-]+\b[^>]*\b(?:role\s*=\s*["']dialog["']|aria-modal\s*=)[^>]*>/g
     const handOverlayRe = /<div\b[^>]*class\s*=\s*["'](?:[^"']*\s)?(?:modal-backdrop|modal-overlay|drawer-overlay|drawer-backdrop)(?:\s[^"']*)?["'][^>]*>/g
-    const dupSpinRe = /@keyframes\s+(?:spin|spin-kf)\b/
+    const dupSpinRe = /@keyframes\s+[\w-]*spin[\w-]*/
+    const drBannerRe = /\bdr-banner\b/
     const deadCssOverlayRe = /\.(?:modal-backdrop|modal-overlay|drawer-overlay|drawer-backdrop|order-overlay|group-modal-backdrop|wb-dialog-overlay)\s*\{/
     const overlayAllowlist = new Set(['components/blast/DiversityAnalysisModal.vue'])
     const cssOverlayAllowlist = new Set(['components/blast/diversity/styles/shell.css'])
+    const rawDialogAllowlist = new Set([
+      'components/ui/BioDialog.vue',
+      'components/common/AppConfirmDialog.vue',
+      'components/common/CommandPaletteDialog.vue',
+    ])
 
     const violations: string[] = []
     const pseudoViolations: string[] = []
     const overlayViolations: string[] = []
     const spinViolations: string[] = []
     const deadCssOverlayViolations: string[] = []
+    const drBannerViolations: string[] = []
+    const rawDialogViolations: string[] = []
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === '__tests__' || entry.name === 'node_modules') continue
@@ -261,6 +270,9 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
           if (!cssOverlayAllowlist.has(rel) && deadCssOverlayRe.test(css)) {
             deadCssOverlayViolations.push(rel)
           }
+          if (drBannerRe.test(css)) {
+            drBannerViolations.push(rel)
+          }
           continue
         }
         if (!entry.name.endsWith('.vue')) continue
@@ -273,6 +285,9 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
           if (/\brole\s*=\s*["']dialog["']/.test(tag) || /\baria-modal\b/.test(tag)) {
             violations.push(`${rel}: ${tag}`)
           }
+        }
+        if (matches.length > 0 && !rawDialogAllowlist.has(rel)) {
+          rawDialogViolations.push(rel)
         }
         const pseudoMatches = tpl.match(pseudoDialogRe) || []
         for (const tag of pseudoMatches) {
@@ -287,6 +302,9 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
         if (dupSpinRe.test(content)) {
           spinViolations.push(rel)
         }
+        if (drBannerRe.test(tpl)) {
+          drBannerViolations.push(rel)
+        }
       }
     }
     walk(srcRoot)
@@ -295,5 +313,7 @@ describe('BioUI 基础原语组件库 (components/ui)', () => {
     expect(overlayViolations).toEqual([])
     expect(spinViolations).toEqual([])
     expect(deadCssOverlayViolations).toEqual([])
+    expect(drBannerViolations).toEqual([])
+    expect(rawDialogViolations).toEqual([])
   })
 })

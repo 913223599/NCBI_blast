@@ -105,3 +105,27 @@
 - **前端全量单元测试**：`npx vitest run`（全量 96 文件全绿）；
 - **静态检查与类型构建**：`npm run lint`（0 errors）、`npm run build`（`vue-tsc -b && vite build` 成功刷新 `src/web-next/dist/`）；
 - **仓库卫生守卫**：`pytest tests/test_repo_hygiene.py -q` 全绿。
+
+---
+
+## 5. 第四轮：Design Tokens 抽离、原语视觉精修与残留清零
+
+### 5.1 底层抽象与样式精修
+- 新增三层设计令牌文件 [tokens.css](../../../src/web-next/src/assets/styles/tokens.css)（Tier 1 基础色板 → Tier 2 表面/文字/边框与 `--tone-*` / `--status-*` 语义色 → Tier 3 排版/圆角/多层阴影/毛玻璃/过渡时序）；
+- `global.css` 通过 `@import './tokens.css'` 引用单一事实源，补充原生 `<dialog.bio-dialog>` 的 `@starting-style` + `transition-behavior: allow-discrete` 入场过渡（兼顾 `prefers-reduced-motion`）；
+- `workbench-shared.css` 与全部 9 大 BioUI 原语完成 Token 化与视觉精修：统一 `BioTabs` 的 `pill` 态主色至品牌蓝（消除此前青色 `#0f766e` 与下划线蓝色 `#2563eb` 的分裂）、为 `BioAlertBanner` 增加左语义强调条、为 `BioCard` 引入旋转 SVG 折叠指示器、为 `BioEmptyState` 增加浅灰圆角图标衬底、为 `BioDialog`/`BioDrawer` 增加毛玻璃遮罩与柔和多层阴影；
+- 不侵入科研图表专属色板（Nature/NPG、Okabe-Ito）。
+
+### 5.2 全部残留项清零与双层套框修复
+- **原生 `<dialog>` 清零（+3 文件 / 6 处 -> `BioDialog`）**：`PathogenLibraryPanel.vue`、`ReportProjectBar.vue`（2 处）、`LabelPrintModule.vue`（3 处）。
+- **剩余告警横幅清零（16 处 -> `BioAlertBanner`）**：`StepAiKnowledgeReview.vue`（4）、`StepGroupingAndReview.vue`（2）、`StepImportAndMeta.vue`（4）、`StepPreviewAndExport.vue`（2）、`DetectionReportPipelineModule.vue`（2）、`PreservationWorkbenchModal.vue`（`missing-sheet-banner`）、`AssemblySetup.vue`（`auto-detected-banner`），同步清理 `detectionReport.css` 中 `.dr-banner` 死样式。
+- **主视图 KPI 清零（+3 处 -> `BioMetricStrip`）**：`SangerTraceModule.vue`、`MailAutoPipelineModule.vue`、`Sangon16SPipelineModule.vue`。
+- **分页条清零（+3 处 -> `BioPagination`）**：`LabelPrintModule.vue`、`LabelPrintQuickModal.vue`、`StrainSidebar.vue`；为 `BioPagination` 扩展可选 `prevLabel`/`nextLabel`/`indicatorText`/`infoTestId`/`sizeSelectTestId`/`indicatorTestId` 属性以 100% 保留测试锚点与自定义文案。
+- **常规切换栏清零（+7 文件 -> `BioTabs`）**：`PhyloWorkbench.vue`、`VisualStylePanel.vue`、`WorkspaceGenomeArchitecture.vue`（2 组）、`WorkspacePopulationLandscape.vue`（3 组）、`PhageOverlayMap.vue`、`SangonMailRecords.vue`、`StorageModule.vue`。
+- **带前缀 `*spin*` 动画清零（5 处 -> `bio-spin`）**：`AsyncModuleLoading.vue`、`OperationOverlay.vue`、`StrainListToolbar.vue`、`panGenomicsHistoryPanel.css`、`panGenomicsModule.css`。
+- **双层套框与重复底边修复（7 处）**：`TreeViewport.vue`、`WorkspaceGenomeArchitecture.vue`、`AlignmentMap.vue`、`SampleDetailDialog.vue`、`PhyloReviewSidebar.vue`、`PreservationWorkbenchModal.vue`、`LabelDataSourcePanel.vue`。
+- **高频公共件登记**：`components/index.ts` 补充导出 `AppIcon`、`CopyAboveButton`、`AsyncModuleLoading`、`AsyncModuleError`。
+- **守卫升级**：`bioUiLibrary.test.ts` 静态守卫新增拦截任意 `@keyframes *spin*`、`dr-banner` 类名与非白名单常规原生 `<dialog>` 标签。
+
+### 5.3 第四轮后组件使用计数（全仓 238 Vue SFC + 36 CSS）
+- `BioDialog`: 31 -> **34** | `BioDrawer`: **6** | `BioAlertBanner`: 35 -> **38** | `BioCard`: **3** | `BioStatusBadge`: **21** | `BioEmptyState`: **58** | `BioMetricStrip`: 12 -> **15** | `BioTabs`: 39 -> **46** | `BioPagination`: 8 -> **11**。
