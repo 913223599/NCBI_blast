@@ -59,7 +59,8 @@ import SearchableSampleSelect from '../../../../../components/common/SearchableS
 import SyntenyRibbonTool from '../../../../../modules/figure_studio/components/SyntenyRibbonTool.vue'
 import { studioApi } from '../../../../../modules/figure_studio/api/studioApi'
 import SyntenyModule from '../SyntenyModule.vue'
-import type { SyntenyResult, SyntenySourcesResponse } from '../types'
+import SyntenyLinearCanvas from '../components/SyntenyLinearCanvas.vue'
+import type { SyntenyFeature, SyntenyResult, SyntenySourcesResponse } from '../types'
 
 const SAMPLE_SOURCES: SyntenySourcesResponse = {
   assemblies: [
@@ -662,5 +663,76 @@ describe('基因组共线性分析工作台 (SyntenyModule)', () => {
       'Assembly_1798559865819',
       'Assembly_1798561570921',
     ])
+  })
+
+  it('6. 线性共线性图面对数千个细菌基因时应覆盖全基因组长度而非截断前 700 个，且缩放后半段应逐个渲染箭头', async () => {
+    const totalLen = 2_400_000
+    const denseFeatures: SyntenyFeature[] = Array.from({ length: 2400 }, (_, i) => ({
+      locus_tag: `ORF_${String(i + 1).padStart(4, '0')}`,
+      contig_id: 'c1',
+      start: i * 1000 + 50,
+      end: i * 1000 + 850,
+      contig_start: i * 1000 + 50,
+      contig_end: i * 1000 + 850,
+      strand: i % 2 === 0 ? '+' : '-',
+      feature_type: 'CDS',
+      product: `protein_${i + 1}`,
+      category: '',
+      predicted: true,
+    }))
+
+    const largeResult: SyntenyResult = {
+      ...SAMPLE_RESULT,
+      genomes: [
+        {
+          ...SAMPLE_RESULT.genomes[0]!,
+          total_length: totalLen,
+          n50: totalLen,
+          orf_predicted: true,
+          contigs: [
+            {
+              ...SAMPLE_RESULT.genomes[0]!.contigs[0]!,
+              length: totalLen,
+              offset_end: totalLen,
+            },
+          ],
+          features: denseFeatures,
+        },
+        {
+          ...SAMPLE_RESULT.genomes[1]!,
+          total_length: totalLen,
+          n50: totalLen,
+          contigs: [
+            {
+              ...SAMPLE_RESULT.genomes[1]!.contigs[0]!,
+              length: totalLen,
+              offset_end: totalLen,
+            },
+          ],
+          features: [],
+        },
+      ],
+    }
+
+    const wrapper = mount(SyntenyLinearCanvas, {
+      props: { result: largeResult },
+    })
+
+    // 1x 全览时应以高密度聚合区段覆盖全长（末尾 2,399,050 bp 区域同样被渲染，不再止步于前 700 个基因）
+    const geneItems = wrapper.findAll('[data-testid="synteny-gene-item"]')
+    expect(geneItems.length).toBeGreaterThan(100)
+    expect(geneItems.length).toBeLessThanOrEqual(900)
+    const allTitles = geneItems.map((el) => el.find('title').text()).join('\n')
+    expect(allTitles).toContain('ORF_0001')
+    expect(allTitles).toContain('ORF_2400')
+
+    // 连续放大至局部窗口（可见基因 <= 900）后应无缝切回逐个基因箭头渲染
+    const zoomInBtn = wrapper.findAll('.zoom-group .tb-btn').find((b) => b.text() === '放大')
+    expect(zoomInBtn).toBeTruthy()
+    for (let k = 0; k < 5; k++) {
+      await zoomInBtn!.trigger('click')
+    }
+    const zoomedArrows = wrapper.findAll('[data-testid="synteny-gene-item"][data-render-mode="arrow"]')
+    expect(zoomedArrows.length).toBeGreaterThan(50)
   })
 })

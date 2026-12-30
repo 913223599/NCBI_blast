@@ -192,10 +192,194 @@ const visibleRibbons = computed(() => {
   return ribbons
 })
 
+const MAX_ARROW_GENES = 850
+const OVERVIEW_GENE_BINS = 420
+
+interface RenderedGeneArrow {
+  mode: 'arrow'
+  key: string
+  path: string
+  fill: string
+  title: string
+  feature: SyntenyFeature
+}
+
+interface RenderedGeneBin {
+  mode: 'bin'
+  key: string
+  x: number
+  width: number
+  y: number
+  height: number
+  fill: string
+  title: string
+  startBp: number
+  endBp: number
+  firstFeature: SyntenyFeature
+}
+
+type RenderedGeneItem = RenderedGeneArrow | RenderedGeneBin
+
+function lowerBoundFeatureEnd(features: SyntenyFeature[], targetBp: number): number {
+  let lo = 0
+  let hi = features.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if ((features[mid]?.start ?? 0) < targetBp) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  // 向前略微回退，确保跨过 visStartBp 边界的长基因不被漏掉
+  let idx = Math.max(0, lo - 1)
+  while (idx > 0 && (features[idx - 1]?.end ?? 0) >= targetBp) {
+    idx -= 1
+  }
+  return idx
+}
+
+const trackGeneLayers = computed<Map<string, { mode: 'arrow' | 'bin'; items: RenderedGeneItem[]; totalInView: number }>>(() => {
+  const result = new Map<string, { mode: 'arrow' | 'bin'; items: RenderedGeneItem[]; totalInView: number }>()
+  if (!showGenes.value) return result
+
+  const { start: viewStartFrac, end: viewEndFrac } = viewRange.value
+  const tracks = orderedTracks.value
+
+  for (let rIdx = 0; rIdx < tracks.length; rIdx++) {
+    const track = tracks[rIdx]!
+    const feats = track.features || []
+    if (!feats.length) {
+      result.set(track.genome_id, { mode: 'arrow', items: [], totalInView: 0 })
+      continue
+    }
+
+    const denom = scaleMode.value === 'normalized' ? Math.max(1, track.total_length) : maxGenomeLen.value
+    const visStartBp = Math.max(0, viewStartFrac * denom)
+    const visEndBp = Math.min(track.total_length, viewEndFrac * denom)
+
+    const inView: SyntenyFeature[] = []
+    const startIdx = lowerBoundFeatureEnd(feats, visStartBp)
+    for (let i = startIdx; i < feats.length; i++) {
+      const f = feats[i]!
+      if (f.start > visEndBp) break
+      if (f.end >= visStartBp) {
+        inView.push(f)
+      }
+    }
+
+    const cy = rowY(rIdx)
+    if (inView.length <= MAX_ARROW_GENES) {
+      const arrows: RenderedGeneItem[] = inView.map((feat, idx) => ({
+        mode: 'arrow',
+        key: `${track.genome_id}_a_${feat.locus_tag}_${feat.start}_${idx}`,
+        path: buildLinearArrowPath({
+          x1: bpToScreenX(feat.start, track.total_length),
+          x2: bpToScreenX(feat.end, track.total_length),
+          yTop: cy - 7.5,
+          yBot: cy + 7.5,
+          strand: feat.strand,
+        }),
+        fill: feat.predicted ? '#64748b' : getFeatureColor(feat.feature_type, feat.category, feat.product),
+        title: `${feat.locus_tag}: ${feat.product} (${feat.start.toLocaleString()}..${feat.end.toLocaleString()} bp, ${feat.strand})`,
+        feature: feat,
+      }))
+      result.set(track.genome_id, { mode: 'arrow', items: arrows, totalInView: inView.length })
+      continue
+    }
+
+    // 超高密度全览态：按屏幕像素桶跨全视口均匀聚合，确保整条基因组 0%~100% 均有基因展示且不卡顿
+    const binWidthPx = PLOT_W / OVERVIEW_GENE_BINS
+    const buckets = new Map<
+      number,
+      {
+        xMin: number
+        xMax: number
+        first: SyntenyFeature
+        last: SyntenyFeature
+        annotatedRep: SyntenyFeature | null
+        count: number
+      }
+    >()
+
+    for (const feat of inView) {
+      const x1 = Math.max(LABEL_W, Math.min(LABEL_W + PLOT_W, bpToScreenX(feat.start, track.total_length)))
+      const x2 = Math.max(LABEL_W, Math.min(LABEL_W + PLOT_W, bpToScreenX(feat.end, track.total_length)))
+      const midX = (x1 + x2) * 0.5
+      const bIdx = Math.max(0, Math.min(OVERVIEW_GENE_BINS - 1, Math.floor((midX - LABEL_W) / binWidthPx)))
+      const existing = buckets.get(bIdx)
+      if (!existing) {
+        buckets.set(bIdx, {
+          xMin: Math.min(x1, x2),
+          xMax: Math.max(x1, x2),
+          first: feat,
+          last: feat,
+          annotatedRep: feat.predicted ? null : feat,
+          count: 1,
+        })
+      } else {
+        existing.xMin = Math.min(existing.xMin, x1, x2)
+        existing.xMax = Math.max(existing.xMax, x1, x2)
+        existing.last = feat
+        if (!existing.annotatedRep && !feat.predicted) {
+          existing.annotatedRep = feat
+        }
+        existing.count += 1
+      }
+    }
+
+    const bins: RenderedGeneItem[] = []
+    const sortedBucketKeys = Array.from(buckets.keys()).sort((a, b) => a - b)
+    for (const bIdx of sortedBucketKeys) {
+      const b = buckets.get(bIdx)!
+      const rep = b.annotatedRep || b.first
+      const fill = rep.predicted ? '#475569' : getFeatureColor(rep.feature_type, rep.category, rep.product)
+      const rangeLabel =
+        b.count === 1
+          ? `${b.first.locus_tag}: ${b.first.product}`
+          : `${b.first.locus_tag} .. ${b.last.locus_tag}（共 ${b.count} 个基因，点击放大查看明细）`
+      bins.push({
+        mode: 'bin',
+        key: `${track.genome_id}_b_${bIdx}`,
+        x: b.xMin,
+        width: Math.max(1.4, b.xMax - b.xMin),
+        y: cy - 5.5,
+        height: 11,
+        fill,
+        title: `${rangeLabel} | ${b.first.start.toLocaleString()}..${b.last.end.toLocaleString()} bp`,
+        startBp: b.first.start,
+        endBp: b.last.end,
+        firstFeature: rep,
+      })
+    }
+    result.set(track.genome_id, { mode: 'bin', items: bins, totalInView: inView.length })
+  }
+  return result
+})
+
+const hasDenseGeneOverview = computed(() => {
+  for (const layer of trackGeneLayers.value.values()) {
+    if (layer.mode === 'bin') return true
+  }
+  return false
+})
+
+function focusGeneBin(track: SyntenyGenomeTrack, item: RenderedGeneBin): void {
+  const denom = scaleMode.value === 'normalized' ? Math.max(1, track.total_length) : maxGenomeLen.value
+  const centerFrac = ((item.startBp + item.endBp) * 0.5) / Math.max(1, denom)
+  const targetZoom = Math.max(zoomLevel.value * 2.5, Math.min(40, Math.ceil((track.features.length || 1) / (MAX_ARROW_GENES * 0.55))))
+  const nextZoom = Math.max(1, Math.min(80, Number(targetZoom.toFixed(2))))
+  const nextSpan = 1 / nextZoom
+  zoomLevel.value = nextZoom
+  panOffset.value = Math.max(0, Math.min(1 - nextSpan, centerFrac - nextSpan * 0.5))
+  selectedFeature.value = { track, feature: item.firstFeature }
+  selectedBlock.value = null
+}
+
 function zoomBy(factor: number): void {
   const prevSpan = 1 / zoomLevel.value
   const center = panOffset.value + prevSpan * 0.5
-  const nextZoom = Math.max(1, Math.min(40, Number((zoomLevel.value * factor).toFixed(2))))
+  const nextZoom = Math.max(1, Math.min(80, Number((zoomLevel.value * factor).toFixed(2))))
   const nextSpan = 1 / nextZoom
   zoomLevel.value = nextZoom
   panOffset.value = Math.max(0, Math.min(1 - nextSpan, center - nextSpan * 0.5))
@@ -396,32 +580,46 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
               />
             </g>
 
-            <!-- 叠加 CDS / 预测 ORF 基因箭头 -->
-            <template v-if="showGenes && track.features.length > 0">
-              <path
-                v-for="(feat, fIdx) in track.features.slice(0, 700)"
-                :key="`${track.genome_id}_f_${fIdx}`"
-                :d="
-                  buildLinearArrowPath({
-                    x1: bpToScreenX(feat.start, track.total_length),
-                    x2: bpToScreenX(feat.end, track.total_length),
-                    yTop: rowY(rIdx) - 8,
-                    yBot: rowY(rIdx) + 8,
-                    strand: feat.strand,
-                  })
-                "
-                :fill="feat.predicted ? '#64748b' : getFeatureColor(feat.feature_type, feat.category, feat.product)"
-                fill-opacity="0.88"
-                stroke="#1e293b"
-                stroke-width="0.3"
-                class="gene-arrow"
-                @click.stop="
-                  selectedFeature = { track, feature: feat };
-                  selectedBlock = null
-                "
+            <!-- 叠加 CDS / 预测 ORF 基因箭头（按视口动态裁剪，高密度全览自动聚合覆盖全长） -->
+            <template v-if="showGenes && (trackGeneLayers.get(track.genome_id)?.items.length ?? 0) > 0">
+              <template
+                v-for="item in trackGeneLayers.get(track.genome_id)?.items || []"
+                :key="item.key"
               >
-                <title>{{ feat.locus_tag }}: {{ feat.product }} ({{ feat.start }}..{{ feat.end }} bp, {{ feat.strand }})</title>
-              </path>
+                <path
+                  v-if="item.mode === 'arrow'"
+                  data-testid="synteny-gene-item"
+                  data-render-mode="arrow"
+                  :d="item.path"
+                  :fill="item.fill"
+                  fill-opacity="0.88"
+                  stroke="#1e293b"
+                  stroke-width="0.3"
+                  class="gene-arrow"
+                  @click.stop="
+                    selectedFeature = { track, feature: item.feature };
+                    selectedBlock = null
+                  "
+                >
+                  <title>{{ item.title }}</title>
+                </path>
+                <rect
+                  v-else
+                  data-testid="synteny-gene-item"
+                  data-render-mode="bin"
+                  :x="item.x"
+                  :y="item.y"
+                  :width="item.width"
+                  :height="item.height"
+                  rx="1"
+                  :fill="item.fill"
+                  fill-opacity="0.72"
+                  class="gene-arrow"
+                  @click.stop="focusGeneBin(track, item)"
+                >
+                  <title>{{ item.title }}</title>
+                </rect>
+              </template>
             </template>
           </g>
         </g>
@@ -434,7 +632,10 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
       <span class="leg-item"><i class="swatch purple"></i>易位重排</span>
       <span class="leg-item"><i class="swatch pink"></i>已自动翻转 Contig</span>
       <span class="leg-item"><i class="swatch amber"></i>未定位 Contig（潜在质粒/外源片段）</span>
-      <span class="leg-hint">按住 Ctrl + 滚轮缩放，缩放后可左键拖拽平移；点击任意丝带或基因查看明细</span>
+      <span class="leg-hint">
+        <template v-if="hasDenseGeneOverview">全览态已按像素聚合显示全长基因分布，放大或点击基因区段可逐个查看箭头；</template>
+        按住 Ctrl + 滚轮缩放，缩放后可左键拖拽平移；点击任意丝带或基因查看明细
+      </span>
     </div>
 
     <!-- 点击丝带或基因的下方紧凑详情卡片 -->
@@ -492,8 +693,8 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
 }
 .tb-group {
@@ -501,7 +702,7 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   align-items: center;
   gap: 4px;
   font-size: 11.5px;
-  color: #475569;
+  color: var(--text-secondary);
 }
 .tb-group label {
   font-weight: 600;
@@ -510,18 +711,18 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   width: 90px;
 }
 .tb-btn {
-  border: 1px solid #cbd5e1;
-  background: #fff;
-  color: #334155;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-primary);
   font-size: 11.5px;
   padding: 3px 8px;
   border-radius: 5px;
   cursor: pointer;
 }
 .tb-btn.active {
-  background: #2563eb;
-  color: #fff;
-  border-color: #2563eb;
+  background: var(--accent-blue);
+  color: var(--bg-card);
+  border-color: var(--accent-blue);
 }
 .tb-btn:disabled {
   opacity: 0.45;
@@ -532,15 +733,15 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   align-items: center;
   gap: 4px;
   font-size: 11.5px;
-  color: #334155;
+  color: var(--text-primary);
   cursor: pointer;
 }
 .zoom-group {
   margin-left: auto;
 }
 .svg-stage {
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   overflow: hidden;
   user-select: none;
@@ -566,7 +767,7 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   align-items: center;
   gap: 14px;
   font-size: 11.5px;
-  color: #475569;
+  color: var(--text-secondary);
 }
 .leg-item {
   display: inline-flex;
@@ -586,7 +787,7 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
 .swatch.amber { background: #fef3c7; border: 1px solid #94a3b8; }
 .leg-hint {
   margin-left: auto;
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 11px;
 }
 .inspector-bar {
@@ -595,8 +796,8 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   align-items: center;
   gap: 12px;
   padding: 10px 14px;
-  background: #eff6ff;
-  border: 1px solid #93c5fd;
+  background: var(--tone-info-bg);
+  border: 1px solid var(--tone-info-border);
   border-radius: 8px;
   flex-wrap: wrap;
 }
@@ -605,7 +806,7 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
   flex-direction: column;
   gap: 2px;
   font-size: 12px;
-  color: #1e293b;
+  color: var(--text-primary);
 }
 .ins-actions {
   display: flex;

@@ -26,6 +26,7 @@
 - **[types.ts](../../../src/web-next/src/views/Analysis/modules/synteny/types.ts)**：与后端字段 1:1 对称同步。
 - **[SyntenySetup.vue](../../../src/web-next/src/views/Analysis/modules/synteny/components/SyntenySetup.vue)**：新增默认勾选的「仅保留 1-对-1 主共线性（自动过滤多拷贝重复交叉匹配）」选项，更新环状起点对齐文案覆盖质粒场景，并顺手清理死 CSS 类、将触达区域色值收敛至 `tokens.css` 语义令牌。
 - **[SyntenyResults.vue](../../../src/web-next/src/views/Analysis/modules/synteny/components/SyntenyResults.vue)**：在结果页标题副栏透明展示已过滤重复交叉数、环状对齐条数或「含全部重复匹配」标识，顺手清理 `.warn-banner` 死样式并收敛语义令牌。
+- **[SyntenyLinearCanvas.vue](../../../src/web-next/src/views/Analysis/modules/synteny/components/SyntenyLinearCanvas.vue)**：移除原先硬编码的 `track.features.slice(0, 700)` 截断（导致 5 Mb 细菌基因仅渲染前 ~0.8 Mb 区间），改为二分视口裁剪 + 高密度像素桶全长概览渲染（全览态 0%–100% 均匀呈现，缩放或点击基因区段后自动切换为逐个可点击基因箭头，缩放上限放宽至 80x），并顺手将触达 UI 样式收敛至 `tokens.css` 语义令牌。
 
 ## 3. 验证结果
 
