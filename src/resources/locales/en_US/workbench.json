@@ -99,6 +99,8 @@
   "studio.tool.gene_network.desc": "Force-directed gene-sharing network revealing horizontal gene transfer and mosaicism with gridded small clusters and 10x10 category waffle charts.",
   "studio.tool.host_matrix.title": "Dual-Tree Host Range & Specificity Matrix",
   "studio.tool.host_matrix.desc": "Host-tree and phage-tree linked heatmaps plus diagonalized serotype/depolymerase/lysis matrices for phage cocktail analysis.",
+  "studio.tool.gene_abundance.title": "Faceted Gene Category Abundance Bar Chart",
+  "studio.tool.gene_abundance.desc": "Faceted horizontal bar charts grouped by functional category for GO, PHROGs, or custom gene tables with red term highlighting and free/shared axes.",
 
   "strain.workspace_aria": "Strain & Biobank Workspace",
   "strain.toolbar.freezer_view": "Freezer Grid",

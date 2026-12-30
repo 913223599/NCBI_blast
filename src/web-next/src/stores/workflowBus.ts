@@ -35,6 +35,7 @@ export type WorkflowTargetModule =
   | 'studio_viridic'
   | 'studio_gene_network'
   | 'studio_host_matrix'
+  | 'studio_gene_abundance'
   | 'matching_predict'
   | 'strain'
 
@@ -93,6 +94,7 @@ export const WORKFLOW_ROUTE_MAP: Record<WorkflowTargetModule, string> = {
   studio_viridic: '/studio/viridic',
   studio_gene_network: '/studio/gene-network',
   studio_host_matrix: '/studio/host-matrix',
+  studio_gene_abundance: '/studio/gene-abundance',
   matching_predict: '/strain/matching',
   strain: '/strain',
 }
@@ -188,6 +190,12 @@ export const WORKFLOW_TARGET_META: Record<WorkflowTargetModule, WorkflowTargetMe
     group: '科研绘图',
     routePath: WORKFLOW_ROUTE_MAP.studio_host_matrix,
   },
+  studio_gene_abundance: {
+    module: 'studio_gene_abundance',
+    label: 'Figure Studio · 基因类别丰度图',
+    group: '科研绘图',
+    routePath: WORKFLOW_ROUTE_MAP.studio_gene_abundance,
+  },
   matching_predict: {
     module: 'matching_predict',
     label: '配型谱 · 预测宿主谱',
@@ -219,6 +227,7 @@ const RECOMMENDED_TARGETS_BY_KIND: Record<ArtifactKind, WorkflowTargetModule[]> 
     'viewer',
     'synteny',
     'studio_genome_map',
+    'studio_gene_abundance',
     'studio_synteny',
     'phage_structure',
     'pan_genomics',
@@ -228,7 +237,7 @@ const RECOMMENDED_TARGETS_BY_KIND: Record<ArtifactKind, WorkflowTargetModule[]> 
   ],
   gff3: ['viewer', 'synteny', 'studio_genome_map', 'studio_synteny', 'pan_genomics'],
   newick: ['phylo', 'studio_host_matrix', 'studio_diversity'],
-  tsv: ['studio_diversity', 'studio_host_matrix', 'studio_gene_network', 'strain'],
+  tsv: ['studio_gene_abundance', 'studio_diversity', 'studio_host_matrix', 'studio_gene_network', 'strain'],
   host_matrix: ['studio_host_matrix', 'studio_diversity', 'phylo'],
   sample_ids: [
     'synteny',

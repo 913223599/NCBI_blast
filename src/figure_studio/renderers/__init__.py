@@ -3,6 +3,7 @@
 Figure Studio 渲染器集合导出。
 """
 from .diversity_renderer import DiversityWindowRenderer
+from .gene_abundance_renderer import GeneAbundanceRenderer
 from .genome_map_renderer import GenomeMapRenderer
 from .host_matrix_renderer import HostMatrixRenderer
 from .network_renderer import GeneNetworkRenderer
@@ -16,4 +17,5 @@ __all__ = [
     "DiversityWindowRenderer",
     "GeneNetworkRenderer",
     "HostMatrixRenderer",
+    "GeneAbundanceRenderer",
 ]

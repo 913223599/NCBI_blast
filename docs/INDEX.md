@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 119 份文档，含发布清单与 118 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 120 份文档，含发布清单与 119 份分类子文档）。
 
 ## 目录结构
 
@@ -89,6 +89,7 @@ docs/
 - [records/phage_and_bio/pangenomics_history_record.md](records/phage_and_bio/pangenomics_history_record.md) — 多样本泛基因组比较分析历史记录组件、重命名接口与持久化回看闭环留档
 - [records/phage_and_bio/genome_synteny_analysis_record.md](records/phage_and_bio/genome_synteny_analysis_record.md) — 基因组共线性比较分析工作台（多源拼接直连、Contig 参考重排定向、点阵图、结构变异与特异岛）、绘图工坊核酸丝带升级与全模块联动留档
 - [records/phage_and_bio/synteny_primary_filter_and_plasmid_shift_fix_record.md](records/phage_and_bio/synteny_primary_filter_and_plasmid_shift_fix_record.md) — 共线性分析 1-对-1 主匹配过滤（消除多拷贝重复假倒位/易位）与多 Contig 环状质粒局部坐标自动起点对齐修复留档（v2.7.190）
+- [records/phage_and_bio/gene_abundance_faceted_bar_chart.md](records/phage_and_bio/gene_abundance_faceted_bar_chart.md) — 科研绘图工坊新增「基因类别丰度分面条形图」（GO/PHROGs 多指标与多样本分面、红字高亮及 PDF/SVG/PNG 导出）研发留档
 
 ### 3.3 工程治理与通用文档 (`records/engineering/`)
 

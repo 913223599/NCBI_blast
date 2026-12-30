@@ -178,3 +178,36 @@ export interface HostMatrixRenderPayload {
   formats: StudioFormatType[]
   dpi: number
 }
+
+export interface GeneAbundanceRowPayload {
+  group: string
+  term: string
+  values: number[]
+}
+
+export interface GeneAbundanceRenderPayload {
+  source_mode: 'table' | 'annotation' | 'gbk'
+  annotation_task_ids?: string[]
+  annotation_granularity?: 'category' | 'product'
+  gbk_path?: string | null
+  gbk_content?: string | null
+  table_csv?: string | null
+  column_names?: string[]
+  rows?: GeneAbundanceRowPayload[]
+  group_order?: string[]
+  highlight_terms?: string[]
+  use_demo?: boolean
+  demo_preset?: 'go_distribution' | 'phage_functions'
+  x_scale_mode: 'free' | 'shared'
+  sort_mode: 'primary_desc' | 'total_desc' | 'input'
+  include_hypothetical: boolean
+  hide_zero_rows: boolean
+  show_values: boolean
+  show_row_strips: boolean
+  max_items_per_group: number
+  x_label: string
+  palette: StudioPaletteType
+  title: string
+  formats: StudioFormatType[]
+  dpi: number
+}

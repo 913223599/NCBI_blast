@@ -87,7 +87,7 @@ describe('Phase 4 科研引文库接线、工作台语义按钮与结构蛋白�
     const OtherToolsView = (await import('../../views/OtherToolsView.vue')).default
 
     const w1 = mount(FigureStudioView)
-    expect(w1.findAll('button.tool-card').length).toBe(7)
+    expect(w1.findAll('button.tool-card').length).toBe(8)
     expect(w1.find('button.citations-btn').exists()).toBe(true)
 
     const w2 = mount(AnalysisView)

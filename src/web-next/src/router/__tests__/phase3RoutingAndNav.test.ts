@@ -118,6 +118,7 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     expect(router.resolve('/studio/synteny').meta.hubTool).toBe('synteny_ribbon')
     expect(router.resolve('/studio/diversity').meta.hubTool).toBe('diversity_window')
     expect(router.resolve('/studio/gene-network').meta.hubTool).toBe('gene_network')
+    expect(router.resolve('/studio/gene-abundance').meta.hubTool).toBe('gene_abundance')
     expect(router.resolve('/studio/host-matrix').meta.hubTool).toBe('host_matrix')
     expect(router.resolve('/automation/mail').meta).toMatchObject({
       stage: '自动化流水线',
@@ -216,7 +217,7 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     await studioW.find('button[class*="back"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/studio')
-    expect(studioW.findAll('button.tool-card')).toHaveLength(7)
+    expect(studioW.findAll('button.tool-card')).toHaveLength(8)
 
     // OtherToolsView 路由同步与 tab 切换
     await router.push('/automation/mail')
@@ -249,7 +250,7 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     await flushPromises()
     expect(localStudio.find('[data-testid="local-viridic"]').exists()).toBe(true)
     await localStudio.find('button[class*="back"]').trigger('click')
-    expect(localStudio.findAll('button.tool-card')).toHaveLength(7)
+    expect(localStudio.findAll('button.tool-card')).toHaveLength(8)
   })
 
   it('3. AppSidebar 保持 9 个顶级 nav-item 按阶段分组、兼容新旧路由激活并支持窄屏自动折叠', async () => {

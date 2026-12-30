@@ -279,6 +279,19 @@ export const routes: RouteRecordRaw[] = [
       icon: 'tree',
     },
   },
+  {
+    path: '/studio/gene-abundance',
+    name: 'studio_gene_abundance',
+    component: () => import('../views/FigureStudioView.vue'),
+    meta: {
+      title: '基因类别丰度分面条形图',
+      titleKey: 'studio.tool.gene_abundance.title',
+      stage: '科研绘图工坊',
+      stageKey: 'nav.stage.studio',
+      hubTool: 'gene_abundance',
+      icon: 'tree',
+    },
+  },
 
   // 5. 菌毒种管理
   {

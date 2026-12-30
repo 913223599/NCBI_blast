@@ -99,6 +99,8 @@
   "studio.tool.gene_network.desc": "基于力导向图展示水平基因转移与嵌合蛋白簇关系，自动排布孤立小簇并附 10x10 类别占比华夫格图。",
   "studio.tool.host_matrix.title": "双树联动宿主谱与特异性矩阵",
   "studio.tool.host_matrix.desc": "支持宿主聚类树与噬菌体树双边联动热图，以及对角化血清型-解聚酶/裂解活性稀疏矩阵。",
+  "studio.tool.gene_abundance.title": "基因类别丰度分面条形图",
+  "studio.tool.gene_abundance.desc": "按功能大类分面绘制多指标或多样本水平条形图，支持 GO/PHROGs 注释统计、关键条目标红高亮与独立/共享横轴。",
 
   "strain.workspace_aria": "菌毒种库工作区",
   "strain.toolbar.freezer_view": "平铺视图",

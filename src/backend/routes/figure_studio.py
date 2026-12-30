@@ -13,6 +13,8 @@ from fastapi.responses import Response
 from ...figure_studio import data_bridge
 from ...figure_studio.models import (
     DiversityRenderRequest,
+    GeneAbundanceRenderRequest,
+    GeneAbundanceRow,
     GenomeMapRenderRequest,
     HostMatrixRenderRequest,
     NetworkRenderRequest,
@@ -23,6 +25,7 @@ from ...figure_studio.models import (
 )
 from ...figure_studio.renderers import (
     DiversityWindowRenderer,
+    GeneAbundanceRenderer,
     GeneNetworkRenderer,
     GenomeMapRenderer,
     HostMatrixRenderer,
@@ -494,3 +497,83 @@ async def render_host_matrix(req: HostMatrixRenderRequest):
     except Exception as exc:
         logger.exception("Host matrix render error: %s", exc)
         raise HTTPException(status_code=500, detail=f"宿主谱矩阵出图失败: {exc}") from exc
+
+
+def _execute_gene_abundance(req: GeneAbundanceRenderRequest) -> Dict[str, Any]:
+    resolved = req.model_copy(deep=True)
+    is_demo = False
+    if req.use_demo:
+        demo = data_bridge.get_demo_gene_abundance_payload(req.demo_preset)
+        resolved.column_names = list(demo["column_names"])
+        resolved.rows = [GeneAbundanceRow(**r) for r in demo["rows"]]
+        if not resolved.highlight_terms:
+            resolved.highlight_terms = list(demo.get("highlight_terms") or [])
+        if resolved.title == "Gene Functional Category Abundance":
+            resolved.title = str(demo["title"])
+        if resolved.x_label == "Number" and demo.get("x_label"):
+            resolved.x_label = str(demo["x_label"])
+        resolved.x_scale_mode = demo.get("x_scale_mode", resolved.x_scale_mode)
+        is_demo = True
+    elif req.rows:
+        pass
+    elif req.source_mode == "annotation" or req.annotation_task_ids:
+        if not req.annotation_task_ids:
+            raise ValueError("请至少选择 1 个已完成的注释任务，或开启示例模式 (use_demo=True)")
+        genomes = [data_bridge.load_annotation_genome(tid) for tid in req.annotation_task_ids[:12]]
+        cols, rows, auto_title, auto_xlabel = data_bridge.build_gene_abundance_from_genomes(
+            genomes,
+            granularity=req.annotation_granularity,
+            include_hypothetical=req.include_hypothetical,
+        )
+        resolved.column_names = cols
+        resolved.rows = rows
+        if resolved.title == "Gene Functional Category Abundance":
+            resolved.title = auto_title
+        if resolved.x_label == "Number":
+            resolved.x_label = auto_xlabel
+    elif req.source_mode == "gbk" or (req.gbk_path and req.gbk_path.strip()) or (req.gbk_content and req.gbk_content.strip()):
+        genome = data_bridge.parse_gbk_source(gbk_path=req.gbk_path, gbk_content=req.gbk_content)
+        cols, rows, auto_title, auto_xlabel = data_bridge.build_gene_abundance_from_genomes(
+            [genome],
+            granularity=req.annotation_granularity,
+            include_hypothetical=req.include_hypothetical,
+        )
+        resolved.column_names = cols
+        resolved.rows = rows
+        if resolved.title == "Gene Functional Category Abundance":
+            resolved.title = auto_title
+        if resolved.x_label == "Number":
+            resolved.x_label = auto_xlabel
+    elif req.table_csv and req.table_csv.strip():
+        cols, rows = data_bridge.parse_gene_abundance_csv(req.table_csv)
+        resolved.column_names = cols
+        resolved.rows = rows
+    else:
+        raise ValueError("请粘贴基因丰度表格、选择注释任务或上传 GBK 文件，或开启示例模式 (use_demo=True)")
+
+    render_id, out_dir = data_bridge.create_render_dir("gene_abundance")
+    paths = GeneAbundanceRenderer.render(out_dir=out_dir, req=resolved)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "gene_abundance",
+        resolved.title,
+        out_dir,
+        paths,
+        metadata={
+            "is_demo": is_demo,
+            "row_count": len(resolved.rows),
+            "col_count": len(resolved.column_names),
+        },
+    )
+
+
+@router.post("/render/gene-abundance", response_model=StudioRenderResponse)
+async def render_gene_abundance(req: GeneAbundanceRenderRequest):
+    try:
+        payload = await run_in_threadpool(_execute_gene_abundance, req)
+        return StudioRenderResponse(**payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Gene abundance render error: %s", exc)
+        raise HTTPException(status_code=500, detail=f"基因丰度图出图失败: {exc}") from exc

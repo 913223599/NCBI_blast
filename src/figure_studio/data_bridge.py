@@ -16,7 +16,14 @@ from ..analysis.annotation.manager import get_annotation_manager
 from ..analysis.synteny.manager import get_synteny_manager
 from ..phylo.runtime.tool_registry import get_project_root
 from ..phylo.storage.archive_store import PhyloArchiveStore
-from .models import GenomeFeatureItem, ParsedGenomeInput, StudioFigureFile, StudioHistoryItem
+from .models import (
+    GeneAbundanceRow,
+    GenomeFeatureItem,
+    ParsedGenomeInput,
+    StudioFigureFile,
+    StudioHistoryItem,
+)
+from .palette import PHROG_LEGEND_ORDER, normalize_phrog_category
 import logging
 logger = logging.getLogger(__name__)
 
@@ -376,6 +383,260 @@ def parse_numeric_matrix_csv(
                 vec.append(0.0)
         values.append(vec)
     return row_labels, col_labels, values, [], []
+
+
+_SUMMARY_ROW_TOKENS = {"total", "sum", "all", "合计", "总计", "总和"}
+
+_PHROG_SUPERGROUP_MAP: Dict[str, str] = {
+    "head and packaging": "Structural & Morphogenesis",
+    "connector": "Structural & Morphogenesis",
+    "tail": "Structural & Morphogenesis",
+    "DNA, RNA and nucleotide metabolism": "Replication & Regulation",
+    "transcription regulation": "Replication & Regulation",
+    "integration and excision": "Replication & Regulation",
+    "lysis": "Lysis & Host Interaction",
+    "anti-defence": "Lysis & Host Interaction",
+    "moron, auxiliary metabolic gene and host takeover": "Lysis & Host Interaction",
+    "other": "Other & Uncharacterized",
+    "unknown function": "Other & Uncharacterized",
+    "tRNA": "Other & Uncharacterized",
+}
+
+_PHROG_DISPLAY_LABELS: Dict[str, str] = {k: lbl for k, lbl in PHROG_LEGEND_ORDER}
+_PHROG_DISPLAY_LABELS["other"] = "Other functional"
+
+
+def _parse_float_cell(raw: str) -> Optional[float]:
+    cleaned = raw.strip().replace(",", "").replace("%", "")
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def parse_gene_abundance_csv(csv_text: str) -> Tuple[List[str], List[GeneAbundanceRow]]:
+    """
+    解析基因丰度 CSV / TSV 表格，兼容两种常见结构：
+    1. 带行分组列（3+ 列）：Group, Term, Metric1, Metric2, ...
+    2. 无行分组列（2+ 列）：Term, Sample1, Sample2, ...（自动识别数值列起始位置）
+    自动跳过“合计/Total”汇总行并清洗千分位逗号。
+    """
+    text = csv_text.lstrip("\ufeff").strip()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise ValueError("基因丰度表格至少需要包含表头与 1 行数据")
+    delim = "\t" if ("\t" in lines[0] and "," not in lines[0]) else ","
+    raw_rows = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delim))
+    header = [c.strip() for c in raw_rows[0]]
+    data_rows = [r for r in raw_rows[1:] if any(c.strip() for c in r)]
+    if not data_rows or len(header) < 2:
+        raise ValueError("表格至少需要包含 1 个条目列与 1 个数值列")
+
+    # 自动判定是否存在第 1 列分组列：若 >=3 列且第 2 列几乎不全是数值、第 3 列起是数值，则为 Group + Term + Values
+    has_group_col = False
+    if len(header) >= 3:
+        col1_num = sum(1 for r in data_rows if len(r) > 1 and _parse_float_cell(r[1]) is not None)
+        col2_num = sum(1 for r in data_rows if len(r) > 2 and _parse_float_cell(r[2]) is not None)
+        if col1_num == 0 and col2_num > 0:
+            has_group_col = True
+
+    val_start = 2 if has_group_col else 1
+    col_names = [c or f"Series_{idx + 1}" for idx, c in enumerate(header[val_start:])]
+    if not col_names:
+        raise ValueError("未检测到有效的丰度数值列")
+
+    parsed: List[GeneAbundanceRow] = []
+    for row in data_rows:
+        group = row[0].strip() if has_group_col and len(row) > 0 else ""
+        term = (row[1] if has_group_col else row[0]).strip() if len(row) > (1 if has_group_col else 0) else ""
+        if not term:
+            continue
+        if term.lower() in _SUMMARY_ROW_TOKENS:
+            continue
+        vals: List[float] = []
+        for c_idx in range(val_start, val_start + len(col_names)):
+            raw_v = row[c_idx] if c_idx < len(row) else "0"
+            num = _parse_float_cell(raw_v)
+            vals.append(max(0.0, num) if num is not None else 0.0)
+        parsed.append(GeneAbundanceRow(group=group, term=term, values=vals))
+
+    if not parsed:
+        raise ValueError("未能从表格中解析出有效的基因丰度数据行")
+    return col_names, parsed
+
+
+def _normalize_product_name(product: str) -> str:
+    cleaned = " ".join(product.strip().split())
+    return cleaned or "hypothetical protein"
+
+
+def build_gene_abundance_from_genomes(
+    genomes: List[ParsedGenomeInput],
+    granularity: str = "category",
+    include_hypothetical: bool = True,
+) -> Tuple[List[str], List[GeneAbundanceRow], str, str]:
+    """
+    从 1 至多份注释基因组构建分面水平条形图所需的丰度矩阵：
+    - 多基因组（>=2）：每列为 1 株样本，展示各功能分类或高频基因产物的丰度对比；
+    - 单基因组（==1）：生成双指标分面（Unique Products | Gene Count），还原经典双栏分布图。
+    """
+    if not genomes:
+        raise ValueError("至少需要提供 1 份已注释基因组")
+
+    is_single = len(genomes) == 1
+    if granularity == "product":
+        # 按 PHROGs 大类分组，统计具体基因产物丰度
+        prod_group: Dict[str, str] = {}
+        counts_by_sample: List[Dict[str, int]] = [{} for _ in genomes]
+        for g_idx, genome in enumerate(genomes):
+            for feat in genome.features:
+                if feat.feature_type not in ("CDS", "tRNA"):
+                    continue
+                cat = normalize_phrog_category(feat.category, feat.function, feat.product, feat.feature_type)
+                if not include_hypothetical and cat == "unknown function":
+                    continue
+                pname = _normalize_product_name(feat.product)
+                if not include_hypothetical and "hypothetical" in pname.lower():
+                    continue
+                grp_label = _PHROG_DISPLAY_LABELS.get(cat, cat)
+                prod_group.setdefault(pname, grp_label)
+                counts_by_sample[g_idx][pname] = counts_by_sample[g_idx].get(pname, 0) + 1
+
+        rows: List[GeneAbundanceRow] = []
+        if is_single:
+            total_genes = max(1, sum(counts_by_sample[0].values()))
+            for pname, cnt in counts_by_sample[0].items():
+                pct = round(cnt / total_genes * 100.0, 1)
+                rows.append(
+                    GeneAbundanceRow(
+                        group=prod_group[pname],
+                        term=pname,
+                        values=[float(cnt), float(pct)],
+                    )
+                )
+            return (
+                ["Gene Number", "Proportion (%)"],
+                rows,
+                f"Gene Product Distribution of {genomes[0].name}",
+                "Abundance",
+            )
+        col_names = [g.name for g in genomes]
+        for pname, grp_label in prod_group.items():
+            vals = [float(sample_map.get(pname, 0)) for sample_map in counts_by_sample]
+            rows.append(GeneAbundanceRow(group=grp_label, term=pname, values=vals))
+        return (
+            col_names,
+            rows,
+            f"Comparative Gene Product Abundance ({len(genomes)} Genomes)",
+            "Gene Number",
+        )
+
+    # granularity == "category": 按 PHROGs 功能大类统计并归入生理功能模块分组
+    ordered_cats = [k for k, _ in PHROG_LEGEND_ORDER] + ["other"]
+    per_sample_counts: List[Dict[str, int]] = [{c: 0 for c in ordered_cats} for _ in genomes]
+    per_sample_unique: List[Dict[str, set[str]]] = [{c: set() for c in ordered_cats} for _ in genomes]
+    for g_idx, genome in enumerate(genomes):
+        for feat in genome.features:
+            if feat.feature_type not in ("CDS", "tRNA"):
+                continue
+            cat = normalize_phrog_category(feat.category, feat.function, feat.product, feat.feature_type)
+            if cat not in per_sample_counts[g_idx]:
+                cat = "other"
+            per_sample_counts[g_idx][cat] += 1
+            per_sample_unique[g_idx][cat].add(_normalize_product_name(feat.product).lower())
+
+    rows = []
+    for cat in ordered_cats:
+        if not include_hypothetical and cat == "unknown function":
+            continue
+        grp = _PHROG_SUPERGROUP_MAP.get(cat, "Other & Uncharacterized")
+        term = _PHROG_DISPLAY_LABELS.get(cat, cat)
+        if is_single:
+            g_cnt = per_sample_counts[0][cat]
+            u_cnt = len(per_sample_unique[0][cat])
+            rows.append(GeneAbundanceRow(group=grp, term=term, values=[float(u_cnt), float(g_cnt)]))
+        else:
+            vals = [float(m[cat]) for m in per_sample_counts]
+            rows.append(GeneAbundanceRow(group=grp, term=term, values=vals))
+
+    if is_single:
+        return (
+            ["Unique Functions", "Gene Number"],
+            rows,
+            f"Functional Gene Distribution of {genomes[0].name}",
+            "Number",
+        )
+    return (
+        [g.name for g in genomes],
+        rows,
+        f"Functional Gene Category Abundance ({len(genomes)} Genomes)",
+        "Gene Number",
+    )
+
+
+def get_demo_gene_abundance_payload(preset: str = "go_distribution") -> Dict[str, Any]:
+    """提供两套内置示范数据集：GO 双指标分面分布（对齐示例图）与三株噬菌体功能分类对比。"""
+    if preset == "phage_functions":
+        return {
+            "title": "Phage Functional Gene Category Abundance (Pharokka)",
+            "x_label": "Gene Number",
+            "x_scale_mode": "shared",
+            "column_names": ["z4-27", "k13-2", "3-12"],
+            "highlight_terms": ["Tail & Host Interaction", "Lysis"],
+            "rows": [
+                {"group": "Structural & Morphogenesis", "term": "Tail & Host Interaction", "values": [20, 12, 31]},
+                {"group": "Structural & Morphogenesis", "term": "Head & Packaging", "values": [9, 10, 24]},
+                {"group": "Replication & Regulation", "term": "Replication & Repair", "values": [8, 9, 33]},
+                {"group": "Replication & Regulation", "term": "Transcription & Regulation", "values": [2, 3, 23]},
+                {"group": "Lysis & Host Interaction", "term": "Lysis", "values": [6, 3, 11]},
+                {"group": "Lysis & Host Interaction", "term": "Defense & Host Interaction", "values": [1, 3, 11]},
+                {"group": "Metabolism & Other", "term": "Metabolism & AMG", "values": [2, 3, 28]},
+                {"group": "Metabolism & Other", "term": "Other Functional", "values": [5, 2, 8]},
+                {"group": "Metabolism & Other", "term": "Hypothetical", "values": [82, 43, 121]},
+            ],
+        }
+
+    return {
+        "title": "GO and Gene distribution of LP124",
+        "x_label": "Number",
+        "x_scale_mode": "free",
+        "column_names": ["GO Number", "Gene Number"],
+        "highlight_terms": ["antioxidant activity"],
+        "rows": [
+            {"group": "biological process", "term": "metabolic process", "values": [217, 722]},
+            {"group": "biological process", "term": "cellular process", "values": [135, 452]},
+            {"group": "biological process", "term": "localization", "values": [48, 301]},
+            {"group": "biological process", "term": "biological regulation", "values": [20, 205]},
+            {"group": "biological process", "term": "cellular component organization", "values": [17, 27]},
+            {"group": "biological process", "term": "response to stimulus", "values": [13, 48]},
+            {"group": "biological process", "term": "multi-organism process", "values": [2, 2]},
+            {"group": "biological process", "term": "developmental process", "values": [1, 4]},
+            {"group": "biological process", "term": "biological adhesion", "values": [1, 7]},
+            {"group": "biological process", "term": "carbon utilization", "values": [1, 1]},
+            {"group": "biological process", "term": "detoxification", "values": [1, 1]},
+            {"group": "molecular function", "term": "catalytic activity", "values": [457, 1043]},
+            {"group": "molecular function", "term": "binding", "values": [65, 746]},
+            {"group": "molecular function", "term": "transporter activity", "values": [45, 210]},
+            {"group": "molecular function", "term": "antioxidant activity", "values": [12, 140]},
+            {"group": "molecular function", "term": "translation regulator activity", "values": [4, 9]},
+            {"group": "molecular function", "term": "transcription regulator activity", "values": [3, 104]},
+            {"group": "molecular function", "term": "structural molecule activity", "values": [1, 50]},
+            {"group": "molecular function", "term": "molecular function regulator", "values": [1, 1]},
+            {"group": "molecular function", "term": "small molecule sensor activity", "values": [1, 10]},
+            {"group": "molecular function", "term": "molecular carrier activity", "values": [1, 2]},
+            {"group": "molecular function", "term": "molecular transducer activity", "values": [1, 2]},
+            {"group": "cellular component", "term": "cell part", "values": [27, 182]},
+            {"group": "cellular component", "term": "protein-containing complex", "values": [24, 111]},
+            {"group": "cellular component", "term": "organelle", "values": [3, 54]},
+            {"group": "cellular component", "term": "membrane part", "values": [3, 232]},
+            {"group": "cellular component", "term": "organelle part", "values": [2, 3]},
+            {"group": "cellular component", "term": "membrane", "values": [2, 204]},
+            {"group": "cellular component", "term": "extracellular region", "values": [1, 1]},
+            {"group": "cellular component", "term": "extracellular region part", "values": [1, 4]},
+        ],
+    }
 
 
 def create_render_dir(tool_id: str) -> Tuple[str, Path]:

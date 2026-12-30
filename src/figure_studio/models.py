@@ -161,3 +161,36 @@ class HostMatrixRenderRequest(BaseModel):
     title: str = "Phage-Host Interaction & Receptor Specificity Matrix"
     formats: List[StudioFormatType] = Field(default_factory=lambda: ["pdf", "svg", "png"])
     dpi: int = Field(default=300, ge=100, le=600)
+
+
+class GeneAbundanceRow(BaseModel):
+    group: str = ""
+    term: str
+    values: List[float] = Field(default_factory=list)
+
+
+class GeneAbundanceRenderRequest(BaseModel):
+    source_mode: Literal["table", "annotation", "gbk"] = "table"
+    annotation_task_ids: List[str] = Field(default_factory=list)
+    annotation_granularity: Literal["category", "product"] = "category"
+    gbk_path: Optional[str] = None
+    gbk_content: Optional[str] = None
+    table_csv: Optional[str] = None
+    column_names: List[str] = Field(default_factory=list)
+    rows: List[GeneAbundanceRow] = Field(default_factory=list)
+    group_order: List[str] = Field(default_factory=list)
+    highlight_terms: List[str] = Field(default_factory=list)
+    use_demo: bool = False
+    demo_preset: Literal["go_distribution", "phage_functions"] = "go_distribution"
+    x_scale_mode: Literal["free", "shared"] = "free"
+    sort_mode: Literal["primary_desc", "total_desc", "input"] = "primary_desc"
+    include_hypothetical: bool = True
+    hide_zero_rows: bool = True
+    show_values: bool = True
+    show_row_strips: bool = True
+    max_items_per_group: int = Field(default=30, ge=3, le=80)
+    x_label: str = "Number"
+    palette: StudioPaletteType = "nature"
+    title: str = "Gene Functional Category Abundance"
+    formats: List[StudioFormatType] = Field(default_factory=lambda: ["pdf", "svg", "png"])
+    dpi: int = Field(default=300, ge=100, le=600)

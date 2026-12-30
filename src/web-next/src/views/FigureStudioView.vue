@@ -37,6 +37,10 @@ const HostMatrixTool = defineAsyncComponent({
   ...asyncOpts,
   loader: () => import('../modules/figure_studio/components/HostMatrixTool.vue'),
 })
+const GeneAbundanceTool = defineAsyncComponent({
+  ...asyncOpts,
+  loader: () => import('../modules/figure_studio/components/GeneAbundanceTool.vue'),
+})
 const SyntenyRibbonTool = defineAsyncComponent({
   ...asyncOpts,
   loader: () => import('../modules/figure_studio/components/SyntenyRibbonTool.vue'),
@@ -54,13 +58,14 @@ type StudioToolId =
   | 'diversity_window'
   | 'gene_network'
   | 'host_matrix'
+  | 'gene_abundance'
 
 interface StudioToolCard {
   id: StudioToolId
   title: string
   journalRef: string
   description: string
-  iconType: 'tree' | 'heatmap' | 'circmap' | 'synteny' | 'diversity' | 'network' | 'matrix'
+  iconType: 'tree' | 'heatmap' | 'circmap' | 'synteny' | 'diversity' | 'network' | 'matrix' | 'abundance'
 }
 
 const { t } = useI18n()
@@ -115,6 +120,13 @@ const tools = computed<StudioToolCard[]>(() => [
     description: t('studio.tool.host_matrix.desc'),
     iconType: 'matrix',
   },
+  {
+    id: 'gene_abundance',
+    title: t('studio.tool.gene_abundance.title'),
+    journalRef: 'GO / PHROGs / Facet Bar',
+    description: t('studio.tool.gene_abundance.desc'),
+    iconType: 'abundance',
+  },
 ])
 
 const STUDIO_TOOL_ROUTES: Record<StudioToolId, string> = {
@@ -125,6 +137,7 @@ const STUDIO_TOOL_ROUTES: Record<StudioToolId, string> = {
   diversity_window: '/studio/diversity',
   gene_network: '/studio/gene-network',
   host_matrix: '/studio/host-matrix',
+  gene_abundance: '/studio/gene-abundance',
 }
 
 const STUDIO_QUERY_ALIASES: Record<string, StudioToolId> = {
@@ -135,6 +148,7 @@ const STUDIO_QUERY_ALIASES: Record<string, StudioToolId> = {
   diversity: 'diversity_window',
   'gene-network': 'gene_network',
   'host-matrix': 'host_matrix',
+  'gene-abundance': 'gene_abundance',
 }
 
 const route = useRoute() as ReturnType<typeof useRoute> | undefined
@@ -264,6 +278,18 @@ function handleBackToHub(): void {
             <circle cx="18" cy="18" r="2" />
             <path d="M7 8l3 2.5M17 8l-3 2.5M7.5 16.5l3-3M16.5 16.5l-3-3" />
           </svg>
+          <svg v-else-if="tool.iconType === 'abundance'" width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="3" width="8" height="2.4" rx="0.5" fill="#cbd5e1" />
+            <rect x="13" y="3" width="8" height="2.4" rx="0.5" fill="#cbd5e1" />
+            <rect x="3" y="7" width="7" height="2.6" rx="0.5" fill="#ff5252" />
+            <rect x="13" y="7" width="8" height="2.6" rx="0.5" fill="#ff5252" />
+            <rect x="3" y="10.8" width="4.5" height="2.6" rx="0.5" fill="#ff5252" />
+            <rect x="13" y="10.8" width="5.5" height="2.6" rx="0.5" fill="#ff5252" />
+            <rect x="3" y="14.8" width="8" height="2.6" rx="0.5" fill="#8ec41c" />
+            <rect x="13" y="14.8" width="7.2" height="2.6" rx="0.5" fill="#8ec41c" />
+            <rect x="3" y="18.6" width="5.2" height="2.6" rx="0.5" fill="#297eb8" />
+            <rect x="13" y="18.6" width="6.5" height="2.6" rx="0.5" fill="#297eb8" />
+          </svg>
           <svg v-else width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4f46e5" stroke-width="2.0">
             <path d="M3 7h3v10H3" />
             <rect x="9" y="5" width="4" height="4" fill="#6d326d" />
@@ -293,19 +319,20 @@ function handleBackToHub(): void {
       <DiversityWindowTool v-else-if="activeTool === 'diversity_window'" />
       <GeneNetworkTool v-else-if="activeTool === 'gene_network'" />
       <HostMatrixTool v-else-if="activeTool === 'host_matrix'" />
+      <GeneAbundanceTool v-else-if="activeTool === 'gene_abundance'" />
     </template>
   </WorkbenchHubLayout>
   <CitationsDialog v-model:open="showCitationsDialog" default-module="figure_studio" />
 </template>
 
 <style scoped>
-.citations-btn { background: #f0fdfa; border: 1px solid #99f6e4; color: #0f766e; padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
-.citations-btn:hover { background: #ccfbf1; }
-.tool-card { width: 100%; text-align: left; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: flex-start; gap: 12px; }
-.tool-card:hover { border-color: #0f766e; background: #f0fdfa; box-shadow: 0 4px 14px rgba(15, 118, 110, 0.1); transform: translateY(-2px); }
-.tool-icon-mini { width: 40px; height: 40px; background: #f8fafc; border-radius: 9px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; border: 1px solid #e2e8f0; }
+.citations-btn { background: var(--tone-teal-bg); border: 1px solid var(--tone-teal-border); color: var(--tone-teal-fg); padding: 6px 12px; border-radius: var(--radius-sm); font-size: 12px; font-weight: 600; cursor: pointer; }
+.citations-btn:hover { background: var(--tone-teal-border); }
+.tool-card { width: 100%; text-align: left; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: var(--radius-lg); padding: 14px 16px; cursor: pointer; transition: all var(--bio-transition-base); display: flex; align-items: flex-start; gap: 12px; }
+.tool-card:hover { border-color: var(--tone-teal-fg); background: var(--tone-teal-bg); box-shadow: var(--shadow-md); transform: translateY(-2px); }
+.tool-icon-mini { width: 40px; height: 40px; background: var(--bg-surface); border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center; flex-shrink: 0; border: 1px solid var(--border-color); }
 .tool-body { flex: 1; min-width: 0; }
-.tool-title-row h3 { margin: 0 0 3px; font-size: 14px; color: #1e293b; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tool-journal-badge { display: inline-block; font-size: 10px; font-weight: 600; color: #0f766e; background: #ccfbf1; padding: 1px 6px; border-radius: 999px; margin-bottom: 5px; }
-.tool-desc { margin: 0; color: #64748b; font-size: 12px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.tool-title-row h3 { margin: 0 0 3px; font-size: 14px; color: var(--text-primary); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool-journal-badge { display: inline-block; font-size: 10px; font-weight: 600; color: var(--tone-teal-fg); background: var(--tone-teal-bg); border: 1px solid var(--tone-teal-border); padding: 1px 6px; border-radius: var(--radius-pill); margin-bottom: 5px; }
+.tool-desc { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 </style>

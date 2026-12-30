@@ -2,6 +2,7 @@ import { API_BASE, apiGet, apiPost } from '../../../bridge/electron-bridge'
 import { buildFigureUrlQuery, type FigureUrlOptions } from '../../phylo/core/FigurePreviewHelper'
 import type {
   DiversityRenderPayload,
+  GeneAbundanceRenderPayload,
   GenomeMapRenderPayload,
   HostMatrixRenderPayload,
   NetworkRenderPayload,
@@ -69,6 +70,13 @@ export const studioApi = {
     return unwrap<StudioRenderResponse>(
       apiPost('/api/figure-studio/render/host-matrix', payload),
       '宿主谱矩阵渲染失败'
+    )
+  },
+
+  async renderGeneAbundance(payload: GeneAbundanceRenderPayload): Promise<StudioRenderResponse> {
+    return unwrap<StudioRenderResponse>(
+      apiPost('/api/figure-studio/render/gene-abundance', payload),
+      '基因类别丰度图渲染失败'
     )
   },
 

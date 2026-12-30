@@ -50,6 +50,7 @@ describe('workflowBus 全局跨模块流转总线测试', () => {
       studio_viridic: '/studio/viridic',
       studio_gene_network: '/studio/gene-network',
       studio_host_matrix: '/studio/host-matrix',
+      studio_gene_abundance: '/studio/gene-abundance',
       matching_predict: '/strain/matching',
       strain: '/strain',
     }
