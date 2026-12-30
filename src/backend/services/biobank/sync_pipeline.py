@@ -40,6 +40,13 @@ from .strain_sheet_normalizer import (
     merge_strain_metadata,
     normalize_strain_rows_detailed,
 )
+from .sync_conflict_guard import (
+    extract_strain_baseline_fields,
+    has_unsynced_local_strain_changes,
+    is_local_assay_dirty,
+    merge_three_way_strain_pull,
+    read_baseline_fields_from_meta,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1981,8 +1988,10 @@ class BiobankSyncPipeline:
             rid = str(rec["id"])
             s_code = str(rec["sample_code"] or "").strip()
             s_name = str(rec["name"] or "").strip()
+            has_local_edits = has_unsynced_local_strain_changes(rec)
             is_protected = (
-                rid in ref_ids
+                has_local_edits
+                or rid in ref_ids
                 or (bool(s_code) and s_code in ref_tokens)
                 or (bool(s_name) and s_name in ref_tokens)
             )
@@ -1991,6 +2000,184 @@ class BiobankSyncPipeline:
             else:
                 deletable.append(rec)
         return {"deletable": deletable, "protected": protected, "guard_triggered": False}
+
+    @staticmethod
+    def _apply_safe_merge_strain_row(
+        conn: sqlite3.Connection,
+        *,
+        matched_id: str,
+        existing_row: Mapping[str, Any],
+        incoming_row: Dict[str, Any],
+        connector_id: str,
+        sheet_id: Optional[str],
+        now: str,
+    ) -> Tuple[bool, int, List[Dict[str, Any]]]:
+        """对单条台账记录执行字段级三方安全合并，返回 (has_update, preserved_local_fields_cnt, conflicts)。"""
+        baseline = read_baseline_fields_from_meta(existing_row.get("metadata"))
+        res = merge_three_way_strain_pull(
+            existing_row=existing_row,
+            incoming_row=incoming_row,
+            baseline_fields=baseline,
+        )
+        updated_fields: List[str] = res["updated_fields"]
+        preserved_fields: List[str] = res["preserved_local_fields"]
+        conflicts: List[Dict[str, Any]] = res["conflicts"]
+        merged_meta = merge_strain_metadata(
+            res["merged_meta"],
+            None,
+            connector_id=connector_id,
+            sheet_id=sheet_id,
+            synced_at=now,
+            missing_from_remote=False,
+            baseline_fields=res["new_baseline"],
+        )
+        sc = res["merged_scalars"]
+        old_rs = (
+            existing_row.get("metadata")
+            and isinstance(existing_row.get("metadata"), str)
+            and '"missingFromRemote": true' in str(existing_row.get("metadata")).lower()
+        )
+        if not updated_fields and not old_rs and baseline is not None:
+            return False, len(preserved_fields), conflicts
+
+        incoming_seq_type = sc.get("sequence_type")
+        conn.execute(
+            """
+            UPDATE records
+            SET name = ?, species = ?, strain = ?, sample_type = ?,
+                sequence_type = CASE
+                    WHEN ? IS NOT NULL THEN ?
+                    WHEN COALESCE(TRIM(sequence), '') != '' THEN sequence_type
+                    ELSE NULL
+                END,
+                host = ?, source = ?, accession = COALESCE(?, accession),
+                collection_date = ?, country = ?,
+                sequence = COALESCE(?, sequence),
+                box_id = CASE
+                    WHEN TRIM(COALESCE(freezer_id, '')) != '' THEN box_id
+                    ELSE ?
+                END,
+                position = ?,
+                sample_code = COALESCE(?, sample_code),
+                code_source = ?,
+                code_category = ?,
+                code_genus = ?,
+                code_serial = ?,
+                metadata = ?
+            WHERE id = ?
+            """,
+            (
+                sc["name"],
+                sc["species"],
+                sc["strain"],
+                sc["sample_type"],
+                incoming_seq_type,
+                incoming_seq_type,
+                sc["host"],
+                sc["source"],
+                sc["accession"],
+                sc["collection_date"],
+                sc["country"],
+                sc["sequence"],
+                sc.get("box_id"),
+                sc.get("position"),
+                sc["sample_code"],
+                sc.get("code_source"),
+                sc.get("code_category"),
+                sc.get("code_genus"),
+                sc.get("code_serial"),
+                json.dumps(merged_meta, ensure_ascii=False),
+                matched_id,
+            ),
+        )
+        return bool(updated_fields or old_rs), len(preserved_fields), conflicts
+
+    def _overwrite_existing_strain_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        matched_id: str,
+        raw_old_meta: Any,
+        row: Dict[str, Any],
+        connector_id: str,
+        sheet_id: Optional[str],
+        now: str,
+    ) -> None:
+        """按远端覆盖策略更新一条存量菌株记录，并保留本地冻存盒坐标元数据。"""
+        incoming_baseline = extract_strain_baseline_fields(row)
+        merged_meta = merge_strain_metadata(
+            raw_old_meta,
+            row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+            connector_id=connector_id,
+            sheet_id=sheet_id,
+            synced_at=now,
+            missing_from_remote=False,
+            baseline_fields=incoming_baseline,
+        )
+        old_meta_dict: Dict[str, Any] = {}
+        if isinstance(raw_old_meta, dict):
+            old_meta_dict = raw_old_meta
+        elif isinstance(raw_old_meta, str) and raw_old_meta.strip():
+            try:
+                parsed_old_meta = json.loads(raw_old_meta)
+                if isinstance(parsed_old_meta, dict):
+                    old_meta_dict = parsed_old_meta
+            except json.JSONDecodeError as exc:
+                logger.debug("解析存量记录 %s metadata 失败: %s", matched_id, exc)
+        for protected_key in ("physicalBoxId", "tubeSlots"):
+            if protected_key in old_meta_dict and old_meta_dict[protected_key] not in (None, "", []):
+                merged_meta[protected_key] = old_meta_dict[protected_key]
+
+        incoming_seq_type = row.get("sequence_type")
+        conn.execute(
+            """
+            UPDATE records
+            SET name = ?, species = ?, strain = ?, sample_type = ?,
+                sequence_type = CASE
+                    WHEN ? IS NOT NULL THEN ?
+                    WHEN COALESCE(TRIM(sequence), '') != '' THEN sequence_type
+                    ELSE NULL
+                END,
+                host = ?, source = ?, accession = COALESCE(?, accession),
+                collection_date = ?, country = ?,
+                sequence = COALESCE(?, sequence),
+                box_id = CASE
+                    WHEN TRIM(COALESCE(freezer_id, '')) != '' THEN box_id
+                    ELSE ?
+                END,
+                position = ?,
+                sample_code = COALESCE(?, sample_code),
+                code_source = ?,
+                code_category = ?,
+                code_genus = ?,
+                code_serial = ?,
+                metadata = ?
+            WHERE id = ?
+            """,
+            (
+                row["name"],
+                row["species"],
+                row["strain"],
+                row["sample_type"],
+                incoming_seq_type,
+                incoming_seq_type,
+                row["host"],
+                row["source"],
+                row["accession"],
+                row["collection_date"],
+                row["country"],
+                row["sequence"],
+                row.get("box_id"),
+                row.get("position"),
+                row["sample_code"],
+                row.get("code_source"),
+                row.get("code_category"),
+                row.get("code_genus"),
+                row.get("code_serial"),
+                json.dumps(merged_meta, ensure_ascii=False),
+                matched_id,
+            ),
+        )
 
     def _apply_strain_records(
         self,
@@ -2007,8 +2194,11 @@ class BiobankSyncPipeline:
         mark_missing_for_connector: bool = False,
         delete_missing_mode: str = "prune_unreferenced",
         touched_cloud_targets: Optional[set[str]] = None,
+        extra_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, int, int, int, int, int, int, List[str], bool]:
         inserted = updated = conflict = skipped = 0
+        preserved_local_rows = 0
+        conflict_details: List[Dict[str, Any]] = []
         seen_record_ids: set[str] = set()
         seen_codes_upper: set[str] = set()
         meta_map = existing_meta_by_id or {}
@@ -2016,7 +2206,7 @@ class BiobankSyncPipeline:
             matched_id
             for status, matched_id, _row in diff_items
             if status == "conflict"
-            and strategy == "overwrite_remote"
+            and strategy in {"overwrite_remote", "safe_merge"}
             and matched_id
             and not (skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids)
         ]
@@ -2033,82 +2223,45 @@ class BiobankSyncPipeline:
                     conflict += 1
                     skipped += 1
                     continue
+                if strategy == "safe_merge" and matched_id:
+                    if skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids:
+                        skipped += 1
+                        continue
+                    existing_full = old_rows_by_id.get(matched_id)
+                    if existing_full is not None:
+                        did_update, preserved_cnt, row_conflicts = self._apply_safe_merge_strain_row(
+                            conn,
+                            matched_id=matched_id,
+                            existing_row=existing_full,
+                            incoming_row=row,
+                            connector_id=connector_id,
+                            sheet_id=sheet_id,
+                            now=now,
+                        )
+                        if preserved_cnt > 0:
+                            preserved_local_rows += 1
+                        if row_conflicts:
+                            conflict += 1
+                            if len(conflict_details) < 50:
+                                conflict_details.extend(row_conflicts[: max(0, 50 - len(conflict_details))])
+                        if did_update:
+                            upserted_record_ids.append(matched_id)
+                            updated += 1
+                        else:
+                            skipped += 1
+                        continue
                 if strategy == "overwrite_remote" and matched_id:
                     if skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids:
                         skipped += 1
                         continue
-                    raw_old_meta = meta_map.get(matched_id)
-                    merged_meta = merge_strain_metadata(
-                        raw_old_meta,
-                        row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+                    self._overwrite_existing_strain_row(
+                        conn,
+                        matched_id=matched_id,
+                        raw_old_meta=meta_map.get(matched_id),
+                        row=row,
                         connector_id=connector_id,
                         sheet_id=sheet_id,
-                        synced_at=now,
-                        missing_from_remote=False,
-                    )
-                    old_meta_dict: Dict[str, Any] = {}
-                    if isinstance(raw_old_meta, dict):
-                        old_meta_dict = raw_old_meta
-                    elif isinstance(raw_old_meta, str) and raw_old_meta.strip():
-                        try:
-                            parsed_old_meta = json.loads(raw_old_meta)
-                            if isinstance(parsed_old_meta, dict):
-                                old_meta_dict = parsed_old_meta
-                        except json.JSONDecodeError as exc:
-                            logger.debug("解析存量记录 %s metadata 失败: %s", matched_id, exc)
-                    for protected_key in ("physicalBoxId", "tubeSlots"):
-                        if protected_key in old_meta_dict and old_meta_dict[protected_key] not in (None, "", []):
-                            merged_meta[protected_key] = old_meta_dict[protected_key]
-
-                    incoming_seq_type = row.get("sequence_type")
-                    conn.execute(
-                        """
-                        UPDATE records
-                        SET name = ?, species = ?, strain = ?, sample_type = ?,
-                            sequence_type = CASE
-                                WHEN ? IS NOT NULL THEN ?
-                                WHEN COALESCE(TRIM(sequence), '') != '' THEN sequence_type
-                                ELSE NULL
-                            END,
-                            host = ?, source = ?, accession = COALESCE(?, accession),
-                            collection_date = ?, country = ?,
-                            sequence = COALESCE(?, sequence),
-                            box_id = CASE
-                                WHEN TRIM(COALESCE(freezer_id, '')) != '' THEN box_id
-                                ELSE ?
-                            END,
-                            position = ?,
-                            sample_code = COALESCE(?, sample_code),
-                            code_source = ?,
-                            code_category = ?,
-                            code_genus = ?,
-                            code_serial = ?,
-                            metadata = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            row["name"],
-                            row["species"],
-                            row["strain"],
-                            row["sample_type"],
-                            incoming_seq_type,
-                            incoming_seq_type,
-                            row["host"],
-                            row["source"],
-                            row["accession"],
-                            row["collection_date"],
-                            row["country"],
-                            row["sequence"],
-                            row.get("box_id"),
-                            row.get("position"),
-                            row["sample_code"],
-                            row.get("code_source"),
-                            row.get("code_category"),
-                            row.get("code_genus"),
-                            row.get("code_serial"),
-                            json.dumps(merged_meta, ensure_ascii=False),
-                            matched_id,
-                        ),
+                        now=now,
                     )
                     upserted_record_ids.append(matched_id)
                     updated += 1
@@ -2120,6 +2273,7 @@ class BiobankSyncPipeline:
 
             new_id = f"rec_{uuid.uuid4().hex[:12]}"
             seen_record_ids.add(new_id)
+            incoming_baseline = extract_strain_baseline_fields(row)
             merged_meta = merge_strain_metadata(
                 None,
                 row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
@@ -2127,6 +2281,7 @@ class BiobankSyncPipeline:
                 sheet_id=sheet_id,
                 synced_at=now,
                 missing_from_remote=False,
+                baseline_fields=incoming_baseline,
             )
             conn.execute(
                 """
@@ -2199,6 +2354,10 @@ class BiobankSyncPipeline:
                 delete_missing_mode=delete_missing_mode,
                 touched_cloud_targets=touched_cloud_targets,
             )
+
+        if extra_out is not None:
+            extra_out["preserved_local_count"] = preserved_local_rows
+            extra_out["conflict_details"] = conflict_details
 
         return (
             inserted,
@@ -2310,6 +2469,7 @@ class BiobankSyncPipeline:
         skip_unchanged_rows: bool = False,
         mark_missing_for_connector: bool = False,
         delete_missing_mode: str = "prune_unreferenced",
+        extra_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, int, int, int, int, bool]:
         sample_lookup, species_by_id = self._lookup_sample_ids_and_species(conn)
         panel_lookup: Dict[str, str] = {}
@@ -2318,6 +2478,8 @@ class BiobankSyncPipeline:
                 panel_lookup[str(p_row["name"]).strip()] = str(p_row["id"])
 
         inserted = updated = conflict = skipped = 0
+        preserved_local_assays = 0
+        conflict_details: List[Dict[str, Any]] = []
         seen_assay_ids: set[str] = set()
         affected_pairs: List[Tuple[str, str]] = []
 
@@ -2345,8 +2507,13 @@ class BiobankSyncPipeline:
                     conflict += 1
                     skipped += 1
                     continue
-                if strategy == "overwrite_remote" and matched_id:
+                if strategy in {"overwrite_remote", "safe_merge"} and matched_id:
                     if skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids:
+                        if strategy == "safe_merge":
+                            conn.execute(
+                                "UPDATE phage_host_assays SET synced_at = ? WHERE id = ? AND synced_at IS NULL",
+                                (now, matched_id),
+                            )
                         skipped += 1
                         continue
                     # 板录入的测定（plate_id 非空）只同步读数，不改变其来源与板/点位溯源，
@@ -2354,11 +2521,29 @@ class BiobankSyncPipeline:
                     plate_row = conn.execute(
                         """
                         SELECT plate_id, condition_json, phage_sample_id, host_name,
-                               cloud_sync_id, external_row_key
+                               cloud_sync_id, external_row_key, spot_grade, lysis_score,
+                               synced_at, updated_at
                         FROM phage_host_assays WHERE id = ?
                         """,
                         (matched_id,),
                     ).fetchone()
+                    if strategy == "safe_merge" and plate_row is not None and is_local_assay_dirty(plate_row):
+                        conflict += 1
+                        preserved_local_assays += 1
+                        skipped += 1
+                        if len(conflict_details) < 50:
+                            conflict_details.append(
+                                {
+                                    "phage_name": phage_name,
+                                    "host_name": host_name,
+                                    "local_grade": str(plate_row["spot_grade"] or ""),
+                                    "local_score": plate_row["lysis_score"],
+                                    "remote_grade": str(row.get("spot_grade") or ""),
+                                    "remote_score": row.get("lysis_score"),
+                                    "reason": "local_unsynced_assay",
+                                }
+                            )
+                        continue
                     is_plate_linked = bool(plate_row and plate_row["plate_id"])
                     merged_cond_json = _merge_assay_condition_json(
                         plate_row["condition_json"] if plate_row else None,
@@ -2563,6 +2748,10 @@ class BiobankSyncPipeline:
 
             MatchingStore._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
 
+        if extra_out is not None:
+            extra_out["preserved_local_count"] = preserved_local_assays
+            extra_out["conflict_details"] = conflict_details
+
         return inserted, updated, conflict, skipped, deleted_count, guard_triggered
 
     @staticmethod
@@ -2685,7 +2874,7 @@ class BiobankSyncPipeline:
         preloaded: Optional[Tuple[TabularDataset, str, List[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """执行数据同步：落盘快照、按策略写入 SQLite 并记录审计表 `biobank_sync_runs`。"""
-        if conflict_strategy not in {"keep_local", "overwrite_remote", "append_only"}:
+        if conflict_strategy not in {"safe_merge", "keep_local", "overwrite_remote", "append_only"}:
             raise ValueError(f"不支持的冲突策略: {conflict_strategy}")
         if delete_missing_mode not in {"prune_unreferenced", "mark_only", "force_delete"}:
             raise ValueError(f"不支持的远端删除同步策略: {delete_missing_mode}")
@@ -2717,6 +2906,7 @@ class BiobankSyncPipeline:
             protected_missing_codes: List[str] = []
             deletion_guard_triggered = False
             touched_cloud_targets: set[str] = set()
+            merge_extra: Dict[str, Any] = {}
             if resolved_target == "strain_records":
                 diff_items, diff_counts, changed_ids, existing_meta = self._classify_strain_diff_detailed(
                     conn, normalized
@@ -2744,6 +2934,7 @@ class BiobankSyncPipeline:
                     mark_missing_for_connector=True,
                     delete_missing_mode=delete_missing_mode,
                     touched_cloud_targets=touched_cloud_targets,
+                    extra_out=merge_extra,
                 )
                 if deleted_count > 0 or pruned_empty > 0:
                     freezers_rows = load_freezers_rows(conn)
@@ -2775,6 +2966,7 @@ class BiobankSyncPipeline:
                     skip_unchanged_rows=skip_unchanged_rows,
                     mark_missing_for_connector=not is_matrix_pull,
                     delete_missing_mode=delete_missing_mode,
+                    extra_out=merge_extra,
                 )
                 if panel_id:
                     conn.execute(
@@ -2784,6 +2976,8 @@ class BiobankSyncPipeline:
 
             finished_at = datetime.now(timezone.utc).isoformat()
             fingerprint = compute_normalized_fingerprint(normalized, target_type=resolved_target)
+            preserved_local_count = int(merge_extra.get("preserved_local_count") or 0)
+            conflict_details = list(merge_extra.get("conflict_details") or [])
             summary = {
                 "strategy": conflict_strategy,
                 "delete_missing_mode": delete_missing_mode,
@@ -2799,6 +2993,8 @@ class BiobankSyncPipeline:
                 "pruned_empty_count": pruned_empty,
                 "protected_missing_codes": protected_missing_codes,
                 "deletion_guard_triggered": deletion_guard_triggered,
+                "preserved_local_count": preserved_local_count,
+                "conflict_details": conflict_details,
             }
             snap_rel_path = self._write_snapshot(connector_id, run_id, dataset, normalized, summary)
 
@@ -2829,17 +3025,18 @@ class BiobankSyncPipeline:
                     finished_at,
                 ),
             )
-            should_preserve_fp = conflict_strategy == "keep_local" and conflict > 0
+            should_preserve_fp = conflict_strategy in {"keep_local", "safe_merge"} and conflict > 0
             if should_preserve_fp:
+                change_status = "conflict" if conflict_strategy == "safe_merge" else "synced"
                 conn.execute(
                     """
                     UPDATE biobank_connectors
                     SET last_sync_status = 'completed', last_sync_at = ?, last_error = NULL,
-                        last_checked_at = ?, last_change_status = 'synced',
+                        last_checked_at = ?, last_change_status = ?,
                         last_changed_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (finished_at, finished_at, finished_at, now, connector_id),
+                    (finished_at, finished_at, change_status, finished_at, now, connector_id),
                 )
             else:
                 conn.execute(
@@ -2910,6 +3107,8 @@ class BiobankSyncPipeline:
             "pruned_empty_count": int(summary_dict.get("pruned_empty_count") or 0),
             "protected_missing_codes": list(summary_dict.get("protected_missing_codes") or []),
             "deletion_guard_triggered": bool(summary_dict.get("deletion_guard_triggered")),
+            "preserved_local_count": int(summary_dict.get("preserved_local_count") or 0),
+            "conflict_details": list(summary_dict.get("conflict_details") or []),
             "snapshot_rel_path": row["snapshot_rel_path"],
             "diff_summary": diff_summary,
             "error_message": row["error_message"],

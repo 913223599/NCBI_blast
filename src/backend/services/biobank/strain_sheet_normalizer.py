@@ -1083,8 +1083,9 @@ def merge_strain_metadata(
     sheet_id: Optional[str] = None,
     synced_at: Optional[str] = None,
     missing_from_remote: bool = False,
+    baseline_fields: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """合并本地与远端元数据：保留本地自定义键，清理已清空的远端管理键并更新溯源标记。"""
+    """合并本地与远端元数据：保留本地自定义键，清理已清空的远端管理键并更新溯源与基线快照。"""
     merged: Dict[str, Any] = {}
     if isinstance(existing_raw, str) and existing_raw.strip():
         try:
@@ -1096,6 +1097,11 @@ def merge_strain_metadata(
     elif isinstance(existing_raw, dict):
         merged.update(existing_raw)
 
+    raw_prev_rs = merged.get("remoteSync")
+    prev_remote_sync: Dict[str, Any] = dict(raw_prev_rs) if isinstance(raw_prev_rs, dict) else {}
+    raw_prev_bf = prev_remote_sync.get("baselineFields")
+    prev_baseline: Optional[Dict[str, Any]] = dict(raw_prev_bf) if isinstance(raw_prev_bf, dict) else None
+
     if remote_meta is not None:
         for key in _REMOTE_MANAGED_META_KEYS:
             if key in merged and key not in remote_meta:
@@ -1104,13 +1110,18 @@ def merge_strain_metadata(
             if val not in (None, ""):
                 merged[key] = val
 
-    if connector_id or synced_at:
-        merged["remoteSync"] = {
-            "connectorId": connector_id or "",
-            "sheetId": sheet_id or "",
-            "syncedAt": synced_at or "",
+    if connector_id or synced_at or baseline_fields is not None:
+        next_rs: Dict[str, Any] = {
+            "connectorId": connector_id or str(prev_remote_sync.get("connectorId") or ""),
+            "sheetId": sheet_id or str(prev_remote_sync.get("sheetId") or ""),
+            "syncedAt": synced_at or str(prev_remote_sync.get("syncedAt") or ""),
             "missingFromRemote": missing_from_remote,
         }
+        if baseline_fields is not None:
+            next_rs["baselineFields"] = dict(baseline_fields)
+        elif prev_baseline is not None:
+            next_rs["baselineFields"] = prev_baseline
+        merged["remoteSync"] = next_rs
     return merged
 
 

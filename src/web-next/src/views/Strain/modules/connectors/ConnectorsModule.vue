@@ -8,6 +8,7 @@ import { BioDialog, BioEmptyState, BioTabs, type BioTabItem } from '../../../../
 import { useI18n } from '../../../../locales'
 import ConnectorConfigModal from './components/ConnectorConfigModal.vue'
 import PluginCatalogPanel from './components/PluginCatalogPanel.vue'
+import SyncConflictDialog from './components/SyncConflictDialog.vue'
 import SyncPreviewDrawer from './components/SyncPreviewDrawer.vue'
 import RemoteLoginQrModal from '../../../../components/biobank/RemoteLoginQrModal.vue'
 import { useConnectorsWorkspace } from './composables/useConnectorsWorkspace'
@@ -51,6 +52,11 @@ const {
   savingAutoSyncConnectorId,
   togglingScheduler,
   cleaningRuns,
+  conflictDialogState,
+  closeConflictDialog,
+  retryPushStrainSkipConflicts,
+  retryPushStrainForceOverwrite,
+  openWizardFromConflictDialog,
   loadPlugins,
   refreshAll,
   launchBrowserLogin,
@@ -154,6 +160,7 @@ function formatSecretHints(masked: Record<string, string>): Array<[string, strin
 function formatChangeStatus(status?: string | null): string {
   if (status === 'unchanged') return '最新无变更'
   if (status === 'synced') return '已同步更新'
+  if (status === 'conflict') return '存在同步冲突'
   if (status === 'checking') return '检测中'
   if (status === 'error') return '检测异常'
   return '未检测'
@@ -162,7 +169,7 @@ function formatChangeStatus(status?: string | null): string {
 function changeStatusChipClass(status?: string | null): string {
   if (status === 'unchanged' || status === 'synced') return 'ok'
   if (status === 'checking') return 'info'
-  if (status === 'error') return 'warn'
+  if (status === 'conflict' || status === 'error') return 'warn'
   return ''
 }
 
@@ -572,6 +579,23 @@ function onSelectConnectorTab(val: string): void {
       :doc-url="remoteLoginConnector?.docUrl || ''"
       @close="closeRemoteLogin"
       @success="refreshAllBrowserStatuses"
+    />
+
+    <!-- 三方同步冲突对比弹窗 -->
+    <SyncConflictDialog
+      :open="conflictDialogState.open"
+      :mode="conflictDialogState.mode"
+      :connector-name="conflictDialogState.connector?.name || ''"
+      :message="conflictDialogState.message"
+      :conflicts="conflictDialogState.conflicts"
+      :remote-newer-skipped="conflictDialogState.remoteNewerSkipped"
+      :safe-push-count="conflictDialogState.safePushCount"
+      :preserved-local-count="conflictDialogState.preservedLocalCount"
+      :busy="Boolean(pushingStrainConnectorId)"
+      @close="closeConflictDialog"
+      @skip-conflicts="retryPushStrainSkipConflicts"
+      @force-overwrite="retryPushStrainForceOverwrite"
+      @open-wizard="openWizardFromConflictDialog"
     />
 
     <!-- 向导同步抽屉 -->

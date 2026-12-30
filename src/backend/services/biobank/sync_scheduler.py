@@ -235,6 +235,7 @@ class BiobankSyncScheduler:
         *,
         force_refresh: bool = True,
         force_sync: bool = False,
+        conflict_strategy: str = "safe_merge",
         sheet_id: Optional[str] = None,
         exclude_client_id: Optional[str] = None,
         skip_if_busy: bool = False,
@@ -331,12 +332,17 @@ class BiobankSyncScheduler:
                             await self._emit_synced(unchanged_result)
                         return unchanged_result
 
+                    effective_strategy = (
+                        conflict_strategy
+                        if conflict_strategy in {"safe_merge", "keep_local", "overwrite_remote", "append_only"}
+                        else "safe_merge"
+                    )
                     commit_kwargs: Dict[str, Any] = {
                         "sheet_id": effective_sheet_id,
                         "target_type": resolved_target,
                         "layout_mode": effective_layout,
                         "panel_id": effective_panel_id,
-                        "conflict_strategy": "overwrite_remote",
+                        "conflict_strategy": effective_strategy,
                         "skip_unchanged_rows": True,
                         "delete_missing_mode": "prune_unreferenced",
                         "preloaded": (dataset, resolved_target, normalized, clean_stats),
@@ -352,17 +358,32 @@ class BiobankSyncScheduler:
                         + int(run.get("pruned_empty_count") or summary.get("pruned_empty_count") or 0)
                         + int(run.get("missing_marked_count") or summary.get("missing_marked_count") or 0)
                     )
+                    conflict_count = int(run.get("conflict_count") or 0)
+                    preserved_local_count = int(
+                        run.get("preserved_local_count") or summary.get("preserved_local_count") or 0
+                    )
+                    conflict_details = list(
+                        run.get("conflict_details") or summary.get("conflict_details") or []
+                    )
                     is_changed = bool(actual_changes > 0 or connector.get("last_fingerprint") != new_fingerprint)
+                    result_status = (
+                        "conflict"
+                        if conflict_count > 0
+                        else ("synced" if actual_changes > 0 else "unchanged")
+                    )
                     result = {
                         "ok": True,
                         "connector_id": connector_id,
                         "sheet_id": effective_sheet_id,
                         "changed": is_changed,
-                        "status": "synced" if actual_changes > 0 else "unchanged",
+                        "status": result_status,
                         "fingerprint": new_fingerprint,
                         "total_rows": len(normalized),
                         "cleaned_stats": clean_stats,
                         "checked_at": run.get("finished_at") or checked_at,
+                        "conflict_count": conflict_count,
+                        "conflict_details": conflict_details,
+                        "preserved_local_count": preserved_local_count,
                         "run": run,
                         "target_type": resolved_target,
                         "exclude_client_id": exclude_client_id,

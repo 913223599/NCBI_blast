@@ -6,11 +6,15 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { getBridge } from '../../../../../bridge'
-import type { BiobankConnectorRecord } from '../../../../../bridge/domains/biobankConnectors'
+import type {
+  BiobankConnectorRecord,
+  MatchingConflictSample,
+} from '../../../../../bridge/domains/biobankConnectors'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useAppStore } from '../../../../../stores/app'
 import { useStrainStore } from '../../../../../stores/strain'
 import { createLogger } from '../../../../../utils/logger'
+import { formatMatchingConflictSamples } from '../../connectors/composables/useConnectorsWorkspace'
 
 const logger = createLogger('MatchingOnlineSyncBar')
 
@@ -123,6 +127,8 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
       ok?: boolean
       verified?: boolean
       conflict?: boolean
+      conflict_scope?: string
+      conflict_samples?: MatchingConflictSample[]
       error_code?: string
       error?: string
       message?: string
@@ -136,13 +142,14 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
     }
     const res = await fn(conn.id, payload)
     if (!forceOverwrite && (res?.error_code === 'remote_conflict' || res?.conflict)) {
-      const scope = (res as { conflict_scope?: string }).conflict_scope
+      const scope = res.conflict_scope
       const otherPanel = scope === 'other_panel'
+      const sampleSuffix = formatMatchingConflictSamples(res.conflict_samples)
       const ok = await confirmDialog.confirm({
         title: otherPanel ? '远端还有其它实验的数据' : '检测到远端在线表格有新改动',
         message: otherPanel
-          ? `${res?.message || '远端存在其它实验的数据。'}\n\n继续推送会用当前实验的数据覆盖整张表，是否继续？`
-          : `${res?.message || '远端在线表格存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。`,
+          ? `${res?.message || '远端存在其它实验的数据。'}${sampleSuffix}\n\n继续推送会用当前实验的数据覆盖整张表，是否继续？`
+          : `${res?.message || '远端在线表格存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。${sampleSuffix}`,
         confirmText: otherPanel ? '覆盖其它实验并推送' : '仍以本地覆盖远端',
         cancelText: otherPanel ? '取消' : '取消（先去拉取同步）',
         danger: true,
@@ -249,9 +256,18 @@ async function handlePullFromRemote(): Promise<void> {
     ) => Promise<{
       ok?: boolean
       error?: string
+      status?: string
       changed?: boolean
       total_rows?: number
-      run?: { inserted_count?: number; updated_count?: number; deleted_count?: number } | null
+      conflict_count?: number
+      preserved_local_count?: number
+      run?: {
+        inserted_count?: number
+        updated_count?: number
+        deleted_count?: number
+        conflict_count?: number
+        preserved_local_count?: number
+      } | null
     }>
     const res = await fn(conn.id, { force_refresh: !previewFresh, force_sync: true })
     if (!res || res.ok === false || res.error) {
@@ -262,8 +278,19 @@ async function handlePullFromRemote(): Promise<void> {
     const ins = run?.inserted_count ?? 0
     const upd = run?.updated_count ?? 0
     const del = run?.deleted_count ?? 0
-    if (res.changed || ins > 0 || upd > 0 || del > 0) {
-      appStore.showNotification(`已从在线表拉取同步：新增 ${ins} 条，更新 ${upd} 条，清理 ${del} 条。`, 'success')
+    const conflictCount = res.conflict_count ?? run?.conflict_count ?? 0
+    const preservedLocal = res.preserved_local_count ?? run?.preserved_local_count ?? 0
+    if (res.status === 'conflict' || conflictCount > 0) {
+      appStore.showNotification(
+        `已拉取无冲突变更（新增 ${ins} 条，更新 ${upd} 条），并保护 ${Math.max(conflictCount, preservedLocal)} 条本地未推送冲突读数未覆盖；请先推送或前往连接器向导处理。`,
+        'warning'
+      )
+    } else if (res.changed || ins > 0 || upd > 0 || del > 0) {
+      const localSuffix = preservedLocal > 0 ? `，已保留 ${preservedLocal} 条本地未推送读数` : ''
+      appStore.showNotification(
+        `已从在线表拉取同步：新增 ${ins} 条，更新 ${upd} 条，清理 ${del} 条${localSuffix}。`,
+        preservedLocal > 0 ? 'warning' : 'success'
+      )
     } else {
       appStore.showNotification(`远端配型表无变更（共核验 ${res.total_rows ?? 0} 条）。`, 'info')
     }
@@ -408,7 +435,7 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  color: #334155;
+  color: var(--text-primary);
   flex: 1;
   min-width: 260px;
 }
@@ -418,12 +445,12 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   font-weight: 600;
-  color: #334155;
+  color: var(--text-primary);
 }
 
 .sync-time-hint {
   font-size: 0.74rem;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .sync-actions {

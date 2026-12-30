@@ -7,6 +7,7 @@ import {
   resolveVisibleMatrixIndices,
   type MatrixAxisItem,
 } from '../modules/matching/utils/matrixFilter'
+import { filterPickerRecords, type RangePickerRecord } from '../modules/matching/utils/rangePicker'
 
 const PHAGES: MatrixAxisItem[] = [
   { index: 0, id: 'p_1', label: 'HJPV0001' },
@@ -56,6 +57,60 @@ describe('matrixFilter 矩阵行/列搜索与筛选纯函数', () => {
     // 不跨属前缀误命中（如 SMPS0003 不应落入 HJPV 区间）
     const crossTokens = parseMatrixSearchTokens('HJPV0001-HJPV0012')
     expect(matchesMatrixSearch(PHAGES[4]!, crossTokens)).toBe(false)
+
+    // 纯数字区间按序号范围精准匹配
+    expect(filterMatrixAxisIndices(PHAGES, '2-5')).toEqual([1, 2, 4])
+    expect(filterMatrixAxisIndices(PHAGES, '01~02')).toEqual([0, 1])
+  })
+
+  it('不匹配隐藏的内部主键 UUID，纯数字搜索按序号段精确匹配不因补零错位误命中', () => {
+    const realPhages: MatrixAxisItem[] = [
+      { index: 0, id: 'rec_9a8b7c6d5e4f', label: 'HJPV0016' },
+      { index: 1, id: 'rec_16f0a2b3c4d5', label: 'HJPV0026' },
+      { index: 2, id: 'rec_aa16bb22cc33', label: 'HJPV0034' },
+      { index: 3, id: 'rec_ff0011223316', label: 'HJPV0065' },
+      { index: 4, id: 'rec_123456160000', label: 'SMPS0005' },
+      { index: 5, id: 'rec_778899aabbcc', label: 'SMPS0016' },
+      { index: 6, id: 'rec_deadbeef0001', label: 'HJPV0160' },
+      { index: 7, id: 'rec_deadbeef0002', label: 'HJPV0061' },
+    ]
+    // 搜 16 仅应匹配序号为 16 的 HJPV0016 与 SMPS0016，不应匹配 UUID 含 16、顺序颠倒 61 或 160
+    expect(filterMatrixAxisIndices(realPhages, '16')).toEqual([0, 5])
+    expect(filterMatrixAxisIndices(realPhages, '0016')).toEqual([0, 5])
+
+    const realHosts: MatrixAxisItem[] = [
+      { index: 0, id: 'rec_111122223333', label: 'HJBV0005', species: '溶藻弧菌' },
+      { index: 1, id: 'rec_05aabbccddee', label: 'HJBV0015', species: '溶藻弧菌' },
+      { index: 2, id: 'rec_990588776655', label: 'HJBV0038', species: '溶藻弧菌' },
+      { index: 3, id: 'rec_445566778899', label: 'HJBV0050', species: '溶藻弧菌' },
+      { index: 4, id: 'rec_4455667788aa', label: 'HJBV0055', species: '溶藻弧菌' },
+      { index: 5, id: 'rec_4455667788bb', label: 'HJBV0105', species: '溶藻弧菌' },
+      { index: 6, id: 'rec_aa00bb00cc05', label: 'HJBV0144', species: '溶藻弧菌' },
+      { index: 7, id: 'rec_ccddeeff0011', label: 'SMBS0005', species: '沙门氏菌' },
+    ]
+    // 搜 05 仅匹配 05 号菌株，不命中 UUID 含 05 的菌株，也不命中 0050/0055（前导零拼凑 05）或 0105
+    expect(filterMatrixAxisIndices(realHosts, '05')).toEqual([0, 7])
+    expect(filterMatrixAxisIndices(realHosts, '5')).toEqual([0, 7])
+    // 搜 50 精准匹配 HJBV0050
+    expect(filterMatrixAxisIndices(realHosts, '50')).toEqual([3])
+    // 带字母前缀的渐进搜索（如 HJBV005）仍按严格连续子串匹配 0050/0055，不命中 0005
+    expect(filterMatrixAxisIndices(realHosts, 'HJBV005')).toEqual([3, 4])
+
+    // 批量筛选器（filterPickerRecords）与矩阵搜索框保持一致的纯数字精准匹配语义
+    const pickerRecords: RangePickerRecord[] = realHosts.map((h) => ({
+      id: h.id,
+      name: h.label,
+      sampleCode: h.label,
+      species: h.species ?? '',
+    }))
+    expect(filterPickerRecords(pickerRecords, '05').map((r) => r.name)).toEqual([
+      'HJBV0005',
+      'SMBS0005',
+    ])
+    expect(filterPickerRecords(pickerRecords, 'HJBV005').map((r) => r.name)).toEqual([
+      'HJBV0050',
+      'HJBV0055',
+    ])
   })
 
   it('mergeAxisSelection 支持增量添加、移除与对当前匹配集的切换全选而不误伤外部已选项', () => {

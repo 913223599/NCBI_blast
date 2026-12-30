@@ -19,7 +19,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from src.backend.sequence_db import SequenceDBManager, get_sequence_db_manager
 from src.backend.strain_db import StrainDBManager
@@ -70,6 +70,10 @@ from .strain_sheet_normalizer import (
     ALL_STRAIN_SHEETS_ID,
     _extract_origin_and_host_semantics,
     merge_strain_metadata,
+)
+from .sync_conflict_guard import (
+    extract_strain_baseline_fields,
+    read_baseline_fields_from_meta,
 )
 from .sync_pipeline import DEFAULT_DB_PATH, BiobankSyncPipeline
 
@@ -2091,6 +2095,21 @@ class PreservationService:
                 elif country_val or source_val:
                     meta_dict["rawOrigin"] = country_val or source_val
 
+            initial_baseline = extract_strain_baseline_fields(
+                {
+                    "sample_type": record_sample_type,
+                    "code_genus": genus_code,
+                    "code_source": source_flag,
+                    "species": species_val,
+                    "strain": strain_val,
+                    "position": position,
+                    "collection_date": storage_date,
+                    "country": country_val,
+                    "source": source_val,
+                    "host": host_val,
+                    "metadata": meta_dict,
+                }
+            )
             merged_meta = merge_strain_metadata(
                 None,
                 meta_dict,
@@ -2098,6 +2117,7 @@ class PreservationService:
                 sheet_id=sheet_name,
                 synced_at=now_local,
                 missing_from_remote=False,
+                baseline_fields=initial_baseline if connector else None,
             )
             conn.execute(
                 """
@@ -3597,9 +3617,175 @@ class PreservationService:
                 "message": remote_res.message,
             }
 
+    def _load_snapshot_baselines_for_connector(self, connector_id: str) -> Dict[str, Dict[str, str]]:
+        """当历史记录尚未写入 baselineFields 时，从该连接器最近一次成功同步快照恢复字段基线。"""
+        try:
+            runs = self.pipeline.list_sync_runs(connector_id, limit=5)
+            completed = next(
+                (r for r in runs if r.get("status") == "completed" and r.get("target_type") == "strain_records"),
+                None,
+            )
+            if completed is None:
+                return {}
+            snap = self.pipeline.get_sync_run_snapshot(str(completed["id"]))
+            if not isinstance(snap, dict):
+                return {}
+            norm_rows = snap.get("normalized_rows")
+            if not isinstance(norm_rows, list):
+                return {}
+            out: Dict[str, Dict[str, str]] = {}
+            for nr in norm_rows:
+                if not isinstance(nr, dict):
+                    continue
+                code = str(nr.get("sample_code") or "").strip().upper()
+                if code:
+                    out[code] = extract_strain_baseline_fields(nr)
+            return out
+        except Exception as exc:
+            logger.debug("读取连接器 %s 历史快照基线失败（忽略）: %s", connector_id, exc)
+            return {}
+
+    def _update_local_baselines_after_batch_push(
+        self,
+        connector_id: str,
+        records_detail: Mapping[str, Any],
+    ) -> None:
+        """批量推送并回读核验通过后，仅把实际写入确认的字段同步刷新到本地 baselineFields。"""
+        if not records_detail:
+            return
+        now_iso = datetime.now().isoformat()
+        conn = self._connect()
+        try:
+            for code, entry in records_detail.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                applied = entry.get("applied_fields") or entry.get("updated_fields")
+                if not isinstance(applied, Mapping) or not applied:
+                    continue
+                clean_code = str(code).strip().upper()
+                row = conn.execute(
+                    "SELECT id, metadata FROM records WHERE UPPER(sample_code) = ?",
+                    (clean_code,),
+                ).fetchone()
+                if row is None:
+                    continue
+                meta = _parse_record_meta_dict(row["metadata"])
+                raw_rs = meta.get("remoteSync")
+                rs: Dict[str, Any] = dict(raw_rs) if isinstance(raw_rs, dict) else {}
+                raw_bf = rs.get("baselineFields")
+                bf: Dict[str, str] = (
+                    {str(k): str(v) for k, v in raw_bf.items()}
+                    if isinstance(raw_bf, dict)
+                    else {}
+                )
+                for hdr, val in applied.items():
+                    bf[str(hdr)] = "" if val is None else str(val).strip()
+                rs["connectorId"] = str(rs.get("connectorId") or connector_id)
+                rs["syncedAt"] = now_iso
+                rs["baselineFields"] = bf
+                meta["remoteSync"] = rs
+                conn.execute(
+                    "UPDATE records SET metadata = ? WHERE id = ?",
+                    (json.dumps(meta, ensure_ascii=False), row["id"]),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _invoke_strain_batch_writer(
+        self,
+        batch_writer: Any,
+        connector: Mapping[str, Any],
+        batch_records: List[Dict[str, Any]],
+        *,
+        force_overwrite: bool,
+        skip_conflicts: bool,
+    ) -> RemoteWriteResult:
+        secrets = self.pipeline.secret_store.get_secrets(str(connector["id"]))
+        call_kwargs: Dict[str, Any] = {
+            "records": batch_records,
+            "verify_after_write": True,
+        }
+        try:
+            sig = inspect.signature(batch_writer)
+            if "force_overwrite" in sig.parameters:
+                call_kwargs["force_overwrite"] = force_overwrite
+            if "skip_conflicts" in sig.parameters:
+                call_kwargs["skip_conflicts"] = skip_conflicts
+        except (TypeError, ValueError):
+            pass
+        return cast(
+            RemoteWriteResult,
+            batch_writer(connector.get("config") or {}, secrets, **call_kwargs),
+        )
+
+    def _format_strain_push_response(
+        self,
+        connector: Dict[str, Any],
+        remote_res: RemoteWriteResult,
+    ) -> Dict[str, Any]:
+        details = remote_res.details or {}
+        is_conflict = (
+            bool(details.get("conflict"))
+            or str(details.get("error_code") or "") == "remote_conflict"
+        )
+        remote_newer_list = list(details.get("remote_newer_skipped") or [])
+        remote_newer_cnt = int(details.get("remote_newer_skipped_count") or len(remote_newer_list))
+        safe_push_cnt = int(details.get("safe_push_count") or 0)
+        if is_conflict:
+            conflict_list = list(details.get("conflicts") or [])
+            return {
+                "ok": False,
+                "verified": False,
+                "conflict": True,
+                "error_code": "remote_conflict",
+                "conflicts": conflict_list,
+                "conflict_count": int(details.get("conflict_count") or len(conflict_list)),
+                "remote_newer_skipped": remote_newer_list,
+                "remote_newer_skipped_count": remote_newer_cnt,
+                "safe_push_count": safe_push_cnt,
+                "pushed_count": 0,
+                "failed_count": len(remote_res.failed_codes),
+                "failed_codes": list(remote_res.failed_codes),
+                "remote_result": remote_res.model_dump(),
+                "message": remote_res.message,
+                "records": details.get("records") or {},
+            }
+
+        if remote_res.ok:
+            self._refresh_connector_fingerprint_after_write(connector)
+            if remote_res.verified and isinstance(details.get("records"), Mapping):
+                self._update_local_baselines_after_batch_push(
+                    str(connector["id"]), details["records"]
+                )
+        changed_count = int(details.get("changed_count", len(remote_res.synced_codes)) or 0)
+        unchanged_count = int(details.get("unchanged_count", 0) or 0)
+        checked_count = int(details.get("checked_count", len(remote_res.synced_codes)) or 0)
+        return {
+            "ok": bool(remote_res.ok),
+            "verified": bool(remote_res.verified),
+            "conflict": False,
+            "conflicts": list(details.get("conflicts") or []),
+            "conflict_count": int(details.get("conflict_count") or 0),
+            "remote_newer_skipped": remote_newer_list,
+            "remote_newer_skipped_count": remote_newer_cnt,
+            "safe_push_count": safe_push_cnt,
+            "pushed_count": changed_count,
+            "changed_count": changed_count,
+            "unchanged_count": unchanged_count,
+            "checked_count": checked_count,
+            "failed_count": len(remote_res.failed_codes),
+            "failed_codes": list(remote_res.failed_codes),
+            "remote_result": remote_res.model_dump(),
+            "message": remote_res.message,
+            "records": details.get("records") or {},
+        }
+
     def push_strain_records_to_remote(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """按主键批量比对并回写本地菌株/噬菌体台账字段到在线表格（仅差量写回非空字段）。"""
+        """按主键批量三方比对并回写本地菌株/噬菌体台账字段到在线表格（冲突默认拦截防覆盖）。"""
         connector_id = payload.get("connector_id")
+        force_overwrite = bool(payload.get("force_overwrite"))
+        skip_conflicts = bool(payload.get("skip_conflicts"))
         connector = self._resolve_strain_connector(connector_id)
         if connector is None:
             raise KeyError("未找到可用的菌毒株库在线连接器")
@@ -3643,6 +3829,7 @@ class PreservationService:
             connector_scope = "viral"
         elif "细菌" in connector_name or "菌株" in connector_name or "bacteria" in connector_name_lower:
             connector_scope = "bacterial"
+        snapshot_baselines: Optional[Dict[str, Dict[str, str]]] = None
 
         batch_records: List[Dict[str, Any]] = []
         for row in rows:
@@ -3801,48 +3988,39 @@ class PreservationService:
                 or (isinstance(raw_expected_row, str) and raw_expected_row.isdigit())
                 else None
             )
+            baseline_fields = read_baseline_fields_from_meta(meta)
+            if baseline_fields is None:
+                if snapshot_baselines is None:
+                    snapshot_baselines = self._load_snapshot_baselines_for_connector(
+                        str(connector["id"])
+                    )
+                baseline_fields = snapshot_baselines.get(code)
             batch_records.append(
                 {
                     "sample_code": code,
                     "sheet_name": sheet_name,
                     "updates": updates,
                     "expected_excel_row": expected_row,
+                    "baseline_fields": baseline_fields,
                 }
             )
 
         if not batch_records:
             return {
                 "ok": True,
+                "conflict": False,
                 "pushed_count": 0,
                 "failed_count": 0,
                 "message": "当前连接器没有可回写的台账记录。",
             }
-        secrets = self.pipeline.secret_store.get_secrets(connector["id"])
-        remote_res = cast(RemoteWriteResult, batch_writer(
-            connector.get("config") or {},
-            secrets,
-            records=batch_records,
-            verify_after_write=True,
-        ))
-        if remote_res.ok:
-            self._refresh_connector_fingerprint_after_write(connector)
-        details = remote_res.details or {}
-        changed_count = int(details.get("changed_count", len(remote_res.synced_codes)) or 0)
-        unchanged_count = int(details.get("unchanged_count", 0) or 0)
-        checked_count = int(details.get("checked_count", len(remote_res.synced_codes)) or 0)
-        return {
-            "ok": bool(remote_res.ok),
-            "verified": bool(remote_res.verified),
-            "pushed_count": changed_count,
-            "changed_count": changed_count,
-            "unchanged_count": unchanged_count,
-            "checked_count": checked_count,
-            "failed_count": len(remote_res.failed_codes),
-            "failed_codes": list(remote_res.failed_codes),
-            "remote_result": remote_res.model_dump(),
-            "message": remote_res.message,
-            "records": details.get("records") or {},
-        }
+        remote_res = self._invoke_strain_batch_writer(
+            batch_writer,
+            connector,
+            batch_records,
+            force_overwrite=force_overwrite,
+            skip_conflicts=skip_conflicts,
+        )
+        return self._format_strain_push_response(connector, remote_res)
 
     def _apply_remote_field_updates_locally(
         self,

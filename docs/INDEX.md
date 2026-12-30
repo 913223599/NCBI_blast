@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 116 份文档，含发布清单与 115 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 117 份文档，含发布清单与 116 份分类子文档）。
 
 ## 目录结构
 
@@ -69,6 +69,7 @@ docs/
 - [records/biobank/matching_best_effect_full_coverage.md](records/biobank/matching_best_effect_full_coverage.md) — 配型谱「最佳效果全覆盖 (≥2分)」鸡尾酒推荐方案留档
 - [records/biobank/catalog_ux_and_preservation_perf_record.md](records/biobank/catalog_ux_and_preservation_perf_record.md) — 台账交互优化、关联弹窗修复、旧入库弹窗移除与保藏算号性能修复记录
 - [records/biobank/matching_matrix_axis_search_and_selection_record.md](records/biobank/matching_matrix_axis_search_and_selection_record.md) — 配型谱二维矩阵行/列搜索、双轴勾选、批量筛选弹窗与仅展示已勾选子矩阵留档（v2.7.186）
+- [records/biobank/tencent_docs_three_way_sync_conflict_guard_record.md](records/biobank/tencent_docs_three_way_sync_conflict_guard_record.md) — 腾讯文档双向同步三方基线冲突守卫、智能合并与防异常覆盖交互闭环留档（v2.7.187）
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

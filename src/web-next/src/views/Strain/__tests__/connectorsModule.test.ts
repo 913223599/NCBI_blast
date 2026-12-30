@@ -29,6 +29,7 @@ const mockBridge = {
   updateConnectorAutoSync: vi.fn(),
   checkConnectorNow: vi.fn(),
   pushMatchingToConnector: vi.fn(),
+  pushStrainRecordsToConnector: vi.fn(),
   getBiobankSyncSchedulerStatus: vi.fn(),
   pauseBiobankSyncScheduler: vi.fn(),
   resumeBiobankSyncScheduler: vi.fn(),
@@ -1406,5 +1407,167 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
       expect.stringContaining('核验'),
       'warning'
     )
+  })
+
+  it('pushStrainRecordsToConnector 遇三方冲突时打开冲突对比弹窗，支持跳过冲突仅推安全项与强制覆盖', async () => {
+    const conn: BiobankConnectorRecord = {
+      id: 'conn_strain_conflict_01',
+      plugin_id: 'tencent_docs_browser',
+      name: '腾讯文档-细菌入库表',
+      target_type: 'strain_records',
+      enabled: true,
+      config: { doc_url: 'https://docs.qq.com/sheet/DStrainConflict01' },
+      masked_secrets: {},
+      mapping_profile: {},
+      last_sync_status: 'completed',
+      last_sync_at: '2026-12-23T10:00:00Z',
+      last_error: null,
+      created_at: '2026-12-23T09:00:00Z',
+      updated_at: '2026-12-23T10:00:00Z',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [conn] })
+    mockBridge.pushStrainRecordsToConnector
+      .mockResolvedValueOnce({
+        ok: false,
+        verified: false,
+        conflict: true,
+        error_code: 'remote_conflict',
+        conflict_count: 1,
+        safe_push_count: 2,
+        remote_newer_skipped_count: 1,
+        conflicts: [
+          {
+            sample_code: 'HJBV0001',
+            sheet_name: 'HJBV',
+            excel_row: 3,
+            field: '最适培养温度',
+            baseline: '28℃',
+            local: '30℃',
+            remote: '37℃',
+            reason: 'both_modified',
+          },
+        ],
+        remote_newer_skipped: [
+          {
+            sample_code: 'HJBV0001',
+            sheet_name: 'HJBV',
+            excel_row: 3,
+            field: '种名',
+            baseline: '副溶血弧菌',
+            local: '副溶血弧菌',
+            remote: '溶藻弧菌',
+            reason: 'remote_newer',
+          },
+        ],
+        message: '检测到 1 处字段存在远端冲突',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        verified: true,
+        conflict: false,
+        pushed_count: 1,
+        checked_count: 1,
+        remote_newer_skipped_count: 1,
+        message: '已安全回写无冲突字段',
+      })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    await wrapper.get(`[data-testid="connector-push-records-${conn.id}"]`).trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[data-testid="sync-conflict-dialog"]')
+    expect(dialog.text()).toContain('HJBV0001')
+    expect(dialog.text()).toContain('最适培养温度')
+    expect(dialog.text()).toContain('30℃')
+    expect(dialog.text()).toContain('37℃')
+
+    // 点击「仅推送无冲突项」应以 skip_conflicts: true 重发
+    await dialog.get('[data-testid="conflict-skip-push-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.pushStrainRecordsToConnector).toHaveBeenNthCalledWith(1, conn.id, {})
+    expect(mockBridge.pushStrainRecordsToConnector).toHaveBeenNthCalledWith(2, conn.id, {
+      skip_conflicts: true,
+    })
+    expect(wrapper.find('[data-testid="sync-conflict-dialog"]').exists()).toBe(false)
+  })
+
+  it('checkConnectorNow 拉取检测到本地未推修改冲突时打开冲突弹窗并支持跳转向导同步', async () => {
+    const conn: BiobankConnectorRecord = {
+      id: 'conn_pull_conflict_01',
+      plugin_id: 'tencent_docs_browser',
+      name: '腾讯文档-噬菌体入库表',
+      target_type: 'strain_records',
+      enabled: true,
+      config: { doc_url: 'https://docs.qq.com/sheet/DPullConflict01' },
+      masked_secrets: {},
+      mapping_profile: {},
+      last_sync_status: 'completed',
+      last_sync_at: '2026-12-23T10:00:00Z',
+      last_change_status: 'conflict',
+      last_error: null,
+      created_at: '2026-12-23T09:00:00Z',
+      updated_at: '2026-12-23T10:00:00Z',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [conn] })
+    mockBridge.listConnectorSheets.mockResolvedValue({ sheets: [] })
+    mockBridge.checkConnectorNow.mockResolvedValueOnce({
+      ok: true,
+      connector_id: conn.id,
+      changed: true,
+      status: 'conflict',
+      conflict_count: 1,
+      preserved_local_count: 1,
+      conflict_details: [
+        {
+          sample_code: 'HJPV0001',
+          field: '最适扩增温度',
+          baseline: '28℃',
+          local: '32℃',
+          remote: '37℃',
+          reason: 'both_modified',
+        },
+      ],
+      run: {
+        id: 'run_c1',
+        connector_id: conn.id,
+        target_type: 'strain_records',
+        panel_id: null,
+        status: 'completed',
+        total_rows: 5,
+        inserted_count: 0,
+        updated_count: 1,
+        conflict_count: 1,
+        skipped_count: 1,
+        preserved_local_count: 1,
+        snapshot_rel_path: null,
+        diff_summary: {},
+        error_message: null,
+        started_at: '2026-12-23T10:05:00Z',
+        finished_at: '2026-12-23T10:05:02Z',
+      },
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    expect(wrapper.get(`[data-testid="connector-change-status-${conn.id}"]`).text()).toContain('冲突')
+
+    await wrapper.get(`[data-testid="connector-check-now-${conn.id}"]`).trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[data-testid="sync-conflict-dialog"]')
+    expect(dialog.text()).toContain('HJPV0001')
+    expect(dialog.text()).toContain('最适扩增温度')
+    expect(dialog.text()).toContain('32℃')
+    expect(dialog.text()).toContain('37℃')
+
+    // 点击「打开向导同步处理」应打开向导且默认选中 safe_merge
+    await dialog.get('[data-testid="conflict-open-wizard-btn"]').trigger('click')
+    await flushPromises()
+    const strategyEl = wrapper.get('[data-testid="sync-strategy-select"]').element as HTMLSelectElement
+    expect(strategyEl.value).toBe('safe_merge')
   })
 })

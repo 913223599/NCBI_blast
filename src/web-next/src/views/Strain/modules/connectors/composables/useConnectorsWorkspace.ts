@@ -10,7 +10,10 @@ import type {
   BiobankSyncRun,
   BiobankSyncSchedulerStatus,
   BrowserLoginStatusResult,
+  MatchingConflictSample,
   RemoteCatalogPluginEntry,
+  StrainPushConflictItem,
+  SyncConflictDetailItem,
 } from '../../../../../bridge/domains/biobankConnectors'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
@@ -25,6 +28,37 @@ export type ConnectorsWorkspaceTab = 'sources' | 'plugins' | 'snapshots'
 export interface BridgeResultLike {
   success?: boolean
   error?: string
+}
+
+export interface SyncConflictDialogState {
+  open: boolean
+  mode: 'strain_push' | 'pull_conflict'
+  connector: BiobankConnectorRecord | null
+  message: string
+  conflicts: SyncConflictDetailItem[]
+  remoteNewerSkipped: StrainPushConflictItem[]
+  safePushCount: number
+  preservedLocalCount: number
+}
+
+export function formatMatchingConflictSamples(samples?: MatchingConflictSample[]): string {
+  if (!Array.isArray(samples) || samples.length === 0) return ''
+  const lines = samples.slice(0, 6).map((item) => {
+    const pair = `${item.phage_name} × ${item.host_name}`
+    if (item.kind === 'value_diff') {
+      const remoteVal = item.remote_grade || item.remote_score || '空'
+      const localVal = item.local_grade || item.local_score || '空'
+      return `- ${pair}：远端「${remoteVal}」 vs 本地「${localVal}」`
+    }
+    if (item.kind === 'remote_only') {
+      const remoteVal = item.remote_grade || item.remote_score || '有读数'
+      return `- ${pair}：仅远端存在（${remoteVal}）`
+    }
+    const localVal = item.local_grade || item.local_score || '有读数'
+    return `- ${pair}：仅本地存在（${localVal}）`
+  })
+  const more = samples.length > 6 ? `\n… 另有 ${samples.length - 6} 项差异未展开` : ''
+  return `\n\n典型差异明细：\n${lines.join('\n')}${more}`
 }
 
 export function formatSessionTtlLabel(ttlSec?: number): string {
@@ -116,6 +150,23 @@ export function useConnectorsWorkspace() {
   const savingAutoSyncConnectorId = ref<string>('')
   const togglingScheduler = ref<boolean>(false)
   const cleaningRuns = ref<boolean>(false)
+  const conflictDialogState = ref<SyncConflictDialogState>({
+    open: false,
+    mode: 'strain_push',
+    connector: null,
+    message: '',
+    conflicts: [],
+    remoteNewerSkipped: [],
+    safePushCount: 0,
+    preservedLocalCount: 0,
+  })
+
+  function closeConflictDialog(): void {
+    conflictDialogState.value = {
+      ...conflictDialogState.value,
+      open: false,
+    }
+  }
 
   async function loadPlugins(): Promise<void> {
     const res = await getBridge().listBiobankPlugins()
@@ -321,18 +372,43 @@ export function useConnectorsWorkspace() {
       const del = (run?.deleted_count ?? 0) + (run?.pruned_empty_count ?? 0)
       const missingMarked = run?.missing_marked_count ?? 0
       const guarded = Boolean(run?.deletion_guard_triggered)
+      const conflictCount = res.conflict_count ?? run?.conflict_count ?? 0
+      const conflictDetails =
+        Array.isArray(res.conflict_details) && res.conflict_details.length > 0
+          ? res.conflict_details
+          : Array.isArray(run?.conflict_details)
+            ? run.conflict_details
+            : []
+      const preservedLocalCount = res.preserved_local_count ?? run?.preserved_local_count ?? 0
 
       if (guarded) {
         appStore.showNotification(
           '远端同步返回 0 条有效菌株行，已触发防误清空保护，未删除本地记录。请检查工作表选择是否正确。',
           'warning'
         )
+      } else if (res.status === 'conflict' || conflictCount > 0) {
+        conflictDialogState.value = {
+          open: true,
+          mode: 'pull_conflict',
+          connector,
+          message: `检测到 ${Math.max(conflictCount, conflictDetails.length)} 处本地未推送修改与远端变更冲突，已自动保留本地值并暂停推进远端基线（其余无冲突更新：新增 ${ins} 条，更新 ${upd} 条）。`,
+          conflicts: conflictDetails,
+          remoteNewerSkipped: [],
+          safePushCount: 0,
+          preservedLocalCount,
+        }
+        appStore.showNotification(
+          `同步检测到 ${Math.max(conflictCount, conflictDetails.length)} 处冲突，已保留本地未推送修改，请在弹窗中查看或打开向导处理。`,
+          'warning'
+        )
       } else if (res.changed || ins > 0 || upd > 0 || del > 0 || missingMarked > 0) {
         const protSuffix =
           missingMarked > 0 ? `，另有 ${missingMarked} 条因关联序列/配型已保留并标记“远端已删”` : ''
+        const localSuffix =
+          preservedLocalCount > 0 ? `，已保留 ${preservedLocalCount} 条本地未推送修改` : ''
         appStore.showNotification(
-          `检测到远端变更并已同步：新增 ${ins} 条，更新 ${upd} 条，清理已删 ${del} 条${protSuffix}。`,
-          missingMarked > 0 ? 'warning' : 'success'
+          `检测到远端变更并已同步：新增 ${ins} 条，更新 ${upd} 条，清理已删 ${del} 条${protSuffix}${localSuffix}。`,
+          missingMarked > 0 || preservedLocalCount > 0 ? 'warning' : 'success'
         )
       } else {
         appStore.showNotification(
@@ -386,9 +462,10 @@ export function useConnectorsWorkspace() {
       const payload = forceOverwrite ? { force_overwrite: true } : {}
       const res = await getBridge().pushMatchingToConnector(connector.id, payload)
       if (!forceOverwrite && (res.error_code === 'remote_conflict' || res.conflict)) {
+        const sampleSuffix = formatMatchingConflictSamples(res.conflict_samples)
         const ok = await confirmDialog.confirm({
           title: '检测到远端在线表格有新改动',
-          message: `${res.message || '远端在线表格存在本地尚未拉取的变更。'} 建议先取消并点「立即检查并同步」合并；若确认本地为准，可强制覆盖远端。`,
+          message: `${res.message || '远端在线表格存在本地尚未拉取的变更。'} 建议先取消并点「立即检查并同步」合并；若确认本地为准，可强制覆盖远端。${sampleSuffix}`,
           confirmText: '仍以本地覆盖远端',
           cancelText: '取消（先去拉取同步）',
           danger: true,
@@ -420,11 +497,35 @@ export function useConnectorsWorkspace() {
   }
 
   async function pushStrainRecordsToConnector(
-    connector: BiobankConnectorRecord
+    connector: BiobankConnectorRecord,
+    options?: { forceOverwrite?: boolean; skipConflicts?: boolean }
   ): Promise<void> {
     pushingStrainConnectorId.value = connector.id
     try {
-      const res = await getBridge().pushStrainRecordsToConnector(connector.id)
+      const payload: { force_overwrite?: boolean; skip_conflicts?: boolean } = {}
+      if (options?.forceOverwrite) {
+        payload.force_overwrite = true
+      } else if (options?.skipConflicts) {
+        payload.skip_conflicts = true
+      }
+      const res = await getBridge().pushStrainRecordsToConnector(connector.id, payload)
+      if (
+        !options?.forceOverwrite &&
+        !options?.skipConflicts &&
+        (res.conflict || res.error_code === 'remote_conflict')
+      ) {
+        conflictDialogState.value = {
+          open: true,
+          mode: 'strain_push',
+          connector,
+          message: res.message || '检测到远端台账存在未同步修改，已暂停写入以防误覆盖。',
+          conflicts: Array.isArray(res.conflicts) ? res.conflicts : [],
+          remoteNewerSkipped: Array.isArray(res.remote_newer_skipped) ? res.remote_newer_skipped : [],
+          safePushCount: Number(res.safe_push_count ?? 0),
+          preservedLocalCount: 0,
+        }
+        return
+      }
       const err = hasBridgeError(res)
       if (err || res.ok === false) {
         appStore.showNotification(
@@ -433,6 +534,7 @@ export function useConnectorsWorkspace() {
         )
         return
       }
+      closeConflictDialog()
       await Promise.all([loadConnectors(), loadSyncRuns()])
       if (res.failed_count && res.failed_count > 0) {
         appStore.showNotification(
@@ -448,15 +550,40 @@ export function useConnectorsWorkspace() {
         )
         return
       }
+      const remoteNewerCount = Number(res.remote_newer_skipped_count ?? 0)
+      const remoteNewerSuffix =
+        remoteNewerCount > 0 && !(res.message || '').includes('保留远端')
+          ? `（已自动保留远端他人新增修改 ${remoteNewerCount} 处，建议随后拉取同步）`
+          : ''
       const baseMessage =
         res.pushed_count && res.pushed_count > 0
           ? `已将 ${res.pushed_count} 条台账记录同步到在线表格并完成回读核验${
               res.checked_count ? `（核对 ${res.checked_count} 条）` : ''
-            }`
-          : res.message || '本地台账与在线表格已一致'
-      appStore.showNotification(baseMessage, 'success')
+            }${remoteNewerSuffix}`
+          : `${res.message || '本地台账与在线表格已一致'}${remoteNewerSuffix}`
+      appStore.showNotification(baseMessage, remoteNewerCount > 0 ? 'warning' : 'success')
     } finally {
       pushingStrainConnectorId.value = ''
+    }
+  }
+
+  async function retryPushStrainSkipConflicts(): Promise<void> {
+    const conn = conflictDialogState.value.connector
+    if (!conn) return
+    await pushStrainRecordsToConnector(conn, { skipConflicts: true })
+  }
+
+  async function retryPushStrainForceOverwrite(): Promise<void> {
+    const conn = conflictDialogState.value.connector
+    if (!conn) return
+    await pushStrainRecordsToConnector(conn, { forceOverwrite: true })
+  }
+
+  async function openWizardFromConflictDialog(): Promise<void> {
+    const conn = conflictDialogState.value.connector
+    closeConflictDialog()
+    if (conn) {
+      await openSyncWizard(conn)
     }
   }
 
@@ -735,6 +862,11 @@ export function useConnectorsWorkspace() {
     savingAutoSyncConnectorId,
     togglingScheduler,
     cleaningRuns,
+    conflictDialogState,
+    closeConflictDialog,
+    retryPushStrainSkipConflicts,
+    retryPushStrainForceOverwrite,
+    openWizardFromConflictDialog,
     loadPlugins,
     loadConnectors,
     loadSyncRuns,

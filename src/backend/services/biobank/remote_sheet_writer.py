@@ -33,6 +33,7 @@ from .preservation_allocator import (
     validate_preservation_field_updates,
     validate_preservation_items_format,
 )
+from .sync_conflict_guard import evaluate_three_way_strain_push
 from .tencent_docs_sheet_db import CellUpdate, TencentDocsSheetDBSession
 
 logger = logging.getLogger(__name__)
@@ -1850,15 +1851,25 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         records_by_sheet: Dict[str, List[Dict[str, Any]]],
         failed_codes: List[str],
         failure_messages: List[str],
+        *,
+        force_overwrite: bool = False,
+        skip_conflicts: bool = False,
     ) -> Tuple[
         Dict[str, List[CellUpdate]],
         Dict[str, Dict[str, Any]],
         Dict[str, Dict[str, Any]],
+        List[Dict[str, Any]],
+        List[Dict[str, Any]],
+        int,
     ]:
         available = {s["title"] for s in db.list_sheets_live()}
         planned_cells: Dict[str, List[CellUpdate]] = {}
         details_by_code: Dict[str, Dict[str, Any]] = {}
         verification_plan: Dict[str, Dict[str, Any]] = {}
+        all_conflicts: List[Dict[str, Any]] = []
+        all_remote_newer: List[Dict[str, Any]] = []
+        safe_push_count = 0
+
         for sheet_name, sheet_records in records_by_sheet.items():
             if sheet_name not in available:
                 for item in sheet_records:
@@ -1889,7 +1900,7 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                         f"{clean_code}: 远端未包含列 {', '.join(unknown_cols[:3])}"
                     )
                     continue
-                row_idx, delta_updates, updated_headers = self._locate_row_and_build_deltas(
+                row_idx, _raw_deltas, _raw_headers = self._locate_row_and_build_deltas(
                     fmt_grid,
                     code_col,
                     clean_code,
@@ -1900,11 +1911,37 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                     failed_codes.append(clean_code)
                     failure_messages.append(f"{clean_code}: 未找到远端行")
                     continue
+
+                eval_res = evaluate_three_way_strain_push(
+                    sample_code=clean_code,
+                    sheet_name=sheet_name,
+                    excel_row=row_idx + 1,
+                    col_specs=col_specs,
+                    remote_row=fmt_grid[row_idx],
+                    baseline_fields=item.get("baseline_fields"),
+                )
+                safe_tuples = eval_res["safe_updates"]
+                conflict_tuples = eval_res["conflict_updates"]
+                safe_push_count += len(safe_tuples)
+                all_conflicts.extend(eval_res["conflicts"])
+                all_remote_newer.extend(eval_res["remote_newer_skipped"])
+
+                chosen = list(safe_tuples)
+                if force_overwrite:
+                    chosen.extend(conflict_tuples)
+                elif not skip_conflicts and conflict_tuples:
+                    chosen = []
+
+                delta_updates = [
+                    CellUpdate(row=row_idx, col=c_idx, value=val) for c_idx, _hdr, val in chosen
+                ]
+                updated_headers = {hdr: val for _c_idx, hdr, val in chosen}
                 entry = {
                     "sample_code": clean_code,
                     "sheet_name": sheet_name,
                     "excel_row": row_idx + 1,
                     "updated_fields": updated_headers,
+                    "applied_fields": dict(updated_headers),
                 }
                 details_by_code[clean_code] = entry
                 if updated_headers:
@@ -1912,7 +1949,14 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 sheet_cells.extend(delta_updates)
             if sheet_cells:
                 planned_cells[sheet_name] = sheet_cells
-        return planned_cells, details_by_code, verification_plan
+        return (
+            planned_cells,
+            details_by_code,
+            verification_plan,
+            all_conflicts,
+            all_remote_newer,
+            safe_push_count,
+        )
 
     def _verify_batch_live(
         self,
@@ -2011,19 +2055,11 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                     break
         return all_ok
 
-    def update_strain_fields_batch_remote(
+    def _prepare_batch_update_records(
         self,
-        config: Dict[str, Any],
-        secrets: Dict[str, str],
-        *,
         records: List[Dict[str, Any]],
-        verify_after_write: bool = True,
-    ) -> RemoteWriteResult:
-        """在同一浏览器会话内批量差量回写多条台账记录，并统一回读核验。"""
-        del secrets
-        if not records:
-            return RemoteWriteResult(ok=True, verified=True, message="没有需要回写远端的台账变更。")
-
+    ) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+        """校验并规范化批量回写记录，返回 (有效记录列表, 失败编号列表, 错误摘要列表)。"""
         failed_codes: List[str] = []
         failure_messages: List[str] = []
         prepared: List[Dict[str, Any]] = []
@@ -2055,15 +2091,80 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 failure_messages.append(f"{clean_code}: {'; '.join(fmt_res['errors'][:2])}")
                 continue
             expected_row = raw_item.get("expected_excel_row")
+            raw_baseline = raw_item.get("baseline_fields")
+            baseline_fields = (
+                {str(k): ("" if v is None else str(v).strip()) for k, v in raw_baseline.items()}
+                if isinstance(raw_baseline, dict) and raw_baseline
+                else None
+            )
             prepared.append(
                 {
                     "sample_code": clean_code,
                     "sheet_name": target_sheet,
                     "updates": updates,
                     "expected_excel_row": int(expected_row) if expected_row else None,
+                    "baseline_fields": baseline_fields,
                 }
             )
+        return prepared, failed_codes, failure_messages
 
+    @staticmethod
+    def _build_batch_update_message(
+        *,
+        synced_count: int,
+        changed_count: int,
+        failed_codes: List[str],
+        failure_messages: List[str],
+        remote_newer_count: int,
+        skipped_conflicts_count: int,
+    ) -> str:
+        remote_newer_note = (
+            f"（已自动保留远端他人新增修改 {remote_newer_count} 处未覆盖）"
+            if remote_newer_count > 0
+            else ""
+        )
+        skipped_conflict_note = (
+            f"（已跳过 {skipped_conflicts_count} 处冲突字段）"
+            if skipped_conflicts_count > 0
+            else ""
+        )
+        if failed_codes:
+            message = (
+                f"已处理 {synced_count} 条台账记录"
+                f"（{changed_count} 条发生字段变更，{len(failed_codes)} 条失败）"
+                f"{remote_newer_note}{skipped_conflict_note}"
+            )
+        elif changed_count == 0:
+            message = (
+                f"在线表格已与本地一致，未发现需要回写的字段变更"
+                f"（核对 {synced_count} 条）{remote_newer_note}{skipped_conflict_note}"
+            )
+        else:
+            message = (
+                f"已回写 {changed_count} 条台账记录"
+                f"（核对 {synced_count} 条，{len(failed_codes)} 条失败）"
+                f"{remote_newer_note}{skipped_conflict_note}"
+            )
+        if failure_messages:
+            message += f"：{'; '.join(failure_messages[:3])}"
+        return message
+
+    def update_strain_fields_batch_remote(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        records: List[Dict[str, Any]],
+        verify_after_write: bool = True,
+        force_overwrite: bool = False,
+        skip_conflicts: bool = False,
+    ) -> RemoteWriteResult:
+        """在同一浏览器会话内按三方基线批量差量回写台账记录，冲突默认拦截，写后统一回读核验。"""
+        del secrets
+        if not records:
+            return RemoteWriteResult(ok=True, verified=True, message="没有需要回写远端的台账变更。")
+
+        prepared, failed_codes, failure_messages = self._prepare_batch_update_records(records)
         if not prepared:
             return RemoteWriteResult(
                 ok=False,
@@ -2085,17 +2186,55 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             records_by_sheet.setdefault(item["sheet_name"], []).append(item)
         details_by_code: Dict[str, Dict[str, Any]] = {}
         verification_plan: Dict[str, Dict[str, Any]] = {}
+        conflicts: List[Dict[str, Any]] = []
+        remote_newer_skipped: List[Dict[str, Any]] = []
+        safe_push_count = 0
         any_write = False
         live_verified_ok = False
         live_mismatches: List[str] = []
         export_mismatches: List[str] = []
         try:
             with self._open_session(config, scoped_sheets=set(records_by_sheet)) as db:
-                planned_cells, details_by_code, verification_plan = (
-                    self._plan_batch_field_updates(
-                        db, records_by_sheet, failed_codes, failure_messages
-                    )
+                (
+                    planned_cells,
+                    details_by_code,
+                    verification_plan,
+                    conflicts,
+                    remote_newer_skipped,
+                    safe_push_count,
+                ) = self._plan_batch_field_updates(
+                    db,
+                    records_by_sheet,
+                    failed_codes,
+                    failure_messages,
+                    force_overwrite=force_overwrite,
+                    skip_conflicts=skip_conflicts,
                 )
+                if conflicts and not force_overwrite and not skip_conflicts:
+                    sample_codes_hit = sorted({str(c["sample_code"]) for c in conflicts})
+                    preview_txt = "；".join(
+                        f"{c['sample_code']}·{c['field']}（本地 {c['local'] or '空'} vs 远端 {c['remote'] or '空'}）"
+                        for c in conflicts[:3]
+                    )
+                    return RemoteWriteResult(
+                        ok=False,
+                        verified=False,
+                        failed_codes=sample_codes_hit,
+                        message=(
+                            f"检测到 {len(conflicts)} 处字段存在远端冲突，已中止本次写入以防误覆盖：{preview_txt}"
+                        ),
+                        details={
+                            "error_code": "remote_conflict",
+                            "conflict": True,
+                            "conflicts": conflicts[:50],
+                            "conflict_count": len(conflicts),
+                            "remote_newer_skipped": remote_newer_skipped[:50],
+                            "remote_newer_skipped_count": len(remote_newer_skipped),
+                            "safe_push_count": safe_push_count,
+                            "records": details_by_code,
+                        },
+                    )
+
                 if planned_cells:
                     any_write = True
                     if hasattr(db, "mark_pre_mutation_state"):
@@ -2165,23 +2304,14 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             failure_messages.append(f"远端写入后回读核验未通过{detail}")
         if ok:
             self._invalidate_cache_quietly(config)
-        if failed_codes:
-            message = (
-                f"已处理 {len(synced_codes)} 条台账记录"
-                f"（{changed_count} 条发生字段变更，{len(failed_codes)} 条失败）"
-            )
-        elif changed_count == 0:
-            message = (
-                f"在线表格已与本地一致，未发现需要回写的字段变更"
-                f"（核对 {len(synced_codes)} 条）"
-            )
-        else:
-            message = (
-                f"已回写 {changed_count} 条台账记录"
-                f"（核对 {len(synced_codes)} 条，{len(failed_codes)} 条失败）"
-            )
-        if failure_messages:
-            message += f"：{'; '.join(failure_messages[:3])}"
+        message = self._build_batch_update_message(
+            synced_count=len(synced_codes),
+            changed_count=changed_count,
+            failed_codes=failed_codes,
+            failure_messages=failure_messages,
+            remote_newer_count=len(remote_newer_skipped),
+            skipped_conflicts_count=len(conflicts) if skip_conflicts else 0,
+        )
         return RemoteWriteResult(
             ok=ok,
             verified=verified,
@@ -2189,6 +2319,12 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             failed_codes=failed_codes,
             message=message,
             details={
+                "conflict": False,
+                "conflicts": conflicts[:50] if skip_conflicts else [],
+                "conflict_count": len(conflicts) if skip_conflicts else 0,
+                "remote_newer_skipped": remote_newer_skipped[:50],
+                "remote_newer_skipped_count": len(remote_newer_skipped),
+                "safe_push_count": safe_push_count,
                 "records": details_by_code,
                 "excel_rows": {c: e["excel_row"] for c, e in details_by_code.items()},
                 "updated_fields": {c: e["updated_fields"] for c, e in details_by_code.items()},

@@ -194,6 +194,7 @@ class ConnectorCheckNowRequest(BaseModel):
     sheet_id: Optional[str] = None
     force_refresh: bool = True
     force_sync: bool = False
+    conflict_strategy: str = "safe_merge"
 
 
 class PushMatchingRequest(BaseModel):
@@ -210,6 +211,8 @@ class PushMatchingRequest(BaseModel):
 
 class PushStrainRecordsRequest(BaseModel):
     sample_codes: Optional[List[str]] = None
+    force_overwrite: bool = False
+    skip_conflicts: bool = False
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -438,6 +441,7 @@ async def check_connector_now(
             connector_id,
             force_refresh=payload.force_refresh,
             force_sync=payload.force_sync,
+            conflict_strategy=payload.conflict_strategy,
             sheet_id=payload.sheet_id,
             exclude_client_id=x_client_id,
         )

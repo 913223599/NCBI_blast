@@ -501,20 +501,55 @@ class StrainDBManager:
             cols_str = ", ".join(col_names)
             placeholders = ", ".join(["?"] * len(col_names))
 
-            data_to_insert = []
             record_ids: List[str] = []
             for record_data in records_list:
                 rid = str(_pick(record_data, "id", default="") or "").strip()
                 if rid:
                     record_ids.append(rid)
+
+            old_rows_by_id, _ = self._fetch_records_by_ids(cursor, record_ids)
+
+            data_to_insert = []
+            for record_data in records_list:
+                rid = str(_pick(record_data, "id", default="") or "").strip()
                 raw_meta = record_data.get("metadata", {})
-                metadata = raw_meta if isinstance(raw_meta, str) else json.dumps(raw_meta or {}, ensure_ascii=False)
+                if isinstance(raw_meta, str):
+                    try:
+                        parsed_new = json.loads(raw_meta) if raw_meta.strip() else {}
+                        meta_dict = parsed_new if isinstance(parsed_new, dict) else {}
+                    except json.JSONDecodeError:
+                        meta_dict = {}
+                elif isinstance(raw_meta, dict):
+                    meta_dict = dict(raw_meta)
+                else:
+                    meta_dict = {}
+
+                # 保留既有记录的远端同步溯源与基线快照，避免常规台账表单编辑将其冲掉
+                old_row = old_rows_by_id.get(rid) if rid else None
+                if old_row and old_row.get("metadata"):
+                    try:
+                        old_meta = (
+                            json.loads(old_row["metadata"])
+                            if isinstance(old_row["metadata"], str)
+                            else dict(old_row["metadata"])
+                        )
+                    except (json.JSONDecodeError, TypeError):
+                        old_meta = {}
+                    old_rs = old_meta.get("remoteSync") if isinstance(old_meta, dict) else None
+                    if isinstance(old_rs, dict):
+                        new_rs = meta_dict.get("remoteSync")
+                        if not isinstance(new_rs, dict):
+                            meta_dict["remoteSync"] = dict(old_rs)
+                        elif "baselineFields" not in new_rs and isinstance(old_rs.get("baselineFields"), dict):
+                            merged_rs = dict(new_rs)
+                            merged_rs["baselineFields"] = dict(old_rs["baselineFields"])
+                            meta_dict["remoteSync"] = merged_rs
+
+                metadata = json.dumps(meta_dict, ensure_ascii=False)
                 values = [_pick(record_data, m[1], m[0]) for m in fields_mapping]
                 values.append(metadata)
                 values.append(_pick(record_data, "addedAt", "added_at", default=now))
                 data_to_insert.append(tuple(values))
-
-            old_rows_by_id, _ = self._fetch_records_by_ids(cursor, record_ids)
 
             cursor.executemany(
                 f"""

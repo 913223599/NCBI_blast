@@ -49,14 +49,36 @@ export function matchesGenusFilter(
   return Boolean(record.species && speciesNames.includes(record.species))
 }
 
+function normalizeDigitSegment(digits: string): string {
+  return digits.replace(/^0+/, '') || '0'
+}
+
+/**
+ * 对单个可见文本字段执行精准检索：
+ * - 纯数字查询（如 "05"、"16"、"0002"）：仅当文本中的独立数字段按数值相等时命中，
+ *   避免补零拼接错位（如 "05" 误命中 "HJBV0050"）或跨位包含（如 "16" 误命中 "HJPV0160"）。
+ * - 非纯数字查询：执行严格按顺序的大小写不敏感连续子串匹配。
+ */
+export function matchesVisibleTextToken(text: string, tokenLower: string): boolean {
+  if (!text || !tokenLower) return false
+  if (/^\d+$/.test(tokenLower)) {
+    const targetDigits = normalizeDigitSegment(tokenLower)
+    const segments = text.match(/\d+/g)
+    if (!segments) return false
+    return segments.some((seg) => normalizeDigitSegment(seg) === targetDigits)
+  }
+  return text.toLowerCase().includes(tokenLower)
+}
+
 export function filterPickerRecords(records: RangePickerRecord[], keyword: string): RangePickerRecord[] {
   const q = keyword.trim().toLowerCase()
   if (!q) return records
-  return records.filter((r) =>
-    [r.name, r.sampleCode, r.species, r.strain, r.accession, r.metaText]
-      .filter(Boolean)
-      .some((v) => String(v).toLowerCase().includes(q))
-  )
+  const isPureDigits = /^\d+$/.test(q)
+  return records.filter((r) => {
+    const primaryFields = [r.name, r.sampleCode, r.species, r.strain, r.accession]
+    const fields = isPureDigits ? primaryFields : [...primaryFields, r.metaText]
+    return fields.filter(Boolean).some((v) => matchesVisibleTextToken(String(v), q))
+  })
 }
 
 export function buildGenusGroups(records: RangePickerRecord[]): GenusOption[] {

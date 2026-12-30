@@ -22,3 +22,13 @@
 
 - 纯函数与组件单测：`matrixFilter.test.ts`（5 项）、`matchingMatrixGrid.test.ts`（9 项）、`matchingModule.test.ts`（13 项），连同 `Strain/__tests__/`、`bioUiLibrary.test.ts`、`phase3UiAndA11y.test.ts` 共 18 个测试文件 159 项用例全部通过。
 - 静态检查与构建：`npm run lint`（0 错误）、`npm run build`（`vue-tsc -b` + Vite 构建通过）、`node scripts/sync_version.mjs --check` 及 `tests/test_repo_hygiene.py` 通过。
+
+## 4. 搜索误匹配根因修复记录
+
+- **问题根因**：
+  1. `matchesMatrixSearch` 将隐藏的数据库随机主键 `item.id`（形如 `rec_<12位hex>`）纳入子串匹配，导致输入任意两位数字（如 `16`、`05`）都会随机撞中约 4.2% 主键含对应字符的无关菌株/噬菌体（如 `HJPV0026`、`HJPV0034`、`HJBV0038` 等）。
+  2. 对纯数字搜索词直接做 `label.includes(token)`，会把四位补零编号中的前导零与十位数字拼凑误命中（如搜 `05` 误命中 `HJBV0050`~`HJBV0059`、搜 `16` 误命中 `HJPV0160`）。
+- **修复内容**：
+  - 在 [rangePicker.ts](../../../src/web-next/src/views/Strain/modules/matching/utils/rangePicker.ts) 抽取 `matchesVisibleTextToken`，纯数字搜索词仅按独立数字段去前导零后数值精确相等匹配，非纯数字词保持严格按顺序的连续子串匹配，同步用于 `filterPickerRecords` 与 `matchesMatrixSearch`。
+  - 在 [matrixFilter.ts](../../../src/web-next/src/views/Strain/modules/matching/utils/matrixFilter.ts) 移除对隐藏 `item.id` 的子串检索，仅检索界面可见的编号/名称与物种名；同步支持纯数字序号区间（如 `2-5`、`01~02`）。
+  - 在 [matrixFilter.test.ts](../../../src/web-next/src/views/Strain/__tests__/matrixFilter.test.ts) 新增回归用例，覆盖随机 `rec_` 主键不误命中、纯数字不因补零错位误命中以及带前缀渐进搜索与纯数字区间匹配。

@@ -2,7 +2,7 @@
  * 二维配型矩阵的行/列搜索、区间解析、勾选合并与「仅展示已勾选」纯函数工具。
  */
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
-import { compareCodeText, type RangePickerRecord } from './rangePicker'
+import { compareCodeText, matchesVisibleTextToken, type RangePickerRecord } from './rangePicker'
 
 export interface MatrixAxisItem {
   index: number
@@ -71,6 +71,20 @@ function buildCodeInterval(rawStart: string, rawEnd: string): ParsedCodeInterval
   const endTrim = rawEnd.trim().toUpperCase()
   if (!startTrim || !endTrim) return null
 
+  if (/^\d+$/.test(startTrim) && /^\d+$/.test(endTrim)) {
+    const n1 = Number(startTrim)
+    const n2 = Number(endTrim)
+    const low = Math.min(n1, n2)
+    const high = Math.max(n1, n2)
+    return {
+      start: n1 <= n2 ? startTrim : endTrim,
+      end: n1 <= n2 ? endTrim : startTrim,
+      prefix: '',
+      startNum: low,
+      endNum: high,
+    }
+  }
+
   const startParts = splitPrefixAndNumber(startTrim)
   let resolvedEnd = endTrim
   if (startParts && /^\d+$/.test(endTrim)) {
@@ -114,6 +128,12 @@ function parseTokenRange(token: string): ParsedCodeInterval | null {
   }
 
   if (!token.includes('-')) return null
+
+  // 情况 0：纯数字序号区间，如 1-10、05-16
+  const pureDigitsMatch = token.match(/^(\d+)-(\d+)$/)
+  if (pureDigitsMatch && pureDigitsMatch[1] && pureDigitsMatch[2]) {
+    return buildCodeInterval(pureDigitsMatch[1], pureDigitsMatch[2])
+  }
 
   // 情况 1：<前缀+数字>-<纯数字>，如 HJPV0001-10、KP-101-105
   const shortEndMatch = token.match(/^(.+?\d+)-(\d+)$/)
@@ -169,7 +189,8 @@ export function parseMatrixSearchTokens(query: string): MatrixSearchToken[] {
 function matchesCodeInterval(labelUpper: string, range: ParsedCodeInterval): boolean {
   if (range.prefix !== null && range.startNum !== null && range.endNum !== null) {
     const parts = splitPrefixAndNumber(labelUpper)
-    if (!parts || parts.prefix !== range.prefix) return false
+    if (!parts) return false
+    if (range.prefix !== '' && parts.prefix !== range.prefix) return false
     return parts.num >= range.startNum && parts.num <= range.endNum
   }
   return compareCodeText(labelUpper, range.start) >= 0 && compareCodeText(labelUpper, range.end) <= 0
@@ -177,17 +198,16 @@ function matchesCodeInterval(labelUpper: string, range: ParsedCodeInterval): boo
 
 export function matchesMatrixSearch(item: MatrixAxisItem, tokens: MatrixSearchToken[]): boolean {
   if (tokens.length === 0) return true
-  const labelLower = item.label.toLowerCase()
-  const idLower = item.id.toLowerCase()
-  const speciesLower = (item.species ?? '').toLowerCase()
-  const labelUpper = item.label.toUpperCase()
+  // 仅检索界面可见的编号/名称与物种名，严禁匹配隐藏数据库随机主键（如 rec_xxxx）导致误命中
+  const visibleLabel = item.label.trim() || item.id.replace(/^ext:/i, '').trim()
+  const visibleSpecies = (item.species ?? '').trim()
+  const labelUpper = visibleLabel.toUpperCase()
 
   return tokens.some((token) => {
-    if (
-      labelLower.includes(token.lower) ||
-      idLower.includes(token.lower) ||
-      (speciesLower !== '' && speciesLower.includes(token.lower))
-    ) {
+    if (matchesVisibleTextToken(visibleLabel, token.lower)) {
+      return true
+    }
+    if (visibleSpecies !== '' && !/^\d+$/.test(token.lower) && matchesVisibleTextToken(visibleSpecies, token.lower)) {
       return true
     }
     if (token.range) {

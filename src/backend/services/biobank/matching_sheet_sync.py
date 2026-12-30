@@ -33,6 +33,7 @@ from .strain_sheet_normalizer import (
     is_matching_summary_sheet_title,
     is_summary_sheet_title,
 )
+from .sync_conflict_guard import build_matching_conflict_samples
 from .tencent_docs_sheet_db import CellUpdate, RemoteSheetWriteError, TencentDocsSheetDBSession
 
 logger = logging.getLogger(__name__)
@@ -1402,7 +1403,18 @@ def _record_push_audit_and_connector_state(
                     connector_id,
                 ),
             )
+            db_conn.execute(
+                "UPDATE phage_host_assays SET synced_at = ? WHERE panel_id = ?",
+                (now_iso, str(panel_id).strip()),
+            )
         else:
+            if is_scoped:
+                db_conn.execute(
+                    "UPDATE phage_host_assays SET synced_at = ? WHERE panel_id = ?",
+                    (now_iso, str(panel_id).strip()),
+                )
+            else:
+                db_conn.execute("UPDATE phage_host_assays SET synced_at = ?", (now_iso,))
             db_conn.execute(
                 """
                 UPDATE biobank_connectors
@@ -1712,6 +1724,20 @@ def _check_remote_conflict_multi(
     else:
         baseline_fp = str(connector.get("last_fingerprint") or "").strip()
     if remote_fp != local_fingerprint and (not baseline_fp or remote_fp != baseline_fp):
+        local_norm_rows = (
+            tables.get("matrix_normalized_rows")
+            if use_matrix_baseline
+            else tables.get("normalized_rows")
+        ) or []
+        diff_detail = build_matching_conflict_samples(active_normalized, local_norm_rows, limit=15)
+        diff_parts: List[str] = []
+        if diff_detail["value_diff_count"]:
+            diff_parts.append(f"读数分歧 {diff_detail['value_diff_count']} 对")
+        if diff_detail["remote_only_count"]:
+            diff_parts.append(f"远端独有 {diff_detail['remote_only_count']} 对")
+        if diff_detail["local_only_count"]:
+            diff_parts.append(f"本地独有 {diff_detail['local_only_count']} 对")
+        diff_suffix = f"（{'，'.join(diff_parts)}）" if diff_parts else ""
         return (
             {
                 "ok": False,
@@ -1727,8 +1753,13 @@ def _check_remote_conflict_multi(
                 "remote_fingerprint": remote_fp,
                 "baseline_fingerprint": baseline_fp or None,
                 "local_fingerprint": local_fingerprint,
+                "remote_only_count": diff_detail["remote_only_count"],
+                "local_only_count": diff_detail["local_only_count"],
+                "value_diff_count": diff_detail["value_diff_count"],
+                "conflict_samples": diff_detail["conflict_samples"],
                 "message": (
-                    f"检测到远端「{sheet_label}」包含本地尚未同步的变更（远端 {remote_count} 条，本地 {local_row_count} 条）。"
+                    f"检测到远端「{sheet_label}」包含本地尚未同步的变更"
+                    f"（远端 {remote_count} 条，本地 {local_row_count} 条）{diff_suffix}。"
                     "为防误覆盖，已拦截本次推送，请先拉取同步后再推送或确认强制覆盖。"
                 ),
             },

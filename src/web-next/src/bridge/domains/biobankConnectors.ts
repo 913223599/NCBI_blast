@@ -144,16 +144,57 @@ export interface SyncCleanedStats {
   sheet_counts?: Record<string, number>
 }
 
+export interface StrainPushConflictItem {
+  sample_code: string
+  sheet_name?: string
+  excel_row?: number
+  field: string
+  baseline?: string
+  local?: string
+  remote?: string
+  reason?: 'both_modified' | 'no_baseline_mismatch' | 'remote_newer' | string
+}
+
+export interface MatchingConflictSample {
+  kind: 'value_diff' | 'remote_only' | 'local_only' | string
+  phage_name: string
+  host_name: string
+  remote_grade?: string
+  remote_score?: string
+  local_grade?: string
+  local_score?: string
+}
+
+export interface SyncConflictDetailItem {
+  sample_code?: string
+  sheet_name?: string
+  excel_row?: number
+  field?: string
+  baseline?: string
+  local?: string
+  remote?: string
+  phage_name?: string
+  host_name?: string
+  local_grade?: string
+  remote_grade?: string
+  local_score?: string | number | null
+  remote_score?: string | number | null
+  reason?: string
+}
+
 export interface ConnectorCheckNowResult {
   ok?: boolean
   connector_id: string
   sheet_id?: string | null
   changed: boolean
-  status: 'unchanged' | 'synced' | 'error' | string
+  status: 'unchanged' | 'synced' | 'conflict' | 'error' | string
   fingerprint?: string
   total_rows?: number
   cleaned_stats?: SyncCleanedStats
   checked_at?: string | null
+  conflict_count?: number
+  conflict_details?: SyncConflictDetailItem[]
+  preserved_local_count?: number
   run?: BiobankSyncRun | null
   success?: boolean
   error?: string
@@ -212,6 +253,8 @@ export interface BiobankSyncRun {
   deleted_count?: number
   missing_marked_count?: number
   pruned_empty_count?: number
+  preserved_local_count?: number
+  conflict_details?: SyncConflictDetailItem[]
   protected_missing_codes?: string[]
   deletion_guard_triggered?: boolean
   snapshot_rel_path: string | null
@@ -256,6 +299,7 @@ export interface PushMatchingResult {
   ok?: boolean
   verified?: boolean
   conflict?: boolean
+  conflict_scope?: string
   error_code?: string
   connector_id?: string
   run_id?: string
@@ -274,6 +318,10 @@ export interface PushMatchingResult {
   matrix_hosts?: number
   remote_row_count?: number
   local_row_count?: number
+  remote_only_count?: number
+  local_only_count?: number
+  value_diff_count?: number
+  conflict_samples?: MatchingConflictSample[]
   updated_cells?: number
   detail_updated_cells?: number
   matrix_updated_cells?: number
@@ -288,6 +336,13 @@ export interface PushMatchingResult {
 export interface PushStrainRecordsResult {
   ok?: boolean
   verified?: boolean
+  conflict?: boolean
+  error_code?: string
+  conflicts?: StrainPushConflictItem[]
+  conflict_count?: number
+  remote_newer_skipped?: StrainPushConflictItem[]
+  remote_newer_skipped_count?: number
+  safe_push_count?: number
   pushed_count?: number
   changed_count?: number
   unchanged_count?: number
@@ -463,6 +518,7 @@ export const biobankConnectorsDomain = {
       sheet_id?: string | null
       force_refresh?: boolean
       force_sync?: boolean
+      conflict_strategy?: 'safe_merge' | 'keep_local' | 'overwrite_remote' | 'append_only'
     }
   ): Promise<ConnectorCheckNowResult> {
     return await apiPost<ConnectorCheckNowResult>(
@@ -553,7 +609,7 @@ export const biobankConnectorsDomain = {
     target_type?: 'matching_assays' | 'strain_records'
     layout_mode?: 'long_table' | 'wide_matrix'
     mapping?: Record<string, unknown>
-    conflict_strategy?: 'keep_local' | 'overwrite_remote' | 'append_only'
+    conflict_strategy?: 'safe_merge' | 'keep_local' | 'overwrite_remote' | 'append_only'
     panel_id?: string | null
     raw_text?: string | null
     limit?: number
@@ -568,7 +624,7 @@ export const biobankConnectorsDomain = {
     target_type?: 'matching_assays' | 'strain_records'
     layout_mode?: 'long_table' | 'wide_matrix'
     mapping?: Record<string, unknown>
-    conflict_strategy?: 'keep_local' | 'overwrite_remote' | 'append_only'
+    conflict_strategy?: 'safe_merge' | 'keep_local' | 'overwrite_remote' | 'append_only'
     panel_id?: string | null
     raw_text?: string | null
     force_refresh?: boolean
@@ -628,7 +684,11 @@ export const biobankConnectorsDomain = {
 
   async pushStrainRecordsToConnector(
     connectorId: string,
-    payload?: { sample_codes?: string[] }
+    payload?: {
+      sample_codes?: string[]
+      force_overwrite?: boolean
+      skip_conflicts?: boolean
+    }
   ): Promise<PushStrainRecordsResult> {
     return await apiPost<PushStrainRecordsResult>(
       `/api/biobank/connectors/${encodeURIComponent(connectorId)}/push-strain-records`,

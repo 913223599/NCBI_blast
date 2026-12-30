@@ -27,7 +27,7 @@ import { hasBridgeError } from '../composables/useConnectorsWorkspace'
 
 type TargetType = 'matching_assays' | 'strain_records'
 type LayoutMode = 'long_table' | 'wide_matrix'
-type ConflictStrategy = 'overwrite_remote' | 'keep_local' | 'append_only'
+type ConflictStrategy = 'safe_merge' | 'overwrite_remote' | 'keep_local' | 'append_only'
 type DiffAction = 'insert' | 'update' | 'conflict' | 'skip' | 'delete' | 'missing_protected'
 
 interface NormalizedPreviewRow {
@@ -104,7 +104,7 @@ const layoutMode = ref<LayoutMode>('long_table')
 const panelId = ref<string>('')
 const sheetId = ref<string>('')
 const rawText = ref<string>('')
-const conflictStrategy = ref<ConflictStrategy>('overwrite_remote')
+const conflictStrategy = ref<ConflictStrategy>('safe_merge')
 
 const sheets = ref<SheetMetaItem[]>([])
 const sheetsLoading = ref(false)
@@ -208,7 +208,7 @@ function initFromConnector(): void {
   clearColumnMapping()
   sheets.value = []
   rawText.value = ''
-  conflictStrategy.value = 'overwrite_remote'
+  conflictStrategy.value = 'safe_merge'
 
   const conn = props.connector
   if (!conn) {
@@ -370,6 +370,8 @@ async function commitSync(): Promise<void> {
     const r = res.run
     const delCount = (r.deleted_count ?? 0) + (r.pruned_empty_count ?? 0)
     const missingMarked = r.missing_marked_count ?? 0
+    const conflictCount = r.conflict_count ?? 0
+    const preservedLocal = r.preserved_local_count ?? 0
     if (r.deletion_guard_triggered) {
       appStore.showNotification(
         `同步完成：新增 ${r.inserted_count} 条，更新 ${r.updated_count} 条（远端返回 0 条有效行，已触发防误删保护）。`,
@@ -378,9 +380,14 @@ async function commitSync(): Promise<void> {
     } else {
       const delText = delCount > 0 ? `，清理已删 ${delCount} 条` : ''
       const protText = missingMarked > 0 ? `，受保护标记 ${missingMarked} 条` : ''
+      const conflictText =
+        conflictCount > 0 ? `，冲突保留本地 ${conflictCount} 处` : ''
+      const preservedText =
+        preservedLocal > 0 && conflictCount === 0 ? `，保留本地未推修改 ${preservedLocal} 条` : ''
+      const hasWarn = missingMarked > 0 || conflictCount > 0
       appStore.showNotification(
-        `同步完成：新增 ${r.inserted_count} 条，更新 ${r.updated_count} 条${delText}${protText}，跳过 ${r.skipped_count} 条，已归档快照。`,
-        missingMarked > 0 ? 'warning' : 'success'
+        `同步完成：新增 ${r.inserted_count} 条，更新 ${r.updated_count} 条${delText}${protText}${conflictText}${preservedText}，跳过 ${r.skipped_count} 条，已归档快照。`,
+        hasWarn ? 'warning' : 'success'
       )
     }
     emit('committed')
@@ -708,7 +715,8 @@ function handleDialogClose(): void {
                 class="wb-select"
                 data-testid="sync-strategy-select"
               >
-                <option value="overwrite_remote">覆盖更新已有记录</option>
+                <option value="safe_merge">智能合并（推荐：吸收远端新改、保留本地未推修改、冲突不覆盖）</option>
+                <option value="overwrite_remote">以远端覆盖更新已有记录</option>
                 <option value="keep_local">保留本地记录并跳过冲突</option>
                 <option value="append_only">仅追加新记录</option>
               </select>
