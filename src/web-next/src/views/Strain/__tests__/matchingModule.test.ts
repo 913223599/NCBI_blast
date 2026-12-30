@@ -1309,4 +1309,44 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     expect(wrapper.get('[data-testid="best-effect-summary-bar"]').text()).toContain('2 / 3')
     expect(wrapper.get('[data-testid="best-effect-summary-bar"]').text()).toContain('最高<3分')
   })
+
+  it('13. 二维配型矩阵支持行/列搜索、双轴勾选、仅展示勾选数据并与工作台顶栏选中态联动', async () => {
+    setupPopulatedMocks()
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    // 初始 2 行 x 3 列
+    expect(wrapper.findAll('[data-testid="matching-matrix-table"] tbody tr')).toHaveLength(2)
+    expect(wrapper.findAll('[data-testid="matching-matrix-table"] thead th.host-col-header')).toHaveLength(3)
+
+    // 搜索行：Phage_Alpha -> 1 行；点击勾选匹配
+    await wrapper.get('[data-testid="matrix-row-search-input"]').setValue('Phage_Alpha')
+    expect(wrapper.findAll('[data-testid="matching-matrix-table"] tbody tr')).toHaveLength(1)
+    await wrapper.get('[data-testid="matrix-row-select-matched-btn"]').trigger('click')
+    await flushPromises()
+
+    // 搜索列：KP-102 -> 1 列；直接点表头复选框勾选
+    await wrapper.get('[data-testid="matrix-col-search-input"]').setValue('KP-102')
+    expect(wrapper.findAll('[data-testid="matching-matrix-table"] thead th.host-col-header')).toHaveLength(1)
+    await wrapper.get('[data-testid="col-check-smp_host_2"]').setValue(true)
+    await flushPromises()
+
+    // 清空搜索词后，开启「仅展示已勾选」-> 精准展示 1 行 (Phage_Alpha) x 1 列 (KP-102)
+    await wrapper.get('[data-testid="matrix-row-search-input"]').setValue('')
+    await wrapper.get('[data-testid="matrix-col-search-input"]').setValue('')
+    await wrapper.get('[data-testid="matrix-show-selected-only-btn"]').trigger('click')
+    await flushPromises()
+
+    const table = wrapper.get('[data-testid="matching-matrix-table"]')
+    expect(table.findAll('tbody tr')).toHaveLength(1)
+    expect(table.findAll('thead th.host-col-header')).toHaveLength(1)
+    expect(table.text()).toContain('Phage_Alpha')
+    expect(table.text()).toContain('KP-102')
+    expect(table.text()).not.toContain('Phage_Beta')
+    expect(table.text()).not.toContain('KP-101')
+
+    // 顶栏应同步出现「发送选中噬菌体」与「发送选中宿主」流转菜单
+    expect(wrapper.text()).toContain('发送选中噬菌体')
+    expect(wrapper.text()).toContain('发送选中宿主')
+  })
 })

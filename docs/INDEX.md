@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 115 份文档，含发布清单与 114 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 116 份文档，含发布清单与 115 份分类子文档）。
 
 ## 目录结构
 
@@ -68,6 +68,7 @@ docs/
 - [records/biobank/new_box_manual_relocate_queue.md](records/biobank/new_box_manual_relocate_queue.md) — 申领后新增冻存盒进入挪盒整理待手动分配与角标提示留档
 - [records/biobank/matching_best_effect_full_coverage.md](records/biobank/matching_best_effect_full_coverage.md) — 配型谱「最佳效果全覆盖 (≥2分)」鸡尾酒推荐方案留档
 - [records/biobank/catalog_ux_and_preservation_perf_record.md](records/biobank/catalog_ux_and_preservation_perf_record.md) — 台账交互优化、关联弹窗修复、旧入库弹窗移除与保藏算号性能修复记录
+- [records/biobank/matching_matrix_axis_search_and_selection_record.md](records/biobank/matching_matrix_axis_search_and_selection_record.md) — 配型谱二维矩阵行/列搜索、双轴勾选、批量筛选弹窗与仅展示已勾选子矩阵留档（v2.7.186）
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

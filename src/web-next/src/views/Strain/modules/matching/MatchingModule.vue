@@ -74,8 +74,11 @@ const {
   setClusterMode,
   setTransposed,
   togglePhageSelection,
+  setSelectedPhageIds,
   toggleSelectAllPhages,
   toggleHostSelection,
+  setSelectedHostIds,
+  toggleSelectAllHosts,
   openNewAssayDrawer,
   openEditCellDrawer,
   openAssayRowDrawer,
@@ -370,6 +373,14 @@ onActivated(() => {
             label="发送选中噬菌体"
           />
 
+          <SendToMenu
+            v-if="selectedHostArtifact"
+            :artifact="selectedHostArtifact"
+            :targets="MATRIX_PHAGE_TARGETS"
+            compact
+            label="发送选中宿主"
+          />
+
           <button
             type="button"
             class="wb-btn-outline"
@@ -615,6 +626,7 @@ onActivated(() => {
         :host-species-filter="hostSpeciesFilter"
         :available-species="availableSpecies"
         :selected-phage-ids="selectedPhageIds"
+        :selected-host-ids="selectedHostIds"
         :readiness-by-id="readinessById"
         :loading="loading"
         @update:metric="setMetric"
@@ -624,6 +636,10 @@ onActivated(() => {
         @update:transposed="setTransposed"
         @toggle-phage="togglePhageSelection"
         @toggle-all-phages="toggleSelectAllPhages"
+        @set-selected-phages="setSelectedPhageIds"
+        @toggle-host="toggleHostSelection"
+        @toggle-all-hosts="toggleSelectAllHosts"
+        @set-selected-hosts="setSelectedHostIds"
         @edit-cell="openEditCellDrawer"
       />
     </section>

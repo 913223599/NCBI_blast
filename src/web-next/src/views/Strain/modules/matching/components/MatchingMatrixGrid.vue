@@ -11,6 +11,7 @@ import type {
   MatchingMetric,
 } from '../../../../../bridge/domains/biobankMatching'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
+import { BioEmptyState } from '../../../../../components/ui'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
 import {
   buildSpeciesGroups,
@@ -24,6 +25,13 @@ import {
   type NewickNode,
   type TreeLayoutResult,
 } from '../../../../../utils/newickTree'
+import MatrixAxisFilterBar from './MatrixAxisFilterBar.vue'
+import {
+  buildMatrixRangePickerRecords,
+  mergeAxisSelection,
+  resolveVisibleMatrixIndices,
+  type MatrixAxisItem,
+} from '../utils/matrixFilter'
 
 type MatrixDensity = 'ultra' | 'compact' | 'comfortable'
 const MATRIX_DENSITY_STORAGE_KEY = 'biobank_matching_matrix_density'
@@ -67,11 +75,13 @@ interface Props {
   hostSpeciesFilter: string
   availableSpecies: string[]
   selectedPhageIds: string[]
+  selectedHostIds?: string[]
   readinessById: Record<string, NormalizedGenomicSample>
   loading?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  selectedHostIds: () => [],
   loading: false,
 })
 
@@ -83,6 +93,10 @@ const emit = defineEmits<{
   (e: 'update:hostSpeciesFilter', value: string): void
   (e: 'toggle-phage', phageId: string): void
   (e: 'toggle-all-phages', checked: boolean): void
+  (e: 'set-selected-phages', phageIds: string[]): void
+  (e: 'toggle-host', hostId: string): void
+  (e: 'toggle-all-hosts', checked: boolean): void
+  (e: 'set-selected-hosts', hostIds: string[]): void
   (e: 'edit-cell', rowIdx: number, colIdx: number): void
 }>()
 
@@ -104,6 +118,144 @@ const AGGREGATION_OPTIONS: Array<{ value: MatchingAggregation; label: string }> 
 
 const rowCount = computed(() => props.matrixData?.row_ids.length ?? 0)
 const colCount = computed(() => props.matrixData?.col_ids.length ?? 0)
+
+const phageSearchQuery = ref('')
+const hostSearchQuery = ref('')
+const showSelectedOnly = ref(false)
+const batchPickerOpen = ref(false)
+
+const selectedPhageIdSet = computed(() => new Set(props.selectedPhageIds))
+const selectedHostIdSet = computed(() => new Set(props.selectedHostIds))
+
+const phageAxisItems = computed<MatrixAxisItem[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  return matrix.row_ids.map((id, index) => ({
+    index,
+    id,
+    label: matrix.row_labels[index] ?? id,
+    species: props.readinessById[id]?.species ?? '',
+  }))
+})
+
+const hostAxisItems = computed<MatrixAxisItem[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  return matrix.col_ids.map((id, index) => ({
+    index,
+    id,
+    label: matrix.col_labels[index] ?? id,
+    species: matrix.col_groups[index] ?? props.readinessById[id]?.species ?? '',
+  }))
+})
+
+const resolvedMatrix = computed(() =>
+  resolveVisibleMatrixIndices({
+    phageItems: phageAxisItems.value,
+    hostItems: hostAxisItems.value,
+    phageQuery: phageSearchQuery.value,
+    hostQuery: hostSearchQuery.value,
+    selectedPhageIds: selectedPhageIdSet.value,
+    selectedHostIds: selectedHostIdSet.value,
+    showSelectedOnly: showSelectedOnly.value,
+  })
+)
+
+const phagePickerRecords = computed(() =>
+  buildMatrixRangePickerRecords(phageAxisItems.value, props.readinessById)
+)
+const hostPickerRecords = computed(() =>
+  buildMatrixRangePickerRecords(hostAxisItems.value, props.readinessById)
+)
+
+const filteredDisplayRowIndices = computed<number[]>(() =>
+  props.transposed ? resolvedMatrix.value.visibleHostIndices : resolvedMatrix.value.visiblePhageIndices
+)
+const filteredDisplayColIndices = computed<number[]>(() =>
+  props.transposed ? resolvedMatrix.value.visiblePhageIndices : resolvedMatrix.value.visibleHostIndices
+)
+
+const searchedDisplayRowIds = computed<string[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  if (props.transposed) {
+    return resolvedMatrix.value.searchedHostIndices.map((idx) => matrix.col_ids[idx] ?? '').filter(Boolean)
+  }
+  return resolvedMatrix.value.searchedPhageIndices.map((idx) => matrix.row_ids[idx] ?? '').filter(Boolean)
+})
+
+const searchedDisplayColIds = computed<string[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  if (props.transposed) {
+    return resolvedMatrix.value.searchedPhageIndices.map((idx) => matrix.row_ids[idx] ?? '').filter(Boolean)
+  }
+  return resolvedMatrix.value.searchedHostIndices.map((idx) => matrix.col_ids[idx] ?? '').filter(Boolean)
+})
+
+const filteredDisplayRowIds = computed<string[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  if (props.transposed) {
+    return filteredDisplayRowIndices.value.map((idx) => matrix.col_ids[idx] ?? '').filter(Boolean)
+  }
+  return filteredDisplayRowIndices.value.map((idx) => matrix.row_ids[idx] ?? '').filter(Boolean)
+})
+
+const displayRowQuery = computed({
+  get: () => (props.transposed ? hostSearchQuery.value : phageSearchQuery.value),
+  set: (val: string) => {
+    if (props.transposed) hostSearchQuery.value = val
+    else phageSearchQuery.value = val
+  },
+})
+
+const displayColQuery = computed({
+  get: () => (props.transposed ? phageSearchQuery.value : hostSearchQuery.value),
+  set: (val: string) => {
+    if (props.transposed) phageSearchQuery.value = val
+    else hostSearchQuery.value = val
+  },
+})
+
+const displayRowSelectedSet = computed(() =>
+  props.transposed ? selectedHostIdSet.value : selectedPhageIdSet.value
+)
+const displayColSelectedSet = computed(() =>
+  props.transposed ? selectedPhageIdSet.value : selectedHostIdSet.value
+)
+
+const displayRowSelectedCount = computed(() =>
+  props.transposed
+    ? resolvedMatrix.value.activeSelectedHostCount
+    : resolvedMatrix.value.activeSelectedPhageCount
+)
+const displayColSelectedCount = computed(() =>
+  props.transposed
+    ? resolvedMatrix.value.activeSelectedPhageCount
+    : resolvedMatrix.value.activeSelectedHostCount
+)
+
+const allMatchedDisplayRowsSelected = computed(
+  () =>
+    searchedDisplayRowIds.value.length > 0 &&
+    searchedDisplayRowIds.value.every((id) => displayRowSelectedSet.value.has(id))
+)
+const allMatchedDisplayColsSelected = computed(
+  () =>
+    searchedDisplayColIds.value.length > 0 &&
+    searchedDisplayColIds.value.every((id) => displayColSelectedSet.value.has(id))
+)
+
+const hiddenSelectedBySearchTotal = computed(
+  () =>
+    resolvedMatrix.value.hiddenSelectedPhageBySearch +
+    resolvedMatrix.value.hiddenSelectedHostBySearch
+)
+
+const hasVisibleCells = computed(
+  () => filteredDisplayRowIndices.value.length > 0 && filteredDisplayColIndices.value.length > 0
+)
 
 const DEFAULT_ROW_WINDOW = 30
 const DEFAULT_COL_WINDOW = 40
@@ -176,12 +328,14 @@ const displayColNewick = computed(() => (props.transposed ? activeRowNewick.valu
 const parsedRowTree = computed<NewickNode | null>(() => parseNewick(displayRowNewick.value))
 const parsedColTree = computed<NewickNode | null>(() => parseNewick(displayColNewick.value))
 
-const displayRowTotal = computed(() => (props.transposed ? colCount.value : rowCount.value))
-const displayColTotal = computed(() => (props.transposed ? rowCount.value : colCount.value))
+const displayRowTotal = computed(() => filteredDisplayRowIndices.value.length)
+const displayColTotal = computed(() => filteredDisplayColIndices.value.length)
 
 const needsRowPaging = computed(() => displayRowTotal.value > DEFAULT_ROW_WINDOW)
 const needsColPaging = computed(() => displayColTotal.value > DEFAULT_COL_WINDOW)
-const needsViewportControls = computed(() => needsRowPaging.value || needsColPaging.value)
+const needsViewportControls = computed(
+  () => hasVisibleCells.value && (needsRowPaging.value || needsColPaging.value)
+)
 
 const rowTotalPages = computed(() => {
   if (rowWindowSize.value <= 0 || displayRowTotal.value === 0) return 1
@@ -194,39 +348,49 @@ const colTotalPages = computed(() => {
 })
 
 const visibleDisplayRowIndices = computed<number[]>(() => {
-  const total = displayRowTotal.value
+  const indices = filteredDisplayRowIndices.value
+  const total = indices.length
   if (total === 0) return []
   if (rowWindowSize.value <= 0) {
-    return Array.from({ length: total }, (_, idx) => idx)
+    return indices
   }
   const safePage = Math.min(Math.max(1, rowPage.value), rowTotalPages.value)
   const start = (safePage - 1) * rowWindowSize.value
   const end = Math.min(total, start + rowWindowSize.value)
-  return Array.from({ length: end - start }, (_, idx) => start + idx)
+  return indices.slice(start, end)
 })
 
 const visibleDisplayColIndices = computed<number[]>(() => {
-  const total = displayColTotal.value
+  const indices = filteredDisplayColIndices.value
+  const total = indices.length
   if (total === 0) return []
   if (colWindowSize.value <= 0) {
-    return Array.from({ length: total }, (_, idx) => idx)
+    return indices
   }
   const safePage = Math.min(Math.max(1, colPage.value), colTotalPages.value)
   const start = (safePage - 1) * colWindowSize.value
   const end = Math.min(total, start + colWindowSize.value)
-  return Array.from({ length: end - start }, (_, idx) => start + idx)
+  return indices.slice(start, end)
 })
 
 const rowRangeLabel = computed(() => {
-  const indices = visibleDisplayRowIndices.value
-  if (indices.length === 0) return '0 / 0'
-  return `${indices[0]! + 1}-${indices[indices.length - 1]! + 1} / ${displayRowTotal.value}`
+  const total = displayRowTotal.value
+  if (total === 0) return '0 / 0'
+  const count = visibleDisplayRowIndices.value.length
+  const safePage = Math.min(Math.max(1, rowPage.value), rowTotalPages.value)
+  const start = rowWindowSize.value <= 0 ? 1 : (safePage - 1) * rowWindowSize.value + 1
+  const end = Math.min(total, start + count - 1)
+  return `${start}-${end} / ${total}`
 })
 
 const colRangeLabel = computed(() => {
-  const indices = visibleDisplayColIndices.value
-  if (indices.length === 0) return '0 / 0'
-  return `${indices[0]! + 1}-${indices[indices.length - 1]! + 1} / ${displayColTotal.value}`
+  const total = displayColTotal.value
+  if (total === 0) return '0 / 0'
+  const count = visibleDisplayColIndices.value.length
+  const safePage = Math.min(Math.max(1, colPage.value), colTotalPages.value)
+  const start = colWindowSize.value <= 0 ? 1 : (safePage - 1) * colWindowSize.value + 1
+  const end = Math.min(total, start + count - 1)
+  return `${start}-${end} / ${total}`
 })
 
 const isShowingAllCells = computed(
@@ -357,12 +521,39 @@ function measureTableAxes(): void {
 }
 
 watch(
-  () => [rowCount.value, colCount.value, props.transposed],
+  () => props.matrixData?.panel_id,
+  (nextId, prevId) => {
+    if (prevId !== undefined && nextId !== prevId) {
+      phageSearchQuery.value = ''
+      hostSearchQuery.value = ''
+      showSelectedOnly.value = false
+      batchPickerOpen.value = false
+    }
+  }
+)
+
+watch(
+  () => [
+    rowCount.value,
+    colCount.value,
+    props.transposed,
+    phageSearchQuery.value,
+    hostSearchQuery.value,
+    showSelectedOnly.value,
+  ],
   () => {
     rowPage.value = 1
     colPage.value = 1
   }
 )
+
+watch(rowTotalPages, (maxPage) => {
+  if (rowPage.value > maxPage) rowPage.value = maxPage
+})
+
+watch(colTotalPages, (maxPage) => {
+  if (colPage.value > maxPage) colPage.value = maxPage
+})
 
 watch(
   [
@@ -382,15 +573,20 @@ watch(
   { immediate: true }
 )
 
+watch(tableRef, (tableEl) => {
+  axisResizeObserver?.disconnect()
+  axisResizeObserver = null
+  if (typeof ResizeObserver !== 'undefined' && tableEl) {
+    axisResizeObserver = new ResizeObserver(() => {
+      measureTableAxes()
+    })
+    axisResizeObserver.observe(tableEl)
+  }
+})
+
 onMounted(() => {
   void nextTick(() => {
     measureTableAxes()
-    if (typeof ResizeObserver !== 'undefined' && tableRef.value) {
-      axisResizeObserver = new ResizeObserver(() => {
-        measureTableAxes()
-      })
-      axisResizeObserver.observe(tableRef.value)
-    }
   })
 })
 
@@ -481,10 +677,71 @@ const speciesGroups = computed(() =>
 )
 const speciesTotal = computed(() => speciesGroups.value.reduce((sum, group) => sum + group.count, 0))
 
-const allPhagesSelected = computed(() => {
-  const ids = props.matrixData?.row_ids ?? []
-  return ids.length > 0 && ids.every((id) => props.selectedPhageIds.includes(id))
+const allVisibleRowsSelected = computed(() => {
+  const ids = filteredDisplayRowIds.value
+  return ids.length > 0 && ids.every((id) => displayRowSelectedSet.value.has(id))
 })
+
+const someVisibleRowsSelected = computed(() => {
+  const ids = filteredDisplayRowIds.value
+  if (ids.length === 0 || allVisibleRowsSelected.value) return false
+  return ids.some((id) => displayRowSelectedSet.value.has(id))
+})
+
+function toggleMatchedDisplayRows(): void {
+  const targetIds = searchedDisplayRowIds.value
+  if (targetIds.length === 0) return
+  if (props.transposed) {
+    emit('set-selected-hosts', mergeAxisSelection(props.selectedHostIds, targetIds, 'toggle_all'))
+  } else {
+    emit('set-selected-phages', mergeAxisSelection(props.selectedPhageIds, targetIds, 'toggle_all'))
+  }
+}
+
+function toggleMatchedDisplayCols(): void {
+  const targetIds = searchedDisplayColIds.value
+  if (targetIds.length === 0) return
+  if (props.transposed) {
+    emit('set-selected-phages', mergeAxisSelection(props.selectedPhageIds, targetIds, 'toggle_all'))
+  } else {
+    emit('set-selected-hosts', mergeAxisSelection(props.selectedHostIds, targetIds, 'toggle_all'))
+  }
+}
+
+function clearDisplayRowSelection(): void {
+  if (props.transposed) emit('set-selected-hosts', [])
+  else emit('set-selected-phages', [])
+}
+
+function clearDisplayColSelection(): void {
+  if (props.transposed) emit('set-selected-phages', [])
+  else emit('set-selected-hosts', [])
+}
+
+function clearSearchQueries(): void {
+  phageSearchQuery.value = ''
+  hostSearchQuery.value = ''
+}
+
+function resetAxisFilters(): void {
+  phageSearchQuery.value = ''
+  hostSearchQuery.value = ''
+  showSelectedOnly.value = false
+}
+
+function handleApplyBatchSelection(payload: {
+  phageIds: string[]
+  hostIds: string[]
+  showSelectedOnly?: boolean
+}): void {
+  emit('set-selected-phages', payload.phageIds)
+  emit('set-selected-hosts', payload.hostIds)
+  if (payload.showSelectedOnly) {
+    phageSearchQuery.value = ''
+    hostSearchQuery.value = ''
+    showSelectedOnly.value = true
+  }
+}
 
 function getReadinessInfo(sampleId: string): NormalizedGenomicSample | undefined {
   return props.readinessById[sampleId]
@@ -638,9 +895,26 @@ function onSpeciesChange(values: string[]): void {
   emit('update:hostSpeciesFilter', encodeSpeciesFilter(values))
 }
 
-function onSelectAllPhagesChange(event: Event): void {
-  const target = event.target as HTMLInputElement
-  emit('toggle-all-phages', target.checked)
+function onCornerSelectAllChange(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  const isFiltered =
+    phageSearchQuery.value.trim().length > 0 ||
+    hostSearchQuery.value.trim().length > 0 ||
+    showSelectedOnly.value
+
+  if (!isFiltered) {
+    if (props.transposed) emit('toggle-all-hosts', checked)
+    else emit('toggle-all-phages', checked)
+    return
+  }
+
+  const targetIds = filteredDisplayRowIds.value
+  const mode = checked ? 'add' : 'remove'
+  if (props.transposed) {
+    emit('set-selected-hosts', mergeAxisSelection(props.selectedHostIds, targetIds, mode))
+  } else {
+    emit('set-selected-phages', mergeAxisSelection(props.selectedPhageIds, targetIds, mode))
+  }
 }
 </script>
 
@@ -736,6 +1010,7 @@ function onSelectAllPhagesChange(event: Event): void {
           type="button"
           class="density-btn"
           :class="{ active: density === opt.value }"
+          :aria-pressed="density === opt.value"
           :data-testid="`density-btn-${opt.value}`"
           @click="setDensity(opt.value)"
         >
@@ -758,6 +1033,40 @@ function onSelectAllPhagesChange(event: Event): void {
         </span>
       </div>
     </div>
+
+    <!-- 行/列搜索、选择与仅展示已勾选条 -->
+    <MatrixAxisFilterBar
+      v-if="matrixData && rowCount > 0 && colCount > 0"
+      v-model:row-query="displayRowQuery"
+      v-model:col-query="displayColQuery"
+      v-model:show-selected-only="showSelectedOnly"
+      v-model:batch-picker-open="batchPickerOpen"
+      :row-role-label="transposed ? '宿主菌' : '噬菌体'"
+      :col-role-label="transposed ? '噬菌体' : '宿主菌'"
+      :row-total="transposed ? colCount : rowCount"
+      :col-total="transposed ? rowCount : colCount"
+      :row-matched-count="searchedDisplayRowIds.length"
+      :col-matched-count="searchedDisplayColIds.length"
+      :row-visible-count="displayRowTotal"
+      :col-visible-count="displayColTotal"
+      :row-selected-count="displayRowSelectedCount"
+      :col-selected-count="displayColSelectedCount"
+      :all-matched-rows-selected="allMatchedDisplayRowsSelected"
+      :all-matched-cols-selected="allMatchedDisplayColsSelected"
+      :selected-only-scope="resolvedMatrix.selectedOnlyScope"
+      :hidden-selected-by-search="hiddenSelectedBySearchTotal"
+      :phage-picker-records="phagePickerRecords"
+      :host-picker-records="hostPickerRecords"
+      :selected-phage-ids="selectedPhageIds"
+      :selected-host-ids="selectedHostIds"
+      @toggle-matched-rows="toggleMatchedDisplayRows"
+      @toggle-matched-cols="toggleMatchedDisplayCols"
+      @clear-row-selection="clearDisplayRowSelection"
+      @clear-col-selection="clearDisplayColSelection"
+      @clear-search="clearSearchQueries"
+      @reset-filters="resetAxisFilters"
+      @apply-batch-selection="handleApplyBatchSelection"
+    />
 
     <!-- 大矩阵按需视窗分页栏 -->
     <div
@@ -844,10 +1153,90 @@ function onSelectAllPhagesChange(event: Event): void {
       </div>
     </div>
 
+    <!-- 筛选后空态引导（复用 BioEmptyState） -->
+    <div
+      v-if="matrixData && rowCount > 0 && colCount > 0 && !hasVisibleCells"
+      class="wb-card matrix-empty-shell"
+      data-testid="matrix-filter-empty-state"
+    >
+      <BioEmptyState
+        v-if="resolvedMatrix.emptyReason === 'no_selection'"
+        icon="inbox"
+        title="尚未勾选任何行或列数据"
+        description="请关闭「仅展示已勾选」后在表头/行头勾选目标项，或使用批量筛选器一次挑选。"
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="matrix-empty-exit-selected-btn"
+            @click="showSelectedOnly = false"
+          >
+            关闭仅展示已勾选
+          </button>
+          <button
+            type="button"
+            class="wb-btn-primary"
+            data-testid="matrix-empty-open-picker-btn"
+            @click="batchPickerOpen = true"
+          >
+            打开批量筛选
+          </button>
+        </template>
+      </BioEmptyState>
+
+      <BioEmptyState
+        v-else-if="resolvedMatrix.emptyReason === 'selection_search_mismatch'"
+        icon="search"
+        title="当前搜索条件与已勾选数据无交集"
+        description="已勾选的数据被当前搜索词过滤掉了，可清除搜索词查看全部已勾选数据。"
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="wb-btn-primary"
+            data-testid="matrix-empty-clear-search-btn"
+            @click="clearSearchQueries"
+          >
+            清除搜索词
+          </button>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="matrix-empty-reset-btn"
+            @click="resetAxisFilters"
+          >
+            重置全部筛选
+          </button>
+        </template>
+      </BioEmptyState>
+
+      <BioEmptyState
+        v-else
+        icon="search"
+        title="未匹配到符合条件的行或列"
+        description="请调整行/列编号、名称或物种关键词，或一键重置筛选条件。"
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="matrix-empty-reset-btn"
+            @click="resetAxisFilters"
+          >
+            重置筛选
+          </button>
+        </template>
+      </BioEmptyState>
+    </div>
+
     <!-- 矩阵表主体（双进化树直接嵌于左侧行与顶部列） -->
     <div
-      v-if="matrixData && rowCount > 0 && colCount > 0"
+      v-else-if="matrixData && rowCount > 0 && colCount > 0"
       ref="scrollAreaRef"
+      tabindex="0"
+      role="region"
+      aria-label="二维配型矩阵数据表"
       class="matrix-scroll-area"
     >
       <table
@@ -886,13 +1275,15 @@ function onSelectAllPhagesChange(event: Event): void {
           </tr>
           <tr class="header-labels-row">
             <th v-if="hasInlineRowTree" class="row-tree-head-cell" aria-hidden="true"></th>
-            <th class="corner-cell">
+            <th class="corner-cell" scope="col">
               <label class="corner-check">
                 <input
                   type="checkbox"
+                  class="axis-checkbox"
                   aria-label="全选噬菌体"
-                  :checked="allPhagesSelected"
-                  @change="onSelectAllPhagesChange"
+                  :checked="allVisibleRowsSelected"
+                  :indeterminate.prop="someVisibleRowsSelected"
+                  @change="onCornerSelectAllChange"
                 />
                 <span>噬菌体 \ 宿主菌</span>
               </label>
@@ -900,11 +1291,21 @@ function onSelectAllPhagesChange(event: Event): void {
             <th
               v-for="cIdx in visibleDisplayColIndices"
               :key="`${matrixData.col_ids[cIdx]}-${cIdx}`"
+              scope="col"
               class="host-col-header"
+              :class="{ 'is-selected': selectedHostIdSet.has(matrixData.col_ids[cIdx] || '') }"
               :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
             >
               <div class="col-header-stack">
-                <div class="header-main">
+                <label class="header-main">
+                  <input
+                    type="checkbox"
+                    class="axis-checkbox"
+                    :checked="selectedHostIdSet.has(matrixData.col_ids[cIdx] || '')"
+                    :aria-label="`选择宿主菌 ${matrixData.col_labels[cIdx]}`"
+                    :data-testid="`col-check-${matrixData.col_ids[cIdx]}`"
+                    @change="emit('toggle-host', matrixData.col_ids[cIdx] || '')"
+                  />
                   <span
                     class="readiness-dot"
                     :class="getReadinessLevel(matrixData.col_ids[cIdx] || '')"
@@ -912,7 +1313,7 @@ function onSelectAllPhagesChange(event: Event): void {
                     :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
                   ></span>
                   <span class="header-name">{{ matrixData.col_labels[cIdx] }}</span>
-                </div>
+                </label>
                 <div v-if="matrixData.col_groups[cIdx]" class="header-sub">
                   {{ matrixData.col_groups[cIdx] }}
                 </div>
@@ -948,19 +1349,35 @@ function onSelectAllPhagesChange(event: Event): void {
           </tr>
           <tr class="header-labels-row">
             <th v-if="hasInlineRowTree" class="row-tree-head-cell" aria-hidden="true"></th>
-            <th class="corner-cell">宿主菌 \ 噬菌体</th>
+            <th class="corner-cell" scope="col">
+              <label class="corner-check">
+                <input
+                  type="checkbox"
+                  class="axis-checkbox"
+                  aria-label="全选宿主菌"
+                  :checked="allVisibleRowsSelected"
+                  :indeterminate.prop="someVisibleRowsSelected"
+                  @change="onCornerSelectAllChange"
+                />
+                <span>宿主菌 \ 噬菌体</span>
+              </label>
+            </th>
             <th
               v-for="rIdx in visibleDisplayColIndices"
               :key="`${matrixData.row_ids[rIdx]}-${rIdx}`"
+              scope="col"
               class="host-col-header"
+              :class="{ 'is-selected': selectedPhageIdSet.has(matrixData.row_ids[rIdx] || '') }"
               :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
             >
               <div class="col-header-stack">
-                <div class="header-main">
+                <label class="header-main">
                   <input
                     type="checkbox"
-                    :checked="selectedPhageIds.includes(matrixData.row_ids[rIdx] || '')"
+                    class="axis-checkbox"
+                    :checked="selectedPhageIdSet.has(matrixData.row_ids[rIdx] || '')"
                     :aria-label="`选择噬菌体 ${matrixData.row_labels[rIdx]}`"
+                    :data-testid="`col-check-${matrixData.row_ids[rIdx]}`"
                     @change="emit('toggle-phage', matrixData.row_ids[rIdx] || '')"
                   />
                   <span
@@ -970,7 +1387,7 @@ function onSelectAllPhagesChange(event: Event): void {
                     :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
                   ></span>
                   <span class="header-name">{{ matrixData.row_labels[rIdx] }}</span>
-                </div>
+                </label>
               </div>
             </th>
           </tr>
@@ -1004,12 +1421,18 @@ function onSelectAllPhagesChange(event: Event): void {
                 />
               </svg>
             </td>
-            <th class="phage-row-header">
-              <div class="row-header-inner">
+            <th
+              scope="row"
+              class="phage-row-header"
+              :class="{ 'is-selected': selectedPhageIdSet.has(matrixData.row_ids[rIdx] || '') }"
+            >
+              <label class="row-header-inner">
                 <input
                   type="checkbox"
-                  :checked="selectedPhageIds.includes(matrixData.row_ids[rIdx] || '')"
+                  class="axis-checkbox"
+                  :checked="selectedPhageIdSet.has(matrixData.row_ids[rIdx] || '')"
                   :aria-label="`选择噬菌体 ${matrixData.row_labels[rIdx]}`"
+                  :data-testid="`row-check-${matrixData.row_ids[rIdx]}`"
                   @change="emit('toggle-phage', matrixData.row_ids[rIdx] || '')"
                 />
                 <span
@@ -1019,7 +1442,7 @@ function onSelectAllPhagesChange(event: Event): void {
                   :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
                 ></span>
                 <span class="row-name">{{ matrixData.row_labels[rIdx] }}</span>
-              </div>
+              </label>
             </th>
             <td
               v-for="cIdx in visibleDisplayColIndices"
@@ -1073,8 +1496,20 @@ function onSelectAllPhagesChange(event: Event): void {
                 />
               </svg>
             </td>
-            <th class="phage-row-header">
-              <div class="row-header-inner">
+            <th
+              scope="row"
+              class="phage-row-header"
+              :class="{ 'is-selected': selectedHostIdSet.has(matrixData.col_ids[cIdx] || '') }"
+            >
+              <label class="row-header-inner">
+                <input
+                  type="checkbox"
+                  class="axis-checkbox"
+                  :checked="selectedHostIdSet.has(matrixData.col_ids[cIdx] || '')"
+                  :aria-label="`选择宿主菌 ${matrixData.col_labels[cIdx]}`"
+                  :data-testid="`row-check-${matrixData.col_ids[cIdx]}`"
+                  @change="emit('toggle-host', matrixData.col_ids[cIdx] || '')"
+                />
                 <span
                   class="readiness-dot"
                   :class="getReadinessLevel(matrixData.col_ids[cIdx] || '')"
@@ -1084,7 +1519,7 @@ function onSelectAllPhagesChange(event: Event): void {
                 <span v-if="matrixData.col_groups[cIdx]" class="header-sub-inline">
                   {{ matrixData.col_groups[cIdx] }}
                 </span>
-              </div>
+              </label>
             </th>
             <td
               v-for="rIdx in visibleDisplayColIndices"
@@ -1191,18 +1626,18 @@ function onSelectAllPhagesChange(event: Event): void {
 .density-switcher {
   display: inline-flex;
   align-items: center;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
   overflow: hidden;
 }
 
 .density-btn {
   padding: 4px 9px;
   border: none;
-  border-right: 1px solid #e2e8f0;
+  border-right: 1px solid var(--border-color);
   background: transparent;
-  color: #475569;
+  color: var(--text-secondary);
   font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
@@ -1212,9 +1647,15 @@ function onSelectAllPhagesChange(event: Event): void {
   border-right: none;
 }
 
+.density-btn[aria-pressed='true'],
 .density-btn.active {
-  background: #2563eb;
-  color: #ffffff;
+  background: var(--accent-blue);
+  color: var(--bio-white);
+}
+
+.density-btn:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
 }
 
 .legend-strip {
@@ -1259,16 +1700,16 @@ function onSelectAllPhagesChange(event: Event): void {
   justify-content: space-between;
   gap: 8px 12px;
   padding: 6px 12px;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: #f8fafc;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
   font-size: 0.76rem;
-  color: #475569;
+  color: var(--text-secondary);
 }
 
 .viewport-summary {
   font-weight: 600;
-  color: #334155;
+  color: var(--text-primary);
 }
 
 .viewport-controls {
@@ -1302,13 +1743,41 @@ function onSelectAllPhagesChange(event: Event): void {
   color: #0f172a;
 }
 
+.matrix-empty-shell {
+  padding: 20px 16px;
+}
+
 .matrix-scroll-area {
   overflow: auto;
-  max-height: calc(100vh - 290px);
+  max-height: calc(100vh - 320px);
   min-height: 240px;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  background: #ffffff;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+}
+
+.matrix-scroll-area:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.axis-checkbox {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  accent-color: var(--accent-blue);
+  cursor: pointer;
+}
+
+.host-col-header.is-selected {
+  background: var(--tone-info-bg);
+  box-shadow: inset 0 2px 0 var(--accent-blue);
+}
+
+.phage-row-header.is-selected {
+  background: var(--tone-info-bg);
+  box-shadow: inset 3px 0 0 var(--accent-blue);
 }
 
 .matching-matrix-table {
@@ -1323,9 +1792,9 @@ function onSelectAllPhagesChange(event: Event): void {
 .host-col-header,
 .phage-row-header,
 .row-tree-head-cell {
-  background: #f8fafc;
-  border-bottom: 1px solid #e2e8f0;
-  border-right: 1px solid #e2e8f0;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
   text-align: left;
   vertical-align: middle;
 }
@@ -1452,7 +1921,9 @@ function onSelectAllPhagesChange(event: Event): void {
   justify-content: center;
   gap: 4px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-strong);
+  cursor: pointer;
+  user-select: none;
 }
 
 .header-name {
@@ -1490,11 +1961,13 @@ function onSelectAllPhagesChange(event: Event): void {
   display: flex;
   align-items: center;
   gap: 5px;
+  cursor: pointer;
+  user-select: none;
 }
 
 .row-name {
   font-weight: 600;
-  color: #0f172a;
+  color: var(--text-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1628,7 +2101,11 @@ function onSelectAllPhagesChange(event: Event): void {
   font-size: 0.68rem;
 }
 .density-ultra .col-header-stack {
-  min-height: 68px;
+  min-height: 82px;
+}
+.density-ultra .axis-checkbox {
+  width: 12px;
+  height: 12px;
 }
 .density-ultra .header-name {
   max-height: 96px;

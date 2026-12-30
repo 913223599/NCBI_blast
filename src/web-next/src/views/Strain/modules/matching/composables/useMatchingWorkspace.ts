@@ -829,6 +829,10 @@ export function useMatchingWorkspace() {
     }
   }
 
+  function setSelectedPhageIds(ids: string[]): void {
+    selectedPhageIds.value = Array.from(new Set(ids))
+  }
+
   function toggleSelectAllPhages(checked: boolean): void {
     if (!checked) {
       selectedPhageIds.value = []
@@ -844,6 +848,19 @@ export function useMatchingWorkspace() {
     } else {
       selectedHostIds.value = [...selectedHostIds.value, hostId]
     }
+  }
+
+  function setSelectedHostIds(ids: string[]): void {
+    selectedHostIds.value = Array.from(new Set(ids))
+  }
+
+  function toggleSelectAllHosts(checked: boolean): void {
+    if (!checked) {
+      selectedHostIds.value = []
+      return
+    }
+    const colIds = matrixData.value?.col_ids ?? []
+    selectedHostIds.value = [...colIds]
   }
 
   function openNewAssayDrawer(): void {
@@ -1266,8 +1283,11 @@ export function useMatchingWorkspace() {
     setClusterMode,
     setTransposed,
     togglePhageSelection,
+    setSelectedPhageIds,
     toggleSelectAllPhages,
     toggleHostSelection,
+    setSelectedHostIds,
+    toggleSelectAllHosts,
     openNewAssayDrawer,
     openEditCellDrawer,
     openAssayRowDrawer,
