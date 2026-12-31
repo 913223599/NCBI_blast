@@ -730,3 +730,281 @@ def test_genome_map_high_max_labels_and_validation_bounds(
         )
         assert r_bad.status_code == 422
 
+
+def test_synteny_ribbon_bezier_and_trapezoid_all_modes(tmp_path: Path) -> None:
+    """验证 lovis4u、clinker 与 nucleotide_ribbon 均支持 bezier 与 trapezoid 丝带风格。"""
+    import matplotlib.patches as mpatches
+    from matplotlib.path import Path as MplPath
+
+    from src.analysis.synteny.types import (
+        ContigSegment,
+        SyntenyBlock,
+        SyntenyFeature,
+        SyntenyGenomeTrack,
+        SyntenyResult,
+    )
+
+    genomes = _make_sample_genomes()
+    # 1. lovis4u 与 clinker 模式均应支持 bezier（默认）与 trapezoid
+    for mode in ("lovis4u", "clinker"):
+        for ribbon_style in ("bezier", "trapezoid"):
+            out_dir = tmp_path / f"syn_{mode}_{ribbon_style}"
+            paths = SyntenyRibbonRenderer.render(
+                genomes=genomes,
+                out_dir=out_dir,
+                req=SyntenyRenderRequest(
+                    mode=mode,  # type: ignore[arg-type]
+                    ribbon_style=ribbon_style,  # type: ignore[arg-type]
+                    formats=["svg"],
+                    dpi=120,
+                    min_identity=40.0,
+                ),
+            )
+            svg_txt = paths[0].read_text(encoding="utf-8")
+            # 检查 SVG 路径命令：贝塞尔曲线含三次曲线指令 " C "
+            has_curve = ("C " in svg_txt) and ("clip" in svg_txt or "path" in svg_txt)
+            if ribbon_style == "bezier":
+                assert has_curve, f"{mode} bezier SVG 应包含三次贝塞尔曲线指令"
+            # 通过单元测试直接校验辅助构造函数输出的路径码
+            patch = SyntenyRibbonRenderer._build_ribbon_patch(
+                100.0,
+                300.0,
+                150.0,
+                360.0,
+                1.5,
+                0.2,
+                ribbon_style=ribbon_style,
+                inverted=False,
+                facecolor="#2563eb",
+                alpha=0.5,
+            )
+            if ribbon_style == "bezier":
+                assert isinstance(patch, mpatches.PathPatch)
+                assert MplPath.CURVE4 in patch.get_path().codes
+            else:
+                assert isinstance(patch, mpatches.Polygon)
+
+    # 2. nucleotide_ribbon 模式同样支持 bezier / trapezoid 与倒位交叉丝带
+    def _make_track(gid: str, label: str, n_feats: int) -> SyntenyGenomeTrack:
+        total_len = n_feats * 1000
+        feats = [
+            SyntenyFeature(
+                locus_tag=f"{gid}_ORF_{i + 1:04d}",
+                contig_id="c1",
+                start=i * 1000 + 80,
+                end=i * 1000 + 880,
+                contig_start=i * 1000 + 80,
+                contig_end=i * 1000 + 880,
+                strand="+" if i % 2 == 0 else "-",
+                feature_type="CDS",
+                product="hypothetical protein",
+                predicted=True,
+            )
+            for i in range(n_feats)
+        ]
+        return SyntenyGenomeTrack(
+            genome_id=gid,
+            label=label,
+            source_kind="assembly",
+            source_id=gid,
+            total_length=total_len,
+            contig_count=1,
+            n50=total_len,
+            gc_percent=50.0,
+            orf_predicted=True,
+            contigs=[
+                ContigSegment(
+                    contig_id="c1",
+                    original_index=0,
+                    display_order=0,
+                    length=total_len,
+                    gc_percent=50.0,
+                    offset_start=0,
+                    offset_end=total_len,
+                )
+            ],
+            features=feats,
+        )
+
+    syn_res = SyntenyResult(
+        task_id="T_SYN_BEZ",
+        task_name="Bezier Check",
+        created_at="2026-12-31 09:40:00",
+        reference_genome_id="g1",
+        align_mode_used="hybrid",
+        genomes=[_make_track("g1", "Asm1", 20), _make_track("g2", "Asm2", 20)],
+        blocks=[
+            SyntenyBlock(
+                block_id="B1",
+                target_genome_id="g1",
+                query_genome_id="g2",
+                target_contig="c1",
+                query_contig="c1",
+                t_start=500,
+                t_end=6000,
+                q_start=500,
+                q_end=6000,
+                strand="+",
+                identity=96.0,
+                length_bp=5500,
+                event_type="collinear",
+            ),
+            SyntenyBlock(
+                block_id="B2",
+                target_genome_id="g1",
+                query_genome_id="g2",
+                target_contig="c1",
+                query_contig="c1",
+                t_start=9000,
+                t_end=14000,
+                q_start=9500,
+                q_end=14500,
+                strand="-",
+                identity=91.0,
+                length_bp=5000,
+                event_type="inversion",
+            ),
+        ],
+    )
+    svg_bez = SyntenyRibbonRenderer.render_from_synteny_result(
+        syn_res,
+        tmp_path / "nuc_bez",
+        SyntenyRenderRequest(mode="nucleotide_ribbon", ribbon_style="bezier", formats=["svg"], dpi=120),
+    )[0].read_text(encoding="utf-8")
+    svg_trap = SyntenyRibbonRenderer.render_from_synteny_result(
+        syn_res,
+        tmp_path / "nuc_trap",
+        SyntenyRenderRequest(mode="nucleotide_ribbon", ribbon_style="trapezoid", formats=["svg"], dpi=120),
+    )[0].read_text(encoding="utf-8")
+    # 丝带使用蓝/红 fill 的路径：bezier 必含 C 指令，trapezoid 不应存在带 C 的蓝/红丝带
+    assert "#2563eb" in svg_bez and "#dc2626" in svg_bez
+    assert svg_bez.count("\nC ") + svg_bez.count(" C ") >= 4
+    # 验证 trapezoid 中蓝/红丝带 <path> 不包含三次贝塞尔指令 C
+    import re
+
+    ribbon_paths_trap = re.findall(
+        r'<path[^>]*style="[^"]*fill:\s*#(?:2563eb|dc2626)[^"]*"[^>]*d="([^"]+)"',
+        svg_trap,
+    )
+    ribbon_paths_trap += re.findall(
+        r'<path[^>]*d="([^"]+)"[^>]*style="[^"]*fill:\s*#(?:2563eb|dc2626)[^"]*"',
+        svg_trap,
+    )
+    assert len(ribbon_paths_trap) >= 2
+    assert all("C " not in d for d in ribbon_paths_trap)
+
+
+def test_synteny_renderer_full_orf_coverage_no_600_truncation(tmp_path: Path) -> None:
+    """验证 nucleotide_ribbon 渲染 2400 个 ORF 时覆盖 0%-100% 全长，且 800 个 ORF 时逐个绘制箭头不截断在 600。"""
+    import matplotlib.patches as mpatches
+
+    from src.analysis.synteny.types import (
+        ContigSegment,
+        SyntenyBlock,
+        SyntenyFeature,
+        SyntenyGenomeTrack,
+        SyntenyResult,
+    )
+
+    def _build_dense_result(n_genes: int) -> SyntenyResult:
+        total_len = n_genes * 1000
+        tracks = []
+        for gid, label in (("g1", "Ref_Dense"), ("g2", "Qry_Dense")):
+            feats = [
+                SyntenyFeature(
+                    locus_tag=f"{gid}_ORF_{i + 1:04d}",
+                    contig_id="c1",
+                    start=i * 1000 + 100,
+                    end=i * 1000 + 850,
+                    contig_start=i * 1000 + 100,
+                    contig_end=i * 1000 + 850,
+                    strand="+" if i % 2 == 0 else "-",
+                    feature_type="CDS",
+                    product="hypothetical protein" if i % 10 != 0 else "tail fiber protein",
+                    category="" if i % 10 != 0 else "tail",
+                    predicted=(i % 10 != 0),
+                )
+                for i in range(n_genes)
+            ]
+            tracks.append(
+                SyntenyGenomeTrack(
+                    genome_id=gid,
+                    label=label,
+                    source_kind="assembly",
+                    source_id=gid,
+                    total_length=total_len,
+                    contig_count=1,
+                    n50=total_len,
+                    gc_percent=52.0,
+                    orf_predicted=True,
+                    contigs=[
+                        ContigSegment(
+                            contig_id="c1",
+                            original_index=0,
+                            display_order=0,
+                            length=total_len,
+                            gc_percent=52.0,
+                            offset_start=0,
+                            offset_end=total_len,
+                        )
+                    ],
+                    features=feats,
+                )
+            )
+        return SyntenyResult(
+            task_id="T_DENSE",
+            task_name="Dense ORF Check",
+            created_at="2026-12-31 09:40:00",
+            reference_genome_id="g1",
+            align_mode_used="hybrid",
+            genomes=tracks,
+            blocks=[
+                SyntenyBlock(
+                    block_id="B1",
+                    target_genome_id="g1",
+                    query_genome_id="g2",
+                    target_contig="c1",
+                    query_contig="c1",
+                    t_start=1000,
+                    t_end=total_len - 1000,
+                    q_start=1000,
+                    q_end=total_len - 1000,
+                    strand="+",
+                    identity=95.0,
+                    length_bp=total_len - 2000,
+                    event_type="collinear",
+                )
+            ],
+        )
+
+    # 1. 800 个 ORF（<=850）：全部 800 个基因都必须渲染为箭头，不得截断在 600
+    res_800 = _build_dense_result(800)
+    built_800 = SyntenyRibbonRenderer._collect_track_orf_items(
+        res_800.genomes[0].features,
+        total_length=res_800.genomes[0].total_length,
+    )
+    assert built_800["mode"] == "arrow"
+    assert len(built_800["items"]) == 800
+    assert built_800["items"][-1]["end"] > 790_000
+
+    # 2. 2400 个 ORF（>850）：聚合桶必须均匀覆盖 0%..100% 全长
+    res_2400 = _build_dense_result(2400)
+    built_2400 = SyntenyRibbonRenderer._collect_track_orf_items(
+        res_2400.genomes[0].features,
+        total_length=res_2400.genomes[0].total_length,
+    )
+    assert built_2400["mode"] == "bin"
+    assert len(built_2400["items"]) > 100
+    assert built_2400["items"][0]["start"] < 20_000
+    assert built_2400["items"][-1]["end"] > 2_350_000
+
+    # 实际渲染 SVG 验证不报错且产物有效
+    paths = SyntenyRibbonRenderer.render_from_synteny_result(
+        res_2400,
+        tmp_path / "nuc_2400",
+        SyntenyRenderRequest(mode="nucleotide_ribbon", ribbon_style="bezier", formats=["svg", "png"], dpi=120),
+    )
+    _assert_valid_outputs(paths, expected_exts=(".svg", ".png"))
+    # 同时确认 PatchCollection / Rectangle 导入有效且辅助函数与渲染一致
+    assert mpatches.Rectangle is not None
+

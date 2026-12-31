@@ -8,10 +8,11 @@ SyntenyRibbonRenderer - 现代线性比较基因组共线性丝带图渲染器�
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
 import matplotlib.pyplot as plt
 from Bio.Align import PairwiseAligner
+from matplotlib.collections import PatchCollection
 from matplotlib.patches import Patch, PathPatch, Polygon, Rectangle
 from matplotlib.path import Path as MplPath
 
@@ -135,8 +136,159 @@ def _find_core_features(
     return is_core
 
 
+_MAX_ARROW_ORFS = 850
+_OVERVIEW_ORF_BINS = 420
+
+
+class _OrfItem(TypedDict, total=False):
+    start: float
+    end: float
+    strand: str
+    color: str
+    predicted: bool
+
+
+class _OrfLayer(TypedDict):
+    mode: str
+    items: List[_OrfItem]
+
+
+class _OrfBucket(TypedDict):
+    start: float
+    end: float
+    color: str
+    has_annotated: bool
+
+
 class SyntenyRibbonRenderer:
-    """LoVis4u / clinker 现代比较基因组共线性丝带图渲染入口。"""
+    """LoVis4u / clinker / nucleotide_ribbon 现代比较基因组共线性丝带图渲染入口。"""
+
+    @staticmethod
+    def _build_ribbon_patch(
+        x_top_s: float,
+        x_top_e: float,
+        x_bot_s: float,
+        x_bot_e: float,
+        y_top: float,
+        y_bot: float,
+        ribbon_style: str = "bezier",
+        inverted: bool = False,
+        facecolor: str = "#94a3b8",
+        alpha: float = 0.5,
+        zorder: int = 1,
+    ) -> Patch:
+        """构造共线性连接丝带（支持三次贝塞尔曲线与直线梯形，正反向坐标对称）。"""
+        b_left, b_right = (x_bot_e, x_bot_s) if inverted else (x_bot_s, x_bot_e)
+        if ribbon_style == "bezier":
+            y_mid = (y_top + y_bot) * 0.5
+            verts = [
+                (x_top_s, y_top),
+                (x_top_e, y_top),
+                (x_top_e, y_mid),
+                (b_right, y_mid),
+                (b_right, y_bot),
+                (b_left, y_bot),
+                (b_left, y_mid),
+                (x_top_s, y_mid),
+                (x_top_s, y_top),
+                (x_top_s, y_top),
+            ]
+            codes = [
+                MplPath.MOVETO,
+                MplPath.LINETO,
+                MplPath.CURVE4,
+                MplPath.CURVE4,
+                MplPath.CURVE4,
+                MplPath.LINETO,
+                MplPath.CURVE4,
+                MplPath.CURVE4,
+                MplPath.CURVE4,
+                MplPath.CLOSEPOLY,
+            ]
+            return PathPatch(
+                MplPath(verts, codes),
+                facecolor=facecolor,
+                edgecolor="none",
+                alpha=alpha,
+                zorder=zorder,
+            )
+        poly = [(x_top_s, y_top), (x_top_e, y_top), (b_right, y_bot), (b_left, y_bot)]
+        return Polygon(poly, closed=True, facecolor=facecolor, edgecolor="none", alpha=alpha, zorder=zorder)
+
+    @staticmethod
+    def _collect_track_orf_items(
+        features: Sequence[Any],
+        total_length: int,
+        palette_fallback: str = "#64748b",
+    ) -> _OrfLayer:
+        """
+        汇总轨道内全部有效基因 ORF（彻底移除硬编码 600 截断）：
+        - <= 850 个基因：逐个输出完整方向箭头（mode='arrow'）；
+        - > 850 个基因：按覆盖 [0, total_length] 的像素桶均匀聚合（mode='bin'），
+          保证大细菌基因组 0%-100% 全长呈现真实基因分布且避免黑边重叠成实心块。
+        """
+        safe_total = max(1.0, float(total_length))
+        valid: List[Tuple[float, float, str, str, bool]] = []
+        for feat in features:
+            st = float(getattr(feat, "start", 0))
+            en = float(getattr(feat, "end", 0))
+            if en <= st:
+                continue
+            st_c = max(0.0, min(safe_total, st))
+            en_c = max(st_c, min(safe_total, en))
+            if en_c <= st_c:
+                continue
+            strand = str(getattr(feat, "strand", "+"))
+            predicted = bool(getattr(feat, "predicted", False))
+            if predicted:
+                col = "#64748b" if strand != "-" else "#475569"
+            else:
+                cat = normalize_phrog_category(
+                    str(getattr(feat, "category", "")),
+                    "",
+                    str(getattr(feat, "product", "")),
+                    str(getattr(feat, "feature_type", "CDS")),
+                )
+                col = PHROG_CATEGORY_COLORS.get(cat, palette_fallback)
+            valid.append((st_c, en_c, strand, col, predicted))
+
+        if len(valid) <= _MAX_ARROW_ORFS:
+            arrow_items: List[_OrfItem] = [
+                {"start": st, "end": en, "strand": strand, "color": col, "predicted": pred}
+                for st, en, strand, col, pred in valid
+            ]
+            return {"mode": "arrow", "items": arrow_items}
+
+        # 高密度全长等宽桶聚合（与 SyntenyLinearCanvas.vue 保持一致）
+        bin_bp = safe_total / float(_OVERVIEW_ORF_BINS)
+        buckets: Dict[int, _OrfBucket] = {}
+        for st, en, _strand, col, pred in valid:
+            mid = (st + en) * 0.5
+            b_idx = max(0, min(_OVERVIEW_ORF_BINS - 1, int(mid // bin_bp)))
+            b = buckets.get(b_idx)
+            if b is None:
+                buckets[b_idx] = {
+                    "start": st,
+                    "end": en,
+                    "color": col,
+                    "has_annotated": not pred,
+                }
+            else:
+                b["start"] = min(b["start"], st)
+                b["end"] = max(b["end"], en)
+                if not pred and not b["has_annotated"]:
+                    b["color"] = col
+                    b["has_annotated"] = True
+
+        ordered: List[_OrfItem] = [
+            {
+                "start": buckets[k]["start"],
+                "end": buckets[k]["end"],
+                "color": buckets[k]["color"],
+            }
+            for k in sorted(buckets.keys())
+        ]
+        return {"mode": "bin", "items": ordered}
 
     @staticmethod
     def render(genomes: List[ParsedGenomeInput], out_dir: Path, req: SyntenyRenderRequest) -> List[Path]:
@@ -186,33 +338,17 @@ class SyntenyRibbonRenderer:
                     y1 = y_top_row - 0.16
                     y2 = y_bot_row + 0.16
                     ymid = (y1 + y2) * 0.5
-                    verts = [
-                        (fa.start, y1),
-                        (fa.end, y1),
-                        (fa.end, ymid),
-                        (fb.end, ymid),
-                        (fb.end, y2),
-                        (fb.start, y2),
-                        (fb.start, ymid),
-                        (fa.start, ymid),
-                        (fa.start, y1),
-                    ]
-                    codes = [
-                        MplPath.MOVETO,
-                        MplPath.LINETO,
-                        MplPath.CURVE4,
-                        MplPath.CURVE4,
-                        MplPath.CURVE4,
-                        MplPath.LINETO,
-                        MplPath.CURVE4,
-                        MplPath.CURVE4,
-                        MplPath.CURVE4,
-                    ]
                     ax.add_patch(
-                        PathPatch(
-                            MplPath(verts, codes),
+                        SyntenyRibbonRenderer._build_ribbon_patch(
+                            fa.start,
+                            fa.end,
+                            fb.start,
+                            fb.end,
+                            y1,
+                            y2,
+                            ribbon_style=req.ribbon_style,
+                            inverted=(fa.strand != fb.strand),
                             facecolor="#334155" if req.palette == "monochrome" else "#475569",
-                            edgecolor="none",
                             alpha=shade * 0.72,
                             zorder=1,
                         )
@@ -232,8 +368,21 @@ class SyntenyRibbonRenderer:
                 else:
                     y1 = y_top_row - 0.20
                     y2 = y_bot_row + 0.16
-                    poly = [(fa.start, y1), (fa.end, y1), (fb.end, y2), (fb.start, y2)]
-                    ax.add_patch(Polygon(poly, closed=True, facecolor="#94a3b8", edgecolor="none", alpha=shade * 0.50, zorder=1))
+                    ax.add_patch(
+                        SyntenyRibbonRenderer._build_ribbon_patch(
+                            fa.start,
+                            fa.end,
+                            fb.start,
+                            fb.end,
+                            y1,
+                            y2,
+                            ribbon_style=req.ribbon_style,
+                            inverted=(fa.strand != fb.strand),
+                            facecolor="#94a3b8",
+                            alpha=shade * 0.50,
+                            zorder=1,
+                        )
+                    )
 
         # 2. 绘制每条基因组的 CDS 箭头 + PHROGs 底条 + 差异基因高亮 + 防重叠标注
         acc_color_pool = pal.taxon_colors
@@ -378,14 +527,28 @@ class SyntenyRibbonRenderer:
             shade = max(0.18, min(0.72, (blk.identity - 40.0) / 75.0))
             if blk.event_type == "inversion":
                 fill_col = inv_col
-                poly = [(x_top_s, y_top), (x_top_e, y_top), (x_bot_s, y_bot), (x_bot_e, y_bot)]
+                is_inv = True
             elif blk.event_type == "translocation":
                 fill_col = tra_col
-                poly = [(x_top_s, y_top), (x_top_e, y_top), (x_bot_e, y_bot), (x_bot_s, y_bot)]
+                is_inv = False
             else:
                 fill_col = fwd_col
-                poly = [(x_top_s, y_top), (x_top_e, y_top), (x_bot_e, y_bot), (x_bot_s, y_bot)]
-            ax.add_patch(Polygon(poly, closed=True, facecolor=fill_col, edgecolor="none", alpha=shade * 0.65, zorder=1))
+                is_inv = False
+            ax.add_patch(
+                SyntenyRibbonRenderer._build_ribbon_patch(
+                    x_top_s,
+                    x_top_e,
+                    x_bot_s,
+                    x_bot_e,
+                    y_top,
+                    y_bot,
+                    ribbon_style=req.ribbon_style,
+                    inverted=is_inv,
+                    facecolor=fill_col,
+                    alpha=shade * 0.65,
+                    zorder=1,
+                )
+            )
 
             if req.show_identity_labels and blk.length_bp >= max_len * 0.04:
                 draw_text(
@@ -429,19 +592,69 @@ class SyntenyRibbonRenderer:
                     ax.plot([ctg.offset_start, ctg.offset_start], [y_row - 0.15, y_row + 0.15], color="#334155", linewidth=0.75, zorder=3)
 
             if track.features:
-                h_arrow = 0.18
-                for feat in track.features[:600]:
-                    st, en = float(feat.start), float(feat.end)
-                    if en <= st:
-                        continue
-                    cat = normalize_phrog_category(feat.category, "", feat.product, feat.feature_type)
-                    f_col = "#94a3b8" if feat.predicted else PHROG_CATEGORY_COLORS.get(cat, pal.taxon_colors[0])
-                    head = min((en - st) * 0.35, max_len * 0.006)
-                    if feat.strand != "-":
-                        pts = [(st, y_row - h_arrow * 0.5), (en - head, y_row - h_arrow * 0.5), (en, y_row), (en - head, y_row + h_arrow * 0.5), (st, y_row + h_arrow * 0.5)]
-                    else:
-                        pts = [(en, y_row - h_arrow * 0.5), (st + head, y_row - h_arrow * 0.5), (st, y_row), (st + head, y_row + h_arrow * 0.5), (en, y_row + h_arrow * 0.5)]
-                    ax.add_patch(Polygon(pts, closed=True, facecolor=f_col, edgecolor="#334155", linewidth=0.3, zorder=3))
+                orf_layer = SyntenyRibbonRenderer._collect_track_orf_items(
+                    track.features,
+                    total_length=track.total_length,
+                    palette_fallback=pal.taxon_colors[0],
+                )
+                orf_items = orf_layer["items"]
+                if orf_layer["mode"] == "arrow":
+                    h_arrow = 0.18
+                    arrow_patches: List[Patch] = []
+                    for item in orf_items:
+                        st = float(item.get("start", 0.0))
+                        en = float(item.get("end", 0.0))
+                        head = min((en - st) * 0.35, max_len * 0.006)
+                        if item.get("strand", "+") != "-":
+                            pts = [
+                                (st, y_row - h_arrow * 0.5),
+                                (en - head, y_row - h_arrow * 0.5),
+                                (en, y_row),
+                                (en - head, y_row + h_arrow * 0.5),
+                                (st, y_row + h_arrow * 0.5),
+                            ]
+                        else:
+                            pts = [
+                                (en, y_row - h_arrow * 0.5),
+                                (st + head, y_row - h_arrow * 0.5),
+                                (st, y_row),
+                                (st + head, y_row + h_arrow * 0.5),
+                                (en, y_row + h_arrow * 0.5),
+                            ]
+                        arrow_patches.append(Polygon(pts, closed=True, facecolor=str(item.get("color", "#64748b"))))
+                    if arrow_patches:
+                        ax.add_collection(
+                            PatchCollection(
+                                arrow_patches,
+                                match_original=True,
+                                edgecolors="#334155",
+                                linewidths=0.28,
+                                alpha=0.90,
+                                zorder=3,
+                            )
+                        )
+                else:
+                    # 高密度全长桶：无黑边批量绘制，防止左边堆叠成死黑块
+                    min_w = max_len / 750.0
+                    bin_patches: List[Patch] = [
+                        Rectangle(
+                            (float(item.get("start", 0.0)), y_row - 0.075),
+                            max(min_w, float(item.get("end", 0.0)) - float(item.get("start", 0.0))),
+                            0.15,
+                            facecolor=str(item.get("color", "#64748b")),
+                        )
+                        for item in orf_items
+                    ]
+                    if bin_patches:
+                        ax.add_collection(
+                            PatchCollection(
+                                bin_patches,
+                                match_original=True,
+                                edgecolors="none",
+                                alpha=0.80,
+                                zorder=3,
+                            )
+                        )
 
         # 3. 比例尺与图例
         sb_bp = (

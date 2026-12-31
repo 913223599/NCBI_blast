@@ -113,6 +113,7 @@ export interface GenomeMapRenderPayload {
 
 export interface SyntenyRenderPayload {
   mode: 'lovis4u' | 'clinker' | 'nucleotide_ribbon'
+  ribbon_style?: 'bezier' | 'trapezoid'
   synteny_task_id?: string | null
   annotation_task_ids?: string[]
   assembly_task_ids?: string[]

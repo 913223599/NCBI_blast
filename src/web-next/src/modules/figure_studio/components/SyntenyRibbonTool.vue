@@ -60,6 +60,16 @@ const pendingBusIds = ref<string[]>([])
 const draggingTrackIdx = ref<number | null>(null)
 
 const mode = ref<'lovis4u' | 'clinker' | 'nucleotide_ribbon'>('lovis4u')
+const ribbonStyle = ref<'bezier' | 'trapezoid'>('bezier')
+const ribbonStyleTabs = computed<BioTabItem[]>(() => [
+  { value: 'bezier', label: t('studio.synteny.ribbon_bezier'), testId: 'synteny-ribbon-bezier' },
+  { value: 'trapezoid', label: t('studio.synteny.ribbon_trapezoid'), testId: 'synteny-ribbon-trapezoid' },
+])
+function onSelectRibbonStyle(val: string): void {
+  if (val === 'bezier' || val === 'trapezoid') {
+    ribbonStyle.value = val
+  }
+}
 const palette = ref<StudioPaletteType>('nature')
 const minIdentity = ref<number>(35)
 const autoOrientAndOrder = ref<boolean>(true)
@@ -385,6 +395,7 @@ async function handleRender(forceDemo = false): Promise<void> {
     const useAsm = !forceDemo && sourceMode.value === 'assembly'
     renderResult.value = await studioApi.renderSynteny({
       mode: forceDemo ? (mode.value === 'nucleotide_ribbon' ? 'lovis4u' : mode.value) : mode.value,
+      ribbon_style: ribbonStyle.value,
       synteny_task_id: useSynTask ? selectedSyntenyTaskId.value : undefined,
       assembly_task_ids: useAsm ? selectedAssemblyIds.value : [],
       fasta_paths: useAsm && prefilledFastaPaths.value.length > 0 ? prefilledFastaPaths.value : undefined,
@@ -551,6 +562,18 @@ onActivated(() => {
         </select>
       </div>
 
+      <div class="field">
+        <label>{{ t('studio.synteny.ribbon_style_label') }}</label>
+        <BioTabs
+          :model-value="ribbonStyle"
+          :items="ribbonStyleTabs"
+          variant="pill"
+          size="sm"
+          :aria-label="t('studio.synteny.ribbon_style_label')"
+          @update:model-value="onSelectRibbonStyle"
+        />
+      </div>
+
       <div class="form-row">
         <div class="field">
           <label>{{ t('studio.common.palette') }}</label>
@@ -634,6 +657,6 @@ onActivated(() => {
   margin-left: 4px;
   font-size: 9.5px;
   font-weight: 500;
-  color: #64748b;
+  color: var(--text-muted);
 }
 </style>
