@@ -765,16 +765,28 @@ describe('基因组共线性分析工作台 (SyntenyModule)', () => {
       comparison_scope: 'all_vs_all',
       summary: {
         ...SAMPLE_RESULT.summary,
+        genome_count: 3,
         align_mode_used: 'blastn',
         pair_count: 10,
       },
+      genomes: [
+        ...SAMPLE_RESULT.genomes,
+        {
+          ...SAMPLE_RESULT.genomes[0]!,
+          genome_id: 'asm_03',
+          label: 'Aeromonas_A3',
+          source_id: 'asm_03',
+          is_reference: false,
+        },
+      ],
       pair_metrics: [
         ...SAMPLE_RESULT.pair_metrics,
         {
           ...SAMPLE_RESULT.pair_metrics[0]!,
-          genome_a: 'g1',
-          genome_b: 'g3',
+          genome_a: 'asm_01',
+          genome_b: 'asm_03',
           is_adjacent: false,
+          block_count: 0,
         },
       ],
     }
@@ -797,6 +809,27 @@ describe('基因组共线性分析工作台 (SyntenyModule)', () => {
     expect(wrapper.text()).toContain('全两两比对')
     expect(wrapper.text()).toContain('10 对')
     expect(wrapper.text()).toContain('点阵图')
+
+    // 点阵图面对“已执行直接比对但 0 区块”的基因组对，不应误导提示“请新建全两两比对”
+    await wrapper.find('[data-testid="synteny-tab-dotplot"]').trigger('click')
+    await flushPromises()
+    const selects = wrapper.findAll('.dot-select')
+    expect(selects.length).toBe(2)
+    await selects[0]!.setValue('asm_01')
+    await selects[1]!.setValue('asm_03')
+    await flushPromises()
+    const notice = wrapper.find('[data-testid="dotplot-empty-notice"]')
+    expect(notice.exists()).toBe(true)
+    expect(notice.text()).toContain('已完成')
+    expect(notice.text()).not.toContain('在新建任务时选择「全两两比对」')
+
+    // 点阵图面对“未执行直接比对”的基因组对，应给出 warning 提示
+    await selects[0]!.setValue('asm_02')
+    await selects[1]!.setValue('asm_03')
+    await flushPromises()
+    const uncomparedNotice = wrapper.find('[data-testid="dotplot-empty-notice"]')
+    expect(uncomparedNotice.exists()).toBe(true)
+    expect(uncomparedNotice.text()).toContain('未执行直接比对')
 
     // 点击历史卡片“复用”后重新提交，应保留 tblastx / all_vs_all / ref=1 / primary_only=false / min_identity=42
     const reuseBtn = wrapper.findAll('button').find((b) => b.text() === '复用')

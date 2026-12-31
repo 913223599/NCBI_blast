@@ -4,6 +4,7 @@
  * 正对角蓝线代表正向共线性，反对角红线代表倒位，离轴线段直观暴露易位与重复。
  */
 import { computed, ref, watch } from 'vue'
+import { BioAlertBanner } from '../../../../../components/ui'
 import {
   calculateNiceTickStep,
   exportSvgElement,
@@ -118,6 +119,30 @@ const segments = computed<DotSegment[]>(() => {
   })
 })
 
+const currentPairMetric = computed(() => {
+  const gx = genomeXId.value
+  const gy = genomeYId.value
+  if (!gx || !gy || gx === gy) return null
+  return (
+    (props.result.pair_metrics || []).find(
+      (pm) =>
+        (pm.genome_a === gx && pm.genome_b === gy) ||
+        (pm.genome_a === gy && pm.genome_b === gx)
+    ) || null
+  )
+})
+
+const emptyStatusMessage = computed(() => {
+  if (!genomeXId.value || !genomeYId.value) return ''
+  if (genomeXId.value === genomeYId.value) {
+    return '当前横轴与纵轴选择了同一条基因组，请切换为两条不同基因组以查看共线性点阵。'
+  }
+  if (currentPairMetric.value) {
+    return `已完成「${trackX.value?.label || genomeXId.value}」与「${trackY.value?.label || genomeYId.value}」的直接比对，但在当前模式与阈值下未检出共线性区块（若为远缘/跨属噬菌体，可尝试切换蛋白同源 / 六框翻译或调低最小一致度）。`
+  }
+  return '当前选定两株之间未执行直接比对（初始范围可能为「相邻轨道成对」或「全部对参考基因组」），请切换已比对的基因组对查看，或在新建任务时选择「全两两比对」。'
+})
+
 function exportDotplot(fmt: 'svg' | 'png'): void {
   if (!svgRef.value) return
   exportSvgElement(
@@ -132,19 +157,23 @@ function exportDotplot(fmt: 'svg' | 'png'): void {
   <div class="dotplot-wrap">
     <div class="dot-toolbar">
       <div class="sel-pair">
-        <label>横轴 (X):</label>
-        <select v-model="genomeXId" class="dot-select">
-          <option v-for="g in result.genomes" :key="'x-' + g.genome_id" :value="g.genome_id">
-            {{ g.label }} ({{ formatLength(g.total_length) }})
-          </option>
-        </select>
+        <label class="axis-field">
+          <span>横轴 (X):</span>
+          <select v-model="genomeXId" class="dot-select">
+            <option v-for="g in result.genomes" :key="'x-' + g.genome_id" :value="g.genome_id">
+              {{ g.label }} ({{ formatLength(g.total_length) }})
+            </option>
+          </select>
+        </label>
 
-        <label>纵轴 (Y):</label>
-        <select v-model="genomeYId" class="dot-select">
-          <option v-for="g in result.genomes" :key="'y-' + g.genome_id" :value="g.genome_id">
-            {{ g.label }} ({{ formatLength(g.total_length) }})
-          </option>
-        </select>
+        <label class="axis-field">
+          <span>纵轴 (Y):</span>
+          <select v-model="genomeYId" class="dot-select">
+            <option v-for="g in result.genomes" :key="'y-' + g.genome_id" :value="g.genome_id">
+              {{ g.label }} ({{ formatLength(g.total_length) }})
+            </option>
+          </select>
+        </label>
       </div>
 
       <div class="dot-actions">
@@ -234,9 +263,13 @@ function exportDotplot(fmt: 'svg' | 'png'): void {
         <p><strong>红线（反对角线）</strong>：基因组内部发生反向倒位（Inversion）的区段。</p>
         <p><strong>紫线（离轴段）</strong>：相对主骨架发生位置易位（Translocation）的区段。</p>
         <p><strong>空白断口</strong>：对应单方特异插入岛、缺失区或尚未拼接闭合的 Contig 缺口。</p>
-        <p v-if="segments.length === 0" class="warn-empty">
-          当前选定两株之间无直接比对记录（若初始选择了「相邻轨道」范围，请切换相邻两株查看，或在新建任务时选择「全两两比对」）。
-        </p>
+        <BioAlertBanner
+          v-if="segments.length === 0"
+          :tone="currentPairMetric ? 'info' : 'warning'"
+          compact
+          data-testid="dotplot-empty-notice"
+          :message="emptyStatusMessage"
+        />
         <p v-else class="stat-ok">当前成对共显示 {{ segments.length }} 条共线性区块线段。</p>
       </div>
     </div>
@@ -256,37 +289,55 @@ function exportDotplot(fmt: 'svg' | 'png'): void {
   gap: 10px;
   flex-wrap: wrap;
   padding: 10px 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
 }
 .sel-pair {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 8px 12px;
   font-size: 12px;
-  color: #475569;
+  color: var(--text-secondary);
   flex-wrap: wrap;
+  flex: 1 1 360px;
+  min-width: 0;
+}
+.axis-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.axis-field > span {
+  flex-shrink: 0;
+  font-weight: 600;
 }
 .dot-select {
   height: 30px;
   padding: 0 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-primary);
   font-size: 12px;
+  min-width: 0;
+  max-width: 280px;
+  box-sizing: border-box;
 }
 .dot-actions {
   display: flex;
   gap: 6px;
+  flex-shrink: 0;
 }
 .dot-btn {
-  border: 1px solid #cbd5e1;
-  background: #fff;
-  color: #334155;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-primary);
   font-size: 11.5px;
   padding: 4px 10px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .dot-body {
@@ -303,17 +354,17 @@ function exportDotplot(fmt: 'svg' | 'png'): void {
 .dot-svg {
   width: 100%;
   max-width: 560px;
-  background: #fff;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
 }
 .dot-side-note {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 14px;
   font-size: 12.5px;
-  color: #475569;
+  color: var(--text-secondary);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -321,21 +372,14 @@ function exportDotplot(fmt: 'svg' | 'png'): void {
 .dot-side-note h4 {
   margin: 0;
   font-size: 13.5px;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .dot-side-note p {
   margin: 0;
   line-height: 1.5;
 }
-.warn-empty {
-  color: #b45309;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  padding: 8px 10px;
-  border-radius: 6px;
-}
 .stat-ok {
-  color: #15803d;
+  color: var(--status-completed-fg);
   font-weight: 600;
 }
 </style>

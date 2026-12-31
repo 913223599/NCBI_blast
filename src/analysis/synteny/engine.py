@@ -203,6 +203,10 @@ class SyntenyEngine:
             warnings.append(
                 f"混合模式已为 {hybrid_protein_pairs} 组核酸低覆盖/无命中配对自动补充蛋白同源共线性比对"
             )
+        else:
+            warnings.append(
+                f"混合模式已对 {len(prot_jobs)} 组核酸低覆盖/无命中配对补充蛋白同源比对，当前阈值下未检出额外命中（远缘株系可尝试调低最小一致度）"
+            )
 
     def run_analysis(
         self,
