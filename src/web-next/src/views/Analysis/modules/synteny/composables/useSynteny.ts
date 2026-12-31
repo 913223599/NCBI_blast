@@ -78,6 +78,8 @@ export function useSynteny() {
   // 待提交基因组队列（可被多模块流转不断追加预填）
   const draftGenomes = ref<SyntenyGenomeSource[]>([])
   const draftTaskName = ref<string>('')
+  const draftParams = ref<Partial<SyntenyRunPayload> | null>(null)
+  const draftParamsVersion = ref<number>(0)
   const pendingBusNotice = ref<string>('')
 
   let unsubWs: (() => void) | null = null
@@ -285,22 +287,28 @@ export function useSynteny() {
     }
   }
 
-  function startNewAnalysis(): void {
+  function startNewAnalysis(preserveParams = false): void {
     showSetupForm.value = true
     activeTaskId.value = ''
     currentTask.value = null
     currentResult.value = null
     error.value = null
+    if (!preserveParams) {
+      draftParams.value = null
+    }
   }
 
   function reuseTaskConfig(task: SyntenyHistoryItem): void {
-    const genomes = task.params?.genomes
+    const p = task.params
+    const genomes = p?.genomes
     if (Array.isArray(genomes) && genomes.length > 0) {
       draftGenomes.value = genomes.map((g) => ({ ...g }))
     }
     draftTaskName.value = `${task.task_name}_重跑`
-    startNewAnalysis()
-    notify(`已载入「${task.task_name}」的基因组配置`, 'info')
+    draftParams.value = p ? { ...p } : null
+    draftParamsVersion.value += 1
+    startNewAnalysis(true)
+    notify(`已载入「${task.task_name}」的基因组与分析参数`, 'info')
   }
 
   async function submitAnalysis(payload: SyntenyRunPayload): Promise<void> {
@@ -585,6 +593,8 @@ export function useSynteny() {
     viewState,
     draftGenomes,
     draftTaskName,
+    draftParams,
+    draftParamsVersion,
     pendingBusNotice,
     fetchSources,
     fetchHistory,

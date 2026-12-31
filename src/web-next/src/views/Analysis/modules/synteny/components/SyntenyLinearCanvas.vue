@@ -357,6 +357,14 @@ const trackGeneLayers = computed<Map<string, { mode: 'arrow' | 'bin'; items: Ren
   return result
 })
 
+const nonAdjacentPairCount = computed(() =>
+  (props.result.pair_metrics || []).filter((pm) => !pm.is_adjacent).length
+)
+
+const adjacentPairCount = computed(() =>
+  Math.max(0, (props.result.pair_metrics || []).length - nonAdjacentPairCount.value)
+)
+
 const hasDenseGeneOverview = computed(() => {
   for (const layer of trackGeneLayers.value.values()) {
     if (layer.mode === 'bin') return true
@@ -633,6 +641,9 @@ function eventLabel(ev: SyntenyBlock['event_type']): string {
       <span class="leg-item"><i class="swatch pink"></i>已自动翻转 Contig</span>
       <span class="leg-item"><i class="swatch amber"></i>未定位 Contig（潜在质粒/外源片段）</span>
       <span class="leg-hint">
+        <template v-if="nonAdjacentPairCount > 0">
+          当前范围共 {{ result.summary.pair_count }} 对（线性图仅展相邻 {{ adjacentPairCount }} 对，非相邻 {{ nonAdjacentPairCount }} 对请在「点阵图」「明细表」或「ANI 汇总」查看）；
+        </template>
         <template v-if="hasDenseGeneOverview">全览态已按像素聚合显示全长基因分布，放大或点击基因区段可逐个查看箭头；</template>
         按住 Ctrl + 滚轮缩放，缩放后可左键拖拽平移；点击任意丝带或基因查看明细
       </span>

@@ -735,4 +735,83 @@ describe('基因组共线性分析工作台 (SyntenyModule)', () => {
     const zoomedArrows = wrapper.findAll('[data-testid="synteny-gene-item"][data-render-mode="arrow"]')
     expect(zoomedArrows.length).toBeGreaterThan(50)
   })
+
+  it('复用历史任务应完整恢复 align_mode / comparison_scope / reference_index / min_identity 并在结果页显式展示', async () => {
+    const historyItem = {
+      task_id: 'syn_hist_all',
+      task_name: '五株全两两比较',
+      genome_count: 2,
+      status: 'completed' as const,
+      progress: 100,
+      created_at: '2026-12-31 09:42:00',
+      params: {
+        genomes: [
+          { source_kind: 'assembly' as const, source_id: 'asm_1', label: 'A1' },
+          { source_kind: 'assembly' as const, source_id: 'asm_2', label: 'A2' },
+        ],
+        reference_index: 1,
+        align_mode: 'tblastx' as const,
+        comparison_scope: 'all_vs_all' as const,
+        primary_only: false,
+        min_identity: 42,
+      },
+      summary: { total_blocks: 5, inversion_blocks: 2 },
+    }
+    mockGetHistory.mockResolvedValue({ success: true, data: [historyItem] })
+    const allVsAllResult = {
+      ...SAMPLE_RESULT,
+      task_id: 'syn_hist_all',
+      align_mode: 'blastn',
+      comparison_scope: 'all_vs_all',
+      summary: {
+        ...SAMPLE_RESULT.summary,
+        align_mode_used: 'blastn',
+        pair_count: 10,
+      },
+      pair_metrics: [
+        ...SAMPLE_RESULT.pair_metrics,
+        {
+          ...SAMPLE_RESULT.pair_metrics[0]!,
+          genome_a: 'g1',
+          genome_b: 'g3',
+          is_adjacent: false,
+        },
+      ],
+    }
+    mockGetResult.mockReset()
+    mockGetResult.mockResolvedValue({
+      success: true,
+      data: allVsAllResult,
+    })
+
+    const wrapper = mount(SyntenyModule)
+    await flushPromises()
+    // 显式点击左侧历史卡，确保切换至目标 all_vs_all 结果
+    const histCard = wrapper.findAll('.wb-hcard').find((c) => c.text().includes('五株全两两比较'))
+    expect(histCard).toBeDefined()
+    await histCard!.trigger('click')
+    await flushPromises()
+
+    // 结果页应明确展示实际比对模式与比对范围（含总对数与非相邻提示）
+    expect(wrapper.text()).toContain('核酸全基因组')
+    expect(wrapper.text()).toContain('全两两比对')
+    expect(wrapper.text()).toContain('10 对')
+    expect(wrapper.text()).toContain('点阵图')
+
+    // 点击历史卡片“复用”后重新提交，应保留 tblastx / all_vs_all / ref=1 / primary_only=false / min_identity=42
+    const reuseBtn = wrapper.findAll('button').find((b) => b.text() === '复用')
+    expect(reuseBtn).toBeDefined()
+    await reuseBtn!.trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="synteny-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockSubmitTask).toHaveBeenCalled()
+    const payload = mockSubmitTask.mock.calls.at(-1)?.[0]
+    expect(payload.align_mode).toBe('tblastx')
+    expect(payload.comparison_scope).toBe('all_vs_all')
+    expect(payload.reference_index).toBe(1)
+    expect(payload.primary_only).toBe(false)
+    expect(payload.min_identity).toBe(42)
+  })
 })

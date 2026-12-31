@@ -38,8 +38,15 @@ function genomeLabel(gid: string): string {
           </thead>
           <tbody>
             <tr v-for="(pm, idx) in result.pair_metrics" :key="'pm-' + idx">
-              <td><strong>{{ genomeLabel(pm.genome_a) }}</strong></td>
-              <td><strong>{{ genomeLabel(pm.genome_b) }}</strong></td>
+              <td>
+                <strong>{{ genomeLabel(pm.genome_a) }}</strong>
+              </td>
+              <td>
+                <strong>{{ genomeLabel(pm.genome_b) }}</strong>
+                <span class="pair-kind-tag" :class="{ cross: !pm.is_adjacent }">
+                  {{ pm.is_adjacent ? '相邻' : '跨轨' }}
+                </span>
+              </td>
               <td class="mono">{{ pm.block_count }} ({{ pm.collinear_count }}/{{ pm.inversion_count }}/{{ pm.translocation_count }})</td>
               <td class="mono">{{ pm.coverage_a_pct }}% / {{ pm.coverage_b_pct }}%</td>
               <td class="mono">{{ pm.inversion_pct }}%</td>
@@ -168,9 +175,22 @@ function genomeLabel(gid: string): string {
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #2563eb;
-  color: #fff;
+  background: var(--accent-blue);
+  color: var(--bg-card);
   font-weight: 700;
+}
+.pair-kind-tag {
+  margin-left: 6px;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.pair-kind-tag.cross {
+  background: var(--tone-info-bg);
+  color: var(--tone-info-fg);
 }
 .diag-meta {
   font-size: 11.5px;

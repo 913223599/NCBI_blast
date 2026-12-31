@@ -26,6 +26,8 @@ const {
   viewState,
   draftGenomes,
   draftTaskName,
+  draftParams,
+  draftParamsVersion,
   pendingBusNotice,
   fetchSources,
   fetchHistory,
@@ -59,7 +61,7 @@ const {
     :error="error"
     :view-state="viewState"
     :state-key="currentTask?.task_id || ''"
-    @new-task="startNewAnalysis"
+    @new-task="startNewAnalysis()"
   >
     <template #sidebar>
       <SyntenyHistoryPanel
@@ -82,6 +84,8 @@ const {
         :is-submitting="isSubmitting"
         :selected-genomes="draftGenomes"
         :task-name="draftTaskName"
+        :preset-params="draftParams"
+        :preset-version="draftParamsVersion"
         :handoff-notice="pendingBusNotice"
         @update:selected-genomes="draftGenomes = $event"
         @update:task-name="draftTaskName = $event"
@@ -98,7 +102,7 @@ const {
         @cancel="cancelTask(currentTask.task_id)"
         @pause="pauseQueue"
         @resume="resumeQueue"
-        @new-task="startNewAnalysis"
+        @new-task="startNewAnalysis()"
       />
     </template>
 
@@ -116,7 +120,7 @@ const {
         <p>{{ currentTask.error_msg || currentTask.current_step || '任务未能完成，请检查输入序列或调整阈值后重试。' }}</p>
         <div class="failed-btns">
           <button type="button" class="btn-pri" @click="reuseTaskConfig(currentTask)">载入参数重试</button>
-          <button type="button" class="btn-sec" @click="startNewAnalysis">新建比较</button>
+          <button type="button" class="btn-sec" @click="startNewAnalysis()">新建比较</button>
         </div>
       </div>
     </template>

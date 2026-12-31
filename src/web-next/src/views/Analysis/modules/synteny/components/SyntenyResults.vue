@@ -68,6 +68,34 @@ const metricItems = computed<BioMetricItem[]>(() => [
   },
 ])
 
+const MODE_LABELS: Record<string, string> = {
+  auto: '自动选择',
+  blastn: '核酸全基因组 (blastn)',
+  hybrid: '核酸+蛋白混合 (hybrid)',
+  tblastx: '六框翻译 (tblastx)',
+  protein: '蛋白同源 (blastp)',
+}
+
+const SCOPE_LABELS: Record<string, string> = {
+  adjacent: '相邻轨道成对',
+  reference: '全部对参考',
+  all_vs_all: '全两两比对',
+}
+
+const effectiveModeLabel = computed(() => {
+  const used = props.result.summary.align_mode_used || props.result.align_mode
+  const usedText = MODE_LABELS[used] || used
+  if (props.result.align_mode === 'auto' && used && used !== 'auto') {
+    return `自动 → ${usedText}`
+  }
+  return usedText
+})
+
+const scopeLabel = computed(() => {
+  const sc = SCOPE_LABELS[props.result.comparison_scope] || props.result.comparison_scope
+  return `${sc} (${props.result.summary.pair_count} 对)`
+})
+
 const viewTabs: BioTabItem[] = [
   { value: 'linear', label: '线性共线性丝带图', testId: 'synteny-tab-linear' },
   { value: 'dotplot', label: '成对点阵图 (Dotplot)', testId: 'synteny-tab-dotplot' },
@@ -83,6 +111,8 @@ const viewTabs: BioTabItem[] = [
         <h2>{{ result.task_name }}</h2>
         <div class="res-sub">
           <span>{{ result.summary.genome_count }} 株基因组</span>
+          <span>· 模式 {{ effectiveModeLabel }}</span>
+          <span>· 范围 {{ scopeLabel }}</span>
           <span>· 引擎 {{ result.summary.engine_used }}</span>
           <span>· 耗时 {{ result.summary.duration_seconds }}s</span>
           <span v-if="result.summary.reordered_contigs_count > 0 || result.summary.flipped_contigs_count > 0">

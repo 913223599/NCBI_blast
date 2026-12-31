@@ -3,7 +3,7 @@
  * SyntenySetup - 基因组共线性多源选样与分析配置面板
  * 复用公共组件 SearchableSampleSelect (displayMode="inline") 展示拼接/注释/菌毒种库历史卡片，严格防溢出。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { BioCard, BioEmptyState, BioTabs, type BioTabItem } from '../../../../../components/ui'
 import SearchableSampleSelect, {
   type SampleOption,
@@ -26,6 +26,8 @@ const props = defineProps<{
   isSubmitting: boolean
   selectedGenomes: SyntenyGenomeSource[]
   taskName: string
+  presetParams?: Partial<SyntenyRunPayload> | null
+  presetVersion?: number
   handoffNotice?: string
 }>()
 
@@ -71,7 +73,35 @@ watch(
   }
 )
 
+let applyingPreset = false
+
+watch(
+  () => [props.presetVersion, props.presetParams] as const,
+  async ([, params]) => {
+    if (!params) return
+    applyingPreset = true
+    if (params.align_mode) alignMode.value = params.align_mode
+    if (params.comparison_scope) comparisonScope.value = params.comparison_scope
+    if (typeof params.reference_index === 'number') {
+      referenceIndex.value = Math.max(0, Math.min(params.reference_index, Math.max(0, props.selectedGenomes.length - 1)))
+    }
+    if (typeof params.auto_orient_and_order === 'boolean') autoOrientAndOrder.value = params.auto_orient_and_order
+    if (typeof params.auto_circular_shift === 'boolean') autoCircularShift.value = params.auto_circular_shift
+    if (typeof params.primary_only === 'boolean') primaryOnly.value = params.primary_only
+    if (typeof params.predict_orf_if_missing === 'boolean') predictOrfIfMissing.value = params.predict_orf_if_missing
+    if (typeof params.include_ani_matrix === 'boolean') includeAniMatrix.value = params.include_ani_matrix
+    if (typeof params.min_identity === 'number') minIdentity.value = params.min_identity
+    if (typeof params.min_alignment_length === 'number') minAlignmentLength.value = params.min_alignment_length
+    if (typeof params.min_block_length === 'number') minBlockLength.value = params.min_block_length
+    if (typeof params.min_island_length === 'number') minIslandLength.value = params.min_island_length
+    await nextTick()
+    applyingPreset = false
+  },
+  { immediate: true }
+)
+
 watch(alignMode, (mode) => {
+  if (applyingPreset) return
   if (mode === 'tblastx' || mode === 'protein') {
     if (minIdentity.value >= 65) minIdentity.value = 35
   } else if (mode === 'blastn' || mode === 'hybrid') {
@@ -559,7 +589,7 @@ function handleNameKeydown(event: KeyboardEvent): void {
               <select v-model="alignMode" class="neo-select">
                 <option value="auto">自动选择（推荐）</option>
                 <option value="blastn">核酸全基因组 (blastn)</option>
-                <option value="hybrid">核酸 + 基因轨道叠加</option>
+                <option value="hybrid">核酸 + 蛋白混合 (hybrid)</option>
                 <option value="tblastx">六框翻译 (tblastx)</option>
                 <option value="protein">蛋白同源 (blastp)</option>
               </select>

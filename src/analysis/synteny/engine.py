@@ -147,6 +147,63 @@ class SyntenyEngine:
                 results[key] = (hits, eng)
         return results
 
+    def _supplement_hybrid_protein_hits(
+        self,
+        *,
+        pair_specs: List[Tuple[int, int, bool]],
+        genomes: List[LoadedGenome],
+        all_pair_raw: Dict[Tuple[int, int], Tuple[List[RawContigHit], str]],
+        used_engines: set[str],
+        warnings: List[str],
+        req: SyntenyRunRequest,
+        task_id: str,
+        progress_callback: Optional[Callable[[int, str], None]],
+        is_cancelled: Optional[Callable[[], bool]],
+    ) -> None:
+        """hybrid 混合模式：对双方均含蛋白特征且核酸命中覆盖不足的基因组对补充蛋白同源比对。"""
+        prot_jobs: List[Tuple[int, int, LoadedGenome, LoadedGenome]] = []
+        for idx_t, idx_q, _is_adj in pair_specs:
+            g_t = genomes[idx_t]
+            g_q = genomes[idx_q]
+            if not (any(f.translation for f in g_t.features) and any(f.translation for f in g_q.features)):
+                continue
+            nuc_hits, _eng = all_pair_raw.get((idx_t, idx_q), ([], ""))
+            nuc_cov_bp = sum(h.align_length for h in nuc_hits)
+            min_genome_len = max(1, min(g_t.total_length, g_q.total_length))
+            if not nuc_hits or (nuc_cov_bp / min_genome_len) < 0.20:
+                prot_jobs.append((idx_t, idx_q, g_t, g_q))
+        if not prot_jobs:
+            return
+        self._check_cancel(is_cancelled)
+        self._emit_progress(progress_callback, 64, f"正在为 {len(prot_jobs)} 组低核酸覆盖配对补充蛋白同源比对...")
+        prot_req = req.model_copy(
+            update={
+                "min_identity": min(req.min_identity, 35.0),
+                "min_alignment_length": min(req.min_alignment_length, 150),
+            }
+        )
+        prot_res = self._align_pairs_parallel(
+            prot_jobs,
+            align_mode="protein",
+            req=prot_req,
+            task_id=task_id,
+            transformed=True,
+            is_cancelled=is_cancelled,
+        )
+        hybrid_protein_pairs = 0
+        for key, (p_hits, p_eng) in prot_res.items():
+            if p_hits:
+                prev_hits, prev_eng = all_pair_raw.get(key, ([], ""))
+                merged_eng = " + ".join(e for e in (prev_eng, p_eng) if e)
+                all_pair_raw[key] = (prev_hits + p_hits, merged_eng)
+                hybrid_protein_pairs += 1
+            elif p_eng:
+                used_engines.add(p_eng)
+        if hybrid_protein_pairs > 0:
+            warnings.append(
+                f"混合模式已为 {hybrid_protein_pairs} 组核酸低覆盖/无命中配对自动补充蛋白同源共线性比对"
+            )
+
     def run_analysis(
         self,
         req: SyntenyRunRequest,
@@ -192,6 +249,10 @@ class SyntenyEngine:
         if eff_mode == "protein" and any(not g.features for g in genomes):
             warnings.append("部分基因组无注释蛋白且无法原位预测 ORF，已自动回退为核苷酸 blastn 共线性比对")
             align_engine_mode = "blastn"
+        if align_engine_mode == "tblastx" and (
+            self.aligner.force_fallback or not self.aligner.probe_capabilities().get("tblastx")
+        ):
+            warnings.append("当前环境不可用 tblastx（缺失可执行文件或处于离线降级模式），已自动回退为核苷酸级共线性比对")
 
         # 阶段 2：若启用了参考引导重排/定向或环状对齐，先将所有非参考基因组与参考做一次快速初对齐
         reordered_total = 0
@@ -258,6 +319,20 @@ class SyntenyEngine:
             **cached_pair_hits,
             **computed_hits,
         }
+
+        # hybrid 混合模式：对双方均含蛋白特征且核酸命中覆盖不足的基因组对，自动补充蛋白同源比对
+        if eff_mode == "hybrid":
+            self._supplement_hybrid_protein_hits(
+                pair_specs=pair_specs,
+                genomes=genomes,
+                all_pair_raw=all_pair_raw,
+                used_engines=used_engines,
+                warnings=warnings,
+                req=req,
+                task_id=resolved_task_id,
+                progress_callback=progress_callback,
+                is_cancelled=is_cancelled,
+            )
 
         # 阶段 4：构建标准化 Track、链化共线性区块、识别结构变异与特异岛
         self._check_cancel(is_cancelled)

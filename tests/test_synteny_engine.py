@@ -602,3 +602,133 @@ def test_synteny_blastn_primary_only_self_check_when_available(tmp_path: Path):
     assert res.summary.collinear_blocks == 1
     assert res.summary.mean_identity == 100.0
     assert res.summary.filtered_repeat_blocks_count >= 2
+
+
+def test_synteny_hybrid_supplements_protein_and_scopes_and_tblastx_warning(tmp_path: Path):
+    """验证 hybrid 在核酸无命中时自动补充蛋白同源比对、tblastx 缺失显式告警、三种比对范围对数准确。"""
+    from src.analysis.synteny.engine import SyntenyEngine
+    from src.analysis.synteny.types import SyntenyGenomeSource, SyntenyRunRequest
+
+    # 1. 构造两条核酸高度不同（几乎无 15-mer 命中）但蛋白序列完全同源的 GBK 文件
+    from Bio.Seq import Seq
+    from Bio.SeqFeature import FeatureLocation, SeqFeature
+    from Bio.SeqRecord import SeqRecord
+    from Bio import SeqIO
+
+    aa_blocks = [
+        "MKTLLVFGDDRAVLQQLAEHYGKPVDLTRDFWQAEKTLMRSVNPGLVIKYEDQHR",
+        "MAVRLKPQQWTGDAILLSRNFEKQVAGLPAETWQRLMYDKNPGSVFRHLQETKAV",
+        "MSKVGTLAAIVNQPLDERFYKATGQIVSMLKQRHLPEDATWFNYVSRGKMEPLTA",
+        "MPRTSLQGDLVFAINQKSVATRLGDWVEYQKMLSPNTERGFVHAIDRQKLTYEWP",
+        "MGFDVIKLASGQPLYTTRELAQKVTGVSLDNFKRMQEAVHPTWGRLDKSFYQENV",
+        "MATSGDFNKLPTVYQWRGHLSADTVGKLVPQEMRNFSLKDHTYVAGPLRCQWNEK",
+    ]
+    g_paths: dict[str, Path] = {}
+    for idx, name in enumerate(("prot_A", "prot_B", "prot_C")):
+        dna = _random_dna(12000, seed=5100 + idx * 17)
+        rec = SeqRecord(Seq(dna), id=name, name=name, annotations={"molecule_type": "DNA"})
+        cursor = 200
+        for f_idx, aa in enumerate(aa_blocks):
+            st = cursor
+            en = st + len(aa) * 3
+            cursor = en + 600
+            rec.features.append(
+                SeqFeature(
+                    FeatureLocation(st, en, strand=1),
+                    type="CDS",
+                    qualifiers={
+                        "locus_tag": f"{name}_CDS_{f_idx + 1:02d}",
+                        "product": f"conserved protein {f_idx + 1}",
+                        "translation": aa,
+                    },
+                )
+            )
+        out_gbk = tmp_path / f"{name}.gbk"
+        SeqIO.write(rec, str(out_gbk), "genbank")
+        g_paths[name] = out_gbk
+
+    engine = SyntenyEngine(root_dir=tmp_path, force_fallback_aligner=True)
+
+    # 纯 blastn：核酸随机不相似 -> 0 区块
+    res_blastn = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="gA", label="ProtA", file_path=str(g_paths["prot_A"])),
+                SyntenyGenomeSource(source_kind="file", source_id="gB", label="ProtB", file_path=str(g_paths["prot_B"])),
+            ],
+            align_mode="blastn",
+            comparison_scope="adjacent",
+            auto_orient_and_order=False,
+            auto_circular_shift=False,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=150,
+            min_block_length=150,
+        ),
+        task_id="syn_pure_blastn",
+    )
+    assert res_blastn.summary.total_blocks == 0
+
+    # hybrid：在核酸无命中时应自动补充蛋白同源比对，检出真实共线性区块且引擎标注蛋白补充
+    res_hybrid = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="gA", label="ProtA", file_path=str(g_paths["prot_A"])),
+                SyntenyGenomeSource(source_kind="file", source_id="gB", label="ProtB", file_path=str(g_paths["prot_B"])),
+            ],
+            align_mode="hybrid",
+            comparison_scope="adjacent",
+            auto_orient_and_order=False,
+            auto_circular_shift=False,
+            include_ani_matrix=False,
+            min_identity=70.0,
+            min_alignment_length=150,
+            min_block_length=150,
+        ),
+        task_id="syn_hybrid_prot",
+    )
+    assert res_hybrid.summary.total_blocks >= 1
+    assert any(h.align_type == "protein" for h in res_hybrid.hits)
+    assert "protein" in res_hybrid.summary.engine_used or "blastp" in res_hybrid.summary.engine_used
+    assert any("蛋白同源" in w for w in res_hybrid.warnings)
+
+    # tblastx 离线/缺失时必须显式告警，禁止静默回退
+    res_tblastx = engine.run_analysis(
+        SyntenyRunRequest(
+            genomes=[
+                SyntenyGenomeSource(source_kind="file", source_id="gA", label="ProtA", file_path=str(g_paths["prot_A"])),
+                SyntenyGenomeSource(source_kind="file", source_id="gB", label="ProtB", file_path=str(g_paths["prot_B"])),
+            ],
+            align_mode="tblastx",
+            comparison_scope="adjacent",
+            auto_orient_and_order=False,
+            auto_circular_shift=False,
+            include_ani_matrix=False,
+        ),
+        task_id="syn_tblastx_warn",
+    )
+    assert any("tblastx" in w.lower() for w in res_tblastx.warnings)
+
+    # 三种比对范围的 pair_count 严格准确
+    three_sources = [
+        SyntenyGenomeSource(source_kind="file", source_id="gA", label="ProtA", file_path=str(g_paths["prot_A"])),
+        SyntenyGenomeSource(source_kind="file", source_id="gB", label="ProtB", file_path=str(g_paths["prot_B"])),
+        SyntenyGenomeSource(source_kind="file", source_id="gC", label="ProtC", file_path=str(g_paths["prot_C"])),
+    ]
+    for scope, expected_pairs in (("adjacent", 2), ("reference", 2), ("all_vs_all", 3)):
+        r = engine.run_analysis(
+            SyntenyRunRequest(
+                genomes=three_sources,
+                reference_index=1,
+                align_mode="blastn",
+                comparison_scope=scope,  # type: ignore[arg-type]
+                auto_orient_and_order=False,
+                auto_circular_shift=False,
+                include_ani_matrix=False,
+            ),
+            task_id=f"syn_scope_{scope}",
+        )
+        assert r.summary.pair_count == expected_pairs
+        assert r.comparison_scope == scope
+        if scope == "reference":
+            assert all(pm.genome_a == "gB" or pm.genome_b == "gB" for pm in r.pair_metrics)
