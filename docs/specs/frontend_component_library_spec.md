@@ -86,6 +86,7 @@
 2. **禁止新增手写遮罩弹窗或侧边抽屉**：新建模态弹窗必须复用 `BioDialog.vue`，新建侧边抽屉必须复用 `BioDrawer.vue`；严禁新增 `<div class="modal-backdrop">` / `modal-overlay` / `drawer-overlay` / `drawer-backdrop` 或伪 `<div role="dialog">`，禁止使用 `width: 100vw`。
 3. **禁止新增重复历史选择器 / 排队卡 / 进度卡 / 状态徽章 / 空态 / 动画**：新增异步分析工作台必须组合 `AnalysisWorkbenchShell` + `WorkbenchQueueCard` + `WorkbenchProgressCard` + `WorkbenchHistoryList`/`Card`；选择历史任务统一使用 `SearchableSampleSelect`；旋转动画统一使用 `global.css` 的 `bio-spin`。
 4. **按钮与 IME 规范**：非提交 `<button>` 显式声明 `type="button"`；输入框回车提交一律经 `shouldSubmitOnEnter(event)` 过滤 IME 组字态。
+5. **可编辑 SVG/PNG 导出统一复用**：前端所有 SVG 序列/图谱导出必须复用 [svgExport.ts](../../src/web-next/src/utils/svgExport.ts)（`exportSvgString` / `exportSvgElementAsSvg` / `exportSvgElementAsPng`），保留原生可编辑 `<text>` 节点与 XML 命名空间，严禁重复手写 `new XMLSerializer()` + `image/svg+xml` 下载；后端所有 Matplotlib 出版级导出统一复用 [figure_export.py](../../src/utils/figure_export.py)（`save_matplotlib_figure`），强制 `svg.fonttype="none"`。
 
 ---
 

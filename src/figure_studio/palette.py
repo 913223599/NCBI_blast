@@ -23,6 +23,11 @@ from ..phylo.delivery.publication_palettes import (  # noqa: E402
     resolve_cjk_font,
     resolve_latin_font,
 )
+from ..utils.figure_export import (  # noqa: E402
+    PDF_VECTOR_RCPARAMS,
+    SVG_EDITABLE_RCPARAMS,
+    save_matplotlib_figure,
+)
 
 # 参照 LoVis4u / Pharokka / Nature Communications (2024-2026) 顶刊低饱和高区分度 PHROGs 配色
 PHROG_CATEGORY_COLORS: Dict[str, str] = {
@@ -130,9 +135,9 @@ def apply_journal_rcparams() -> None:
             "font.family": "sans-serif",
             "font.sans-serif": [latin, cjk, "DejaVu Sans"],
             "axes.unicode_minus": False,
-            "pdf.fonttype": 42,
-            "ps.fonttype": 42,
-            "svg.fonttype": "path",
+            **PDF_VECTOR_RCPARAMS,
+            # SVG 保留原生 <text> 元素而非路径化，便于在其他工具中直接编辑文字
+            **SVG_EDITABLE_RCPARAMS,
             "axes.edgecolor": "#cbd5e1",
             "axes.linewidth": 0.7,
         }
@@ -233,31 +238,19 @@ def save_publication_figure(
     formats: Sequence[str] = ("pdf", "svg", "png"),
     dpi: int = 300,
 ) -> List[Path]:
-    """按出版级规范多格式导出 PDF/SVG/PNG 并强制关闭图形释放内存。"""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """按出版级规范多格式导出 PDF/SVG/PNG 并强制关闭图形释放内存（复用全仓 figure_export）。"""
     ensure_figure_text_fonts(fig)
-    generated: List[Path] = []
-    try:
-        w_in, h_in = fig.get_size_inches()
-        max_side_in = max(float(w_in), float(h_in), 1.0)
-        for fmt in dict.fromkeys(f.strip().lower() for f in formats if f):
-            if fmt not in ("pdf", "svg", "png", "eps"):
-                continue
-            fpath = out_dir / f"{prefix}.{fmt}"
-            save_kw: Dict[str, Any] = {
-                "bbox_inches": "tight",
-                "pad_inches": 0.16,
-                "facecolor": "white",
-            }
-            if fmt == "png":
-                # 限制 PNG 最大边长不超过 7200 px，低于常见 GPU/Electron 8192 纹理上限；PDF/SVG 矢量格式不受影响
-                safe_dpi = min(dpi, max(96, int(7200 / max_side_in)))
-                save_kw["dpi"] = safe_dpi
-            fig.savefig(fpath, format=fmt, **save_kw)
-            generated.append(fpath)
-    finally:
-        plt.close(fig)
-    return generated
+    return save_matplotlib_figure(
+        fig=fig,
+        out_dir=out_dir,
+        prefix=prefix,
+        formats=formats,
+        dpi=dpi,
+        max_png_dim=7200,
+        pad_inches=0.16,
+        facecolor="white",
+        close_figure=True,
+    )
 
 
 __all__ = [

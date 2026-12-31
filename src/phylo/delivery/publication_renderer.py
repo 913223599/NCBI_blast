@@ -195,19 +195,19 @@ class PublicationTreeRenderer:
                     subtitle,
                 )
 
-            generated: List[Path] = []
-            w_in, h_in = fig.get_size_inches()
-            max_side_in = max(float(w_in), float(h_in), 1.0)
-            for fmt in dict.fromkeys(request.formats):
-                fname = f"{file_prefix}_{request.layout}.{fmt}"
-                fpath = out_dir / fname
-                save_kw: Dict[str, Any] = {"bbox_inches": "tight", "pad_inches": 0.18, "facecolor": "white"}
-                if fmt == "png":
-                    safe_dpi = min(request.dpi, max(96, int(11500 / max_side_in)))
-                    save_kw["dpi"] = safe_dpi
-                fig.savefig(fpath, format=fmt, **save_kw)
-                generated.append(fpath)
-            return generated
+            from ...utils.figure_export import save_matplotlib_figure
+
+            return save_matplotlib_figure(
+                fig=fig,
+                out_dir=out_dir,
+                prefix=f"{file_prefix}_{request.layout}",
+                formats=request.formats,
+                dpi=request.dpi,
+                max_png_dim=11500,
+                pad_inches=0.18,
+                facecolor="white",
+                close_figure=False,
+            )
         finally:
             if fig is not None:
                 plt.close(fig)

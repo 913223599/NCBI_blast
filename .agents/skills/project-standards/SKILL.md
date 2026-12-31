@@ -15,6 +15,7 @@ description: >-
 - **静态与复杂度**：Ruff 圈复杂度 `C901 <= 25`；`pyrightconfig.ci.json` 与 `pyrightconfig.json` 均须 `0 errors`。
 - **依赖与复用**：第三方 Python 导入须同步至 `requirements.txt`（或 `requirements-optional.txt`）与 [dependency_manifest.py](../../../src/utils/dependency_manifest.py)；禁用手写静态字典绕过已有词典服务。
 - **可扩展 CSV 兼容**：读取业务 CSV（如 `16S鉴定结果.csv`）须按表头列名映射字段并兼容历史旧列自动补齐，禁硬编码列下标；写回须经同目录临时文件 + `os.replace` 原子写 `utf-8-sig`，重跑流水线时自动保留人工补充列。
+- **矢量 SVG 导出统一复用**：Matplotlib 图件导出统一走 [figure_export.py](../../../src/utils/figure_export.py)（`save_matplotlib_figure`），强制 `svg.fonttype="none"` 保留可编辑 `<text>`、`pdf.fonttype=42` 与 PNG 最大尺寸保护，禁止在渲染器内写死 `"svg.fonttype": "path"` 或散落 `fig.savefig()`。
 - **禁止调参修复**：算法缺陷与回归须从机制、数据结构或 Bug 根因修复，禁止针对单样本/评测集硬凑魔数、经验倍率或特例分支掩盖问题；自适应门控须基于实测分布统计量（如谱谷、MAD、泊松/二项检验、Lander-Waterman 期望覆盖）推导，并在多分布/跨样本下验证无回归。
 
 ## 2. 前端 (`src/web-next`) 与 Electron 契约
@@ -25,6 +26,7 @@ description: >-
 - **多语言与版本匹配**：`zh_CN` / `en_US` JSON 键名 1:1 对称；`three` 与 `@types/three` 主次版本一致；`electron-shell/main.js` 禁现旧名 `NCBI BLAST Pro`。
 - **文案去黑话与注释精炼**：界面文案与提示直白准确，禁止暴露研发阶段代号或内部实现黑话，低频维护操作收纳至折叠区并配简短说明；代码注释简明精确、直指意图与约束。
 - **可编辑表格交互复用**：批量录入表格复用 `src/utils/tableKeyboardNav.ts`（方向键/回车切格，放行 `<select>` 上下原生选择、文本格内光标移动与 IME/修饰键）及 `src/utils/originalCodePaste.ts`（Excel 多行粘贴与 UTF-8-BOM 导出）。
+- **前端 SVG 导出复用**：SVG/PNG 矢量图导出统一复用 `src/utils/svgExport.ts`（保留原生可编辑 `<text>`、补齐 XML 声明与命名空间、防 Canvas 溢出），禁重复手写 `XMLSerializer` + `image/svg+xml` 下载。
 
 ## 3. 分层定向验证规范（提交前必读）
 

@@ -1215,3 +1215,127 @@ def test_synteny_track_order_similarity_gradient_all_modes(tmp_path: Path) -> No
     )
     _assert_valid_outputs(out_lov, expected_exts=(".svg",))
 
+
+def test_all_figure_studio_svgs_keep_editable_text(tmp_path: Path) -> None:
+    """验证科研绘图工坊所有 SVG 导出均设置 svg.fonttype='none'，保留可编辑 <text> 而非路径化。"""
+    import matplotlib.pyplot as plt
+
+    from src.figure_studio import data_bridge
+    from src.figure_studio.models import GeneAbundanceRenderRequest, GeneAbundanceRow
+    from src.figure_studio.palette import apply_journal_rcparams, save_publication_figure
+    from src.figure_studio.renderers import GeneAbundanceRenderer
+
+    # 1. 全局样式设置应强制 svg.fonttype == 'none'
+    apply_journal_rcparams()
+    assert plt.rcParams["svg.fonttype"] == "none"
+
+    # 2. 即使外部临时污染 rcParams 为 'path'，save_publication_figure 仍须导出可编辑 <text>
+    plt.rcParams["svg.fonttype"] = "path"
+    fig, ax = plt.subplots(figsize=(3.0, 2.0))
+    ax.text(0.5, 0.5, "EDITABLE_LABEL_TEST", ha="center", va="center")
+    saved = save_publication_figure(fig, tmp_path / "guarded", "text_guard", formats=["svg"], dpi=120)
+    svg_guard = saved[0].read_text(encoding="utf-8")
+    assert "<text " in svg_guard and "EDITABLE_LABEL_TEST" in svg_guard
+    assert "glyph-" not in svg_guard
+
+    # 3. 逐一校验工坊核心渲染器输出均包含原生可编辑 <text> 元素
+    demo_genomes = _make_sample_genomes()
+    demo_vir = data_bridge.get_demo_viridic_payload()
+    demo_ga = data_bridge.get_demo_gene_abundance_payload("phage_functions")
+    div_seqs = [
+        (f"Strain_{i + 1}", ("ATGCTAGCTAGCATCGATCGTAGCTAGCATCGATCGTAGCTA" * 60))
+        for i in range(3)
+    ]
+    net_nodes = [
+        {"id": "Query_01", "label": "Query_01", "group": "Demerecviridae", "is_query": True},
+        {"id": "N_01", "label": "T5", "group": "Demerecviridae", "is_query": False},
+        {"id": "N_02", "label": "T5_like", "group": "Demerecviridae", "is_query": False},
+    ]
+    net_edges = [
+        {"source": "Query_01", "target": "N_01", "weight": 0.92},
+        {"source": "Query_01", "target": "N_02", "weight": 0.85},
+    ]
+
+    cases = [
+        (
+            "viridic",
+            ViridicHeatmapRenderer.render(
+                out_dir=tmp_path / "ed_vir",
+                req=ViridicRenderRequest(
+                    mode="viridic_dual",
+                    labels=demo_vir["labels"],
+                    wgani_matrix=demo_vir["wgani_matrix"],
+                    af_matrix=demo_vir["af_matrix"],
+                    genome_lengths=demo_vir["genome_lengths"],
+                    formats=["svg"],
+                    dpi=120,
+                ),
+            ),
+        ),
+        (
+            "genome_map",
+            GenomeMapRenderer.render(
+                genome=demo_genomes[0],
+                out_dir=tmp_path / "ed_gmap",
+                req=GenomeMapRenderRequest(mode="circular", formats=["svg"], dpi=120),
+            ),
+        ),
+        (
+            "synteny",
+            SyntenyRibbonRenderer.render(
+                genomes=demo_genomes,
+                out_dir=tmp_path / "ed_syn",
+                req=SyntenyRenderRequest(mode="lovis4u", formats=["svg"], dpi=120),
+            ),
+        ),
+        (
+            "diversity",
+            DiversityWindowRenderer.render(
+                ref_genome=demo_genomes[0],
+                sequences=div_seqs,
+                out_dir=tmp_path / "ed_div",
+                req=DiversityRenderRequest(window_size=250, step_size=100, formats=["svg"], dpi=120),
+            ),
+        ),
+        (
+            "network",
+            GeneNetworkRenderer.render(
+                nodes=net_nodes,
+                edges=net_edges,
+                out_dir=tmp_path / "ed_net",
+                req=NetworkRenderRequest(min_weight=0.1, formats=["svg"], dpi=120),
+            ),
+        ),
+        (
+            "host_matrix",
+            HostMatrixRenderer.render(
+                out_dir=tmp_path / "ed_hm",
+                req=HostMatrixRenderRequest(
+                    mode="dual_tree_heatmap",
+                    row_labels=["H1", "H2", "H3"],
+                    col_labels=["P1", "P2", "P3"],
+                    values=[[1.0, 0.0, 0.5], [0.0, 1.0, 0.2], [0.8, 0.3, 1.0]],
+                    formats=["svg"],
+                    dpi=120,
+                ),
+            ),
+        ),
+        (
+            "gene_abundance",
+            GeneAbundanceRenderer.render(
+                out_dir=tmp_path / "ed_ga",
+                req=GeneAbundanceRenderRequest(
+                    column_names=demo_ga["column_names"],
+                    rows=[GeneAbundanceRow(**r) for r in demo_ga["rows"]],
+                    title=demo_ga["title"],
+                    formats=["svg"],
+                    dpi=120,
+                ),
+            ),
+        ),
+    ]
+    for name, paths in cases:
+        svg_txt = paths[0].read_text(encoding="utf-8")
+        assert "<text " in svg_txt, f"{name} 导出的 SVG 必须保留原生可编辑 <text> 节点"
+        assert "glyph-" not in svg_txt, f"{name} 导出的 SVG 不应将文本路径化为 glyph 轮廓"
+

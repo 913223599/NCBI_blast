@@ -459,15 +459,13 @@ export function buildCircularSplitBand(opts: CircularSplitBandOptions): Circular
 // 3. 视口交互与导出原语
 // ============================================================================
 
+import { exportSvgElementAsPng, exportSvgElementAsSvg } from './svgExport'
+import { createLogger } from './logger'
+
+const kernelLog = createLogger('GenomeTrackKernel')
+
 export function shouldHandleWheelZoom(e: Pick<WheelEvent, 'ctrlKey' | 'metaKey'>): boolean {
   return Boolean(e.ctrlKey || e.metaKey)
-}
-
-function triggerDownloadUrl(url: string, downloadName: string): void {
-  const link = document.createElement('a')
-  link.href = url
-  link.download = downloadName
-  link.click()
 }
 
 export function exportSvgElement(
@@ -476,52 +474,20 @@ export function exportSvgElement(
   format: 'svg' | 'png',
   options?: ExportSvgOptions
 ): void {
-  const baseName = filename.replace(/\.(svg|png)$/i, '') || 'genome_map'
-  const downloadName = `${baseName}.${format}`
-  const serializer = new XMLSerializer()
-  const rawSvg = serializer.serializeToString(svgEl)
-
   if (format === 'svg') {
-    const blob = new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${rawSvg}`], {
-      type: 'image/svg+xml;charset=utf-8',
+    exportSvgElementAsSvg(svgEl, filename, {
+      onExported: options?.onExported,
     })
-    const url = URL.createObjectURL(blob)
-    triggerDownloadUrl(url, downloadName)
-    URL.revokeObjectURL(url)
-    options?.onExported?.()
     return
   }
 
-  const bbox = svgEl.getBoundingClientRect()
-  const width = Math.max(1, bbox.width || Number(svgEl.getAttribute('width')) || 1200)
-  const height = Math.max(1, bbox.height || Number(svgEl.getAttribute('height')) || 900)
-  const scale = options?.scale ?? 2
-
-  const canvas = document.createElement('canvas')
-  canvas.width = width * scale
-  canvas.height = height * scale
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
-
-  ctx.scale(scale, scale)
-  ctx.fillStyle = options?.background ?? '#ffffff'
-  ctx.fillRect(0, 0, width, height)
-
-  const svgBlob = new Blob([rawSvg], { type: 'image/svg+xml;charset=utf-8' })
-  const url = URL.createObjectURL(svgBlob)
-  const img = new Image()
-
-  img.onload = () => {
-    ctx.drawImage(img, 0, 0, width, height)
-    URL.revokeObjectURL(url)
-    const pngUrl = canvas.toDataURL('image/png')
-    triggerDownloadUrl(pngUrl, downloadName)
-    options?.onExported?.()
-  }
-  img.onerror = () => {
-    URL.revokeObjectURL(url)
-  }
-  img.src = url
+  void exportSvgElementAsPng(svgEl, filename, {
+    scale: options?.scale ?? 2,
+    background: options?.background ?? '#ffffff',
+    onExported: options?.onExported,
+  }).catch((err: unknown) => {
+    kernelLog.warn('导出 PNG 失败:', err)
+  })
 }
 
 // ============================================================================

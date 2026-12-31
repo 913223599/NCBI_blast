@@ -17,6 +17,7 @@ import {
   type HierarchicalClusteringResult,
 } from '../../utils/clustering'
 import { exportCompleteFigure } from '../../utils/exportLandscapeFigure'
+import { exportSvgElementAsPng, exportSvgElementAsSvg } from '../../../../../../utils/svgExport'
 import {
   buildLifestyleTooltip,
   buildSafetyTooltip,
@@ -426,56 +427,16 @@ export function usePopulationLandscape(
       if (viewMode.value === 'chord') {
         const svgEl = document.querySelector('.phylogenomic-chord-canvas svg') as SVGSVGElement | null
         if (svgEl) {
-          const svgClone = svgEl.cloneNode(true) as SVGSVGElement
-          svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-          const bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
-          bgRect.setAttribute('width', '100%')
-          bgRect.setAttribute('height', '100%')
-          bgRect.setAttribute('fill', '#ffffff')
-          svgClone.insertBefore(bgRect, svgClone.firstChild)
-
-          const svgXml = new XMLSerializer().serializeToString(svgClone)
+          const fileStem = `Figure1_Chord_Diagram_${Date.now()}`
           if (format === 'svg') {
-            const blob = new Blob([svgXml], { type: 'image/svg+xml;charset=utf-8' })
-            const url = URL.createObjectURL(blob)
-            const a = document.createElement('a')
-            a.href = url
-            a.download = `Figure1_Chord_Diagram_${Date.now()}.svg`
-            a.click()
-            URL.revokeObjectURL(url)
+            exportSvgElementAsSvg(svgEl, fileStem, { background: '#ffffff' })
           } else {
-            const bbox = svgEl.getBoundingClientRect()
-            const width = bbox.width || 800
-            const height = bbox.height || 680
-            const canvas = document.createElement('canvas')
-            const scale = 2.0
-            canvas.width = width * scale
-            canvas.height = height * scale
-            const ctx = canvas.getContext('2d')
-            if (ctx) {
-              ctx.scale(scale, scale)
-              const img = new Image()
-              const blob = new Blob([svgXml], { type: 'image/svg+xml;charset=utf-8' })
-              const url = URL.createObjectURL(blob)
-              await new Promise<void>((resolve) => {
-                img.onload = () => {
-                  ctx.drawImage(img, 0, 0, width, height)
-                  URL.revokeObjectURL(url)
-                  canvas.toBlob(pngBlob => {
-                    if (pngBlob) {
-                      const pngUrl = URL.createObjectURL(pngBlob)
-                      const a = document.createElement('a')
-                      a.href = pngUrl
-                      a.download = `Figure1_Chord_Diagram_${Date.now()}.png`
-                      a.click()
-                      URL.revokeObjectURL(pngUrl)
-                    }
-                    resolve()
-                  }, 'image/png')
-                }
-                img.src = url
-              })
-            }
+            await exportSvgElementAsPng(svgEl, fileStem, {
+              scale: 2.0,
+              fallbackWidth: 800,
+              fallbackHeight: 680,
+              background: '#ffffff',
+            })
           }
         }
         return

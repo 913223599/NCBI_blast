@@ -24,6 +24,8 @@ from .publication_palettes import (
 if TYPE_CHECKING:
     from ..pipeline.postprocess import PhyloNode
 
+from ...utils.figure_export import PDF_VECTOR_RCPARAMS, SVG_EDITABLE_RCPARAMS
+
 _OTHER_TAXON_COLOR = "#CBD5E1"
 _UNCLASSIFIED_LIGHT_COLOR = "#E2E8F0"
 
@@ -44,8 +46,8 @@ def _configure_matplotlib_fonts(font_family: str = "sans-serif") -> None:
         plt.rcParams["font.sans-serif"] = [latin, "Arial", "Helvetica", "DejaVu Sans", *cjk_fallbacks]
         plt.rcParams["font.family"] = "sans-serif"
     plt.rcParams["axes.unicode_minus"] = False
-    plt.rcParams["svg.fonttype"] = "none"
-    plt.rcParams["pdf.fonttype"] = 42
+    plt.rcParams.update(SVG_EDITABLE_RCPARAMS)
+    plt.rcParams.update(PDF_VECTOR_RCPARAMS)
 
 
 def _draw_text(ax: Axes, x: float, y: float, text: str, **kwargs: Any) -> Any:

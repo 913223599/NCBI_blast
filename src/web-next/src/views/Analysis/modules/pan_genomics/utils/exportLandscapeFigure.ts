@@ -4,6 +4,7 @@
  * 拓扑布局已抽离至 ./exportLandscapeTree.ts，SVG 矢量渲染已抽离至 ./exportLandscapeSvg.ts。
  */
 import { FUNCTIONAL_CATEGORIES } from '../../viewer/utils/render'
+import { exportSvgString } from '../../../../../utils/svgExport'
 import { computeExportTreeLayout, getAniColor } from './exportLandscapeTree'
 import { buildFigureSvg, type ExportFigureDimensions, type ExportFigureOptions } from './exportLandscapeSvg'
 import { getLifestyleMeta, getSafetyMeta } from './lifestyleDisplay'
@@ -409,8 +410,7 @@ export async function exportCompleteFigure(options: ExportFigureOptions): Promis
 
   if (options.format === 'svg') {
     const svgString = buildFigureSvg(options, dims)
-    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' })
-    downloadBlob(blob, `Figure1_PanGenome_Matrix_${Date.now()}.svg`)
+    exportSvgString(svgString, `Figure1_PanGenome_Matrix_${Date.now()}`)
     return
   }
 

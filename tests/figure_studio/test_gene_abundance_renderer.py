@@ -160,7 +160,10 @@ def test_gene_abundance_renderer_example_style_and_highlights(tmp_path: Path) ->
     plt.close(fig)
 
     paths = GeneAbundanceRenderer.render(out_dir=tmp_path / "go_demo", req=req)
-    _assert_valid_outputs(paths)
+    by_ext = _assert_valid_outputs(paths)
+    svg_txt = by_ext[".svg"].read_text(encoding="utf-8")
+    assert "<text " in svg_txt and "biological process" in svg_txt
+    assert "glyph-" not in svg_txt
 
 
 def test_gene_abundance_palettes_and_shared_scale(tmp_path: Path) -> None:
