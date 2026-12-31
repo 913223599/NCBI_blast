@@ -193,6 +193,10 @@ def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
         syn_res = data_bridge.get_synteny_manager().get_result(req.synteny_task_id)
         if syn_res is None:
             raise ValueError(f"未找到共线性分析任务: {req.synteny_task_id}")
+        _ordered_tracks, order_meta = SyntenyRibbonRenderer.resolve_synteny_result_track_order(
+            syn_res,
+            track_order=req.track_order,
+        )
         render_id, out_dir = data_bridge.create_render_dir("synteny")
         paths = SyntenyRibbonRenderer.render_from_synteny_result(
             synteny_result=syn_res,
@@ -205,7 +209,7 @@ def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
             req.title or syn_res.task_name,
             out_dir,
             paths,
-            metadata={"is_demo": False, "synteny_task_id": req.synteny_task_id},
+            metadata={"is_demo": False, "synteny_task_id": req.synteny_task_id, **order_meta},
         )
 
     if req.mode == "nucleotide_ribbon" or req.assembly_task_ids or req.fasta_paths:
@@ -221,17 +225,22 @@ def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
         if len(sources) < 2 and not req.use_demo:
             raise ValueError("核酸共线性丝带图至少需要 2 条拼接任务、注释任务或 FASTA/GBK 文件")
         if len(sources) >= 2:
+            use_all_vs_all = req.track_order == "similarity" and len(sources) >= 3
             syn_req = SyntenyRunRequest(
                 task_name=req.title,
                 genomes=sources,
                 align_mode="hybrid",
-                comparison_scope="adjacent",
+                comparison_scope="all_vs_all" if use_all_vs_all else "adjacent",
                 auto_orient_and_order=req.auto_orient_and_order,
-                include_ani_matrix=False,
+                include_ani_matrix=use_all_vs_all,
                 min_identity=max(30.0, req.min_identity),
                 min_block_length=req.min_block_length,
             )
             syn_res = SyntenyEngine().run_analysis(syn_req)
+            _ordered_tracks, order_meta = SyntenyRibbonRenderer.resolve_synteny_result_track_order(
+                syn_res,
+                track_order=req.track_order,
+            )
             render_id, out_dir = data_bridge.create_render_dir("synteny")
             paths = SyntenyRibbonRenderer.render_from_synteny_result(
                 synteny_result=syn_res,
@@ -244,7 +253,7 @@ def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
                 req.title,
                 out_dir,
                 paths,
-                metadata={"is_demo": False, "mode": req.mode},
+                metadata={"is_demo": False, "mode": req.mode, **order_meta},
             )
 
     genomes: List[ParsedGenomeInput] = []

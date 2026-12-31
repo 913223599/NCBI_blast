@@ -164,6 +164,148 @@ class SyntenyRibbonRenderer:
     """LoVis4u / clinker / nucleotide_ribbon 现代比较基因组共线性丝带图渲染入口。"""
 
     @staticmethod
+    def resolve_synteny_result_track_order(
+        synteny_result: object,
+        track_order: str = "original",
+    ) -> Tuple[List[Any], Dict[str, Any]]:
+        """
+        根据 track_order 决定共线性出图的轨道顺序：
+        - 'original' 或轨道数 <= 2：保持输入顺序；
+        - 'similarity'：优先复用结果自带的 suggested_order，其次按 ani_matrix / pair_metrics 调用
+          suggest_track_order，再缺失则按与参考轨的区块加权一致度降序兜底；
+          若新相邻轨道相对原顺序出现断带（常见于仅跑 adjacent 的历史任务），附带明确告警。
+        """
+        from ...analysis.synteny.chaining import suggest_track_order
+        from ...analysis.synteny.types import SyntenyResult
+
+        if not isinstance(synteny_result, SyntenyResult):
+            raise ValueError("无效的共线性结果对象")
+
+        tracks = list(synteny_result.genomes)
+        meta: Dict[str, Any] = {
+            "track_order_used": "original",
+            "ordered_labels": [t.label for t in tracks],
+            "track_order_warning": "",
+        }
+        if track_order != "similarity" or len(tracks) <= 2:
+            return tracks, meta
+
+        by_id = {t.genome_id: t for t in tracks}
+        id_set = set(by_id.keys())
+        suggested = list(synteny_result.suggested_order or [])
+
+        ordered_ids: List[str] = []
+        if len(suggested) == len(tracks) and set(suggested) == id_set:
+            ordered_ids = suggested
+        else:
+            ref_id = (
+                synteny_result.reference_genome_id
+                if synteny_result.reference_genome_id in id_set
+                else tracks[0].genome_id
+            )
+            if synteny_result.ani_matrix or synteny_result.pair_metrics:
+                cand_ids = suggest_track_order(
+                    [t.genome_id for t in tracks],
+                    ref_id,
+                    synteny_result.ani_matrix,
+                    synteny_result.pair_metrics,
+                )
+                if len(cand_ids) == len(tracks) and set(cand_ids) == id_set:
+                    ordered_ids = cand_ids
+
+            # 若历史结果既无 suggested_order 又无对参考的 ANI/指标，则按与参考轨的区块长度加权相似度兜底
+            if not ordered_ids:
+                scores: Dict[str, Tuple[float, int]] = {}
+                for gid in id_set:
+                    if gid == ref_id:
+                        continue
+                    weighted_id = 0.0
+                    total_bp = 0
+                    for blk in synteny_result.blocks:
+                        if {blk.target_genome_id, blk.query_genome_id} == {ref_id, gid}:
+                            weighted_id += float(blk.identity) * int(blk.length_bp)
+                            total_bp += int(blk.length_bp)
+                    mean_id = (weighted_id / total_bp) if total_bp > 0 else -1.0
+                    scores[gid] = (mean_id, total_bp)
+                others = sorted(scores.keys(), key=lambda g: scores[g], reverse=True)
+                ordered_ids = [ref_id] + others
+
+        ordered_tracks = [by_id[gid] for gid in ordered_ids]
+
+        # 检查新相邻对是否存在连带缺失（帮助用户识别仅跑 adjacent 的历史任务）
+        def _count_adjacent_pairs_with_blocks(seq: Sequence[Any]) -> int:
+            adj_set = {
+                frozenset((seq[i].genome_id, seq[i + 1].genome_id))
+                for i in range(len(seq) - 1)
+            }
+            covered = {
+                frozenset((blk.target_genome_id, blk.query_genome_id))
+                for blk in synteny_result.blocks
+                if frozenset((blk.target_genome_id, blk.query_genome_id)) in adj_set
+            }
+            return len(covered)
+
+        total_adj = max(1, len(ordered_tracks) - 1)
+        new_cov = _count_adjacent_pairs_with_blocks(ordered_tracks)
+        orig_cov = _count_adjacent_pairs_with_blocks(tracks)
+        warning_msg = ""
+        if (
+            synteny_result.comparison_scope != "all_vs_all"
+            and new_cov < total_adj
+            and new_cov < orig_cov
+        ):
+            warning_msg = (
+                f"当前共线性任务仅执行了部分配对（{synteny_result.comparison_scope}），"
+                f"按相似度梯度重排后 {total_adj - new_cov}/{total_adj} 组新相邻轨道无直接比对记录；"
+                "如需完整丝带请在共线性分析中选择「全两两比对」重跑。"
+            )
+
+        meta = {
+            "track_order_used": "similarity",
+            "ordered_labels": [t.label for t in ordered_tracks],
+            "track_order_warning": warning_msg,
+        }
+        return ordered_tracks, meta
+
+    @staticmethod
+    def _order_annotated_genomes_by_similarity(
+        genomes: List[ParsedGenomeInput],
+        min_identity: float,
+        cached_ref_links: Optional[Dict[int, List[Tuple[int, int, float]]]] = None,
+    ) -> List[ParsedGenomeInput]:
+        """以首条基因组为参考，按蛋白同源平均一致度与参考命中占比降序重排其余轨道。"""
+        if len(genomes) <= 2:
+            return list(genomes)
+
+        ref = genomes[0]
+        ref_cds_count = max(1, sum(1 for f in ref.features if f.translation))
+        other_indices = list(range(1, len(genomes)))
+        workers = min(len(other_indices), max(1, get_safe_cpu_budget() // 2))
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                computed = list(
+                    ex.map(lambda idx: _compute_pair_homologs(ref, genomes[idx], min_identity), other_indices)
+                )
+        else:
+            computed = [_compute_pair_homologs(ref, genomes[idx], min_identity) for idx in other_indices]
+
+        scores: Dict[int, Tuple[float, float]] = {}
+        for idx, links in zip(other_indices, computed):
+            if cached_ref_links is not None:
+                cached_ref_links[idx] = links
+            if links:
+                mean_id = sum(ident for _, _, ident in links) / len(links)
+                hit_ratio = len(links) / ref_cds_count
+            else:
+                mean_id = -1.0
+                hit_ratio = 0.0
+            scores[idx] = (mean_id, hit_ratio)
+
+        sorted_others = sorted(other_indices, key=lambda idx: scores[idx], reverse=True)
+        return [ref] + [genomes[idx] for idx in sorted_others]
+
+    @staticmethod
     def _build_ribbon_patch(
         x_top_s: float,
         x_top_e: float,
@@ -298,14 +440,30 @@ class SyntenyRibbonRenderer:
         apply_journal_rcparams()
         pal = get_journal_palette(req.palette)
 
-        # 多核并发计算相邻基因组同源配对（保留 CPU 安全余量）
-        pairs = [(genomes[i], genomes[i + 1]) for i in range(len(genomes) - 1)]
-        workers = min(len(pairs), max(1, get_safe_cpu_budget() // 2))
-        if workers > 1 and len(pairs) > 1:
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                pair_links = list(ex.map(lambda ab: _compute_pair_homologs(ab[0], ab[1], req.min_identity), pairs))
+        cached_ref_links: Dict[int, List[Tuple[int, int, float]]] = {}
+        if req.track_order == "similarity" and len(genomes) > 2:
+            orig_id_map = {id(g): idx for idx, g in enumerate(genomes)}
+            ordered_genomes = SyntenyRibbonRenderer._order_annotated_genomes_by_similarity(
+                genomes,
+                req.min_identity,
+                cached_ref_links=cached_ref_links,
+            )
+            first_other_orig_idx = orig_id_map.get(id(ordered_genomes[1]))
+            first_pair_cached = cached_ref_links.get(first_other_orig_idx) if first_other_orig_idx is not None else None
+            genomes = ordered_genomes
         else:
-            pair_links = [_compute_pair_homologs(a, b, req.min_identity) for a, b in pairs]
+            first_pair_cached = None
+
+        # 多核并发计算相邻基因组同源配对（保留 CPU 安全余量；首对命中复用参考预筛缓存）
+        pairs = [(genomes[i], genomes[i + 1]) for i in range(len(genomes) - 1)]
+        pending_pairs = pairs[1:] if first_pair_cached is not None else pairs
+        workers = min(len(pending_pairs), max(1, get_safe_cpu_budget() // 2))
+        if workers > 1 and len(pending_pairs) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                computed_links = list(ex.map(lambda ab: _compute_pair_homologs(ab[0], ab[1], req.min_identity), pending_pairs))
+        else:
+            computed_links = [_compute_pair_homologs(a, b, req.min_identity) for a, b in pending_pairs]
+        pair_links = ([first_pair_cached] + computed_links) if first_pair_cached is not None else computed_links
 
         core_flags = _find_core_features(genomes, pair_links)
         max_len = max((g.length for g in genomes), default=1) or 1
@@ -482,7 +640,10 @@ class SyntenyRibbonRenderer:
 
         if not isinstance(synteny_result, SyntenyResult):
             raise ValueError("无效的共线性结果对象")
-        tracks = synteny_result.genomes
+        tracks, _order_meta = SyntenyRibbonRenderer.resolve_synteny_result_track_order(
+            synteny_result,
+            track_order=req.track_order,
+        )
         if len(tracks) < 2:
             raise ValueError("共线性比较图至少需要 2 条基因组")
 

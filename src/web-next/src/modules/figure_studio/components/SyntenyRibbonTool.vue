@@ -70,6 +70,16 @@ function onSelectRibbonStyle(val: string): void {
     ribbonStyle.value = val
   }
 }
+const trackOrder = ref<'original' | 'similarity'>('original')
+const trackOrderTabs = computed<BioTabItem[]>(() => [
+  { value: 'original', label: t('studio.synteny.track_order_original'), testId: 'synteny-order-original' },
+  { value: 'similarity', label: t('studio.synteny.track_order_similarity'), testId: 'synteny-order-similarity' },
+])
+function onSelectTrackOrder(val: string): void {
+  if (val === 'original' || val === 'similarity') {
+    trackOrder.value = val
+  }
+}
 const palette = ref<StudioPaletteType>('nature')
 const minIdentity = ref<number>(35)
 const autoOrientAndOrder = ref<boolean>(true)
@@ -396,6 +406,7 @@ async function handleRender(forceDemo = false): Promise<void> {
     renderResult.value = await studioApi.renderSynteny({
       mode: forceDemo ? (mode.value === 'nucleotide_ribbon' ? 'lovis4u' : mode.value) : mode.value,
       ribbon_style: ribbonStyle.value,
+      track_order: trackOrder.value,
       synteny_task_id: useSynTask ? selectedSyntenyTaskId.value : undefined,
       assembly_task_ids: useAsm ? selectedAssemblyIds.value : [],
       fasta_paths: useAsm && prefilledFastaPaths.value.length > 0 ? prefilledFastaPaths.value : undefined,
@@ -411,7 +422,12 @@ async function handleRender(forceDemo = false): Promise<void> {
       formats: ['pdf', 'svg', 'png'],
       dpi: dpi.value,
     })
-    appStore.showNotification(t('studio.synteny.notify_success'), 'success')
+    const orderWarning = renderResult.value?.metadata?.track_order_warning
+    if (typeof orderWarning === 'string' && orderWarning.trim()) {
+      appStore.showNotification(orderWarning, 'warning')
+    } else {
+      appStore.showNotification(t('studio.synteny.notify_success'), 'success')
+    }
   } catch (e) {
     appStore.showNotification(t('studio.common.render_failed', { error: String(e) }), 'error')
   } finally {
@@ -571,6 +587,18 @@ onActivated(() => {
           size="sm"
           :aria-label="t('studio.synteny.ribbon_style_label')"
           @update:model-value="onSelectRibbonStyle"
+        />
+      </div>
+
+      <div class="field">
+        <label>{{ t('studio.synteny.track_order_label') }}</label>
+        <BioTabs
+          :model-value="trackOrder"
+          :items="trackOrderTabs"
+          variant="pill"
+          size="sm"
+          :aria-label="t('studio.synteny.track_order_label')"
+          @update:model-value="onSelectTrackOrder"
         />
       </div>
 

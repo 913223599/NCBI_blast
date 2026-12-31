@@ -95,6 +95,7 @@ class GenomeMapRenderRequest(BaseModel):
 class SyntenyRenderRequest(BaseModel):
     mode: Literal["lovis4u", "clinker", "nucleotide_ribbon"] = "lovis4u"
     ribbon_style: Literal["bezier", "trapezoid"] = "bezier"
+    track_order: Literal["original", "similarity"] = "original"
     synteny_task_id: Optional[str] = None
     annotation_task_ids: List[str] = Field(default_factory=list)
     assembly_task_ids: List[str] = Field(default_factory=list)

@@ -331,3 +331,139 @@ def test_duplicate_genome_labels_disambiguated_and_studio_assembly_labels_resolv
         assert resp.status_code == 200, resp.text
         assert resp.json()["figures"][0]["format"] == "svg"
         assert captured_labels == ["HP75_5_asm (BACTERIA·#1)", "HP75_5_asm (PHAGE·#2)"]
+
+
+def test_figure_studio_synteny_similarity_order_uses_all_vs_all_for_multi_assemblies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """当拼接/FASTA 来源 >= 3 株且 track_order='similarity' 时，路由应自动启用 all_vs_all 与 ANI 矩阵计算并返回排序结果元数据。"""
+    from src.analysis.synteny import loader as synteny_loader
+    from src.analysis.synteny.engine import SyntenyEngine
+    from src.analysis.synteny.types import (
+        ContigSegment,
+        SyntenyBlock,
+        SyntenyGenomeTrack,
+        SyntenyPairMetrics,
+        SyntenyResult,
+    )
+    from src.backend.routes import figure_studio as studio_route
+    from src.figure_studio import data_bridge
+
+    f1, f2 = _make_pair_fastas(tmp_path)
+    f3 = tmp_path / "asm_C.fasta"
+    f3.write_text(f1.read_text(encoding="utf-8"), encoding="utf-8")
+
+    fake_tasks = {
+        tid: {"id": tid, "name": lbl, "sample_type": "PHAGE", "status": "completed"}
+        for tid, lbl in (("A1", "Asm1"), ("A2", "Asm2"), ("A3", "Asm3"))
+    }
+    fake_fastas = {"A1": f1, "A2": f2, "A3": f3}
+
+    monkeypatch.setattr(data_bridge, "get_studio_root_dir", lambda: tmp_path / "studio_order")
+    monkeypatch.setattr(synteny_loader.assembly_db, "get_task", lambda tid: fake_tasks.get(tid))
+    monkeypatch.setattr(
+        synteny_loader,
+        "find_assembly_fasta_core",
+        lambda tid, _task_dir, prefer_standardized=True: fake_fastas.get(tid),
+    )
+
+    captured_reqs: list[object] = []
+
+    def _fake_run_analysis(self, syn_req):
+        captured_reqs.append(syn_req)
+        tracks = [
+            SyntenyGenomeTrack(
+                genome_id=f"g{i}",
+                label=f"Asm{i}",
+                source_kind="assembly",
+                source_id=f"A{i}",
+                total_length=15000,
+                contig_count=1,
+                n50=15000,
+                gc_percent=50.0,
+                contigs=[
+                    ContigSegment(
+                        contig_id="c1",
+                        original_index=0,
+                        display_order=0,
+                        length=15000,
+                        gc_percent=50.0,
+                        offset_start=0,
+                        offset_end=15000,
+                    )
+                ],
+            )
+            for i in (1, 2, 3)
+        ]
+        return SyntenyResult(
+            task_id="T_SIM_3",
+            task_name="Sim 3",
+            created_at="2026-12-31 11:20:00",
+            reference_genome_id="g1",
+            align_mode="hybrid",
+            comparison_scope=syn_req.comparison_scope,
+            genomes=tracks,
+            suggested_order=["g1", "g3", "g2"],
+            pair_metrics=[
+                SyntenyPairMetrics(genome_a="g1", genome_b="g3", is_adjacent=False, block_count=1, ani=99.9),
+                SyntenyPairMetrics(genome_a="g3", genome_b="g2", is_adjacent=True, block_count=1, ani=88.0),
+            ],
+            blocks=[
+                SyntenyBlock(
+                    block_id="B1",
+                    target_genome_id="g1",
+                    query_genome_id="g3",
+                    target_contig="c1",
+                    query_contig="c1",
+                    t_start=1,
+                    t_end=12000,
+                    q_start=1,
+                    q_end=12000,
+                    strand="+",
+                    identity=99.9,
+                    length_bp=12000,
+                    event_type="collinear",
+                ),
+                SyntenyBlock(
+                    block_id="B2",
+                    target_genome_id="g3",
+                    query_genome_id="g2",
+                    target_contig="c1",
+                    query_contig="c1",
+                    t_start=1,
+                    t_end=8000,
+                    q_start=1,
+                    q_end=8000,
+                    strand="+",
+                    identity=88.0,
+                    length_bp=8000,
+                    event_type="collinear",
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(SyntenyEngine, "run_analysis", _fake_run_analysis)
+
+    app = FastAPI()
+    app.include_router(studio_route.router)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/figure-studio/render/synteny",
+            json={
+                "mode": "nucleotide_ribbon",
+                "track_order": "similarity",
+                "assembly_task_ids": ["A1", "A2", "A3"],
+                "min_identity": 70.0,
+                "title": "Sim Order Route Check",
+                "formats": ["svg"],
+                "dpi": 120,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert len(captured_reqs) == 1
+        assert captured_reqs[0].comparison_scope == "all_vs_all"
+        assert captured_reqs[0].include_ani_matrix is True
+        meta = resp.json()["metadata"]
+        assert meta["track_order_used"] == "similarity"
+        assert meta["ordered_labels"] == ["Asm1", "Asm3", "Asm2"]

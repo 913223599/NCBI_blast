@@ -1008,3 +1008,210 @@ def test_synteny_renderer_full_orf_coverage_no_600_truncation(tmp_path: Path) ->
     # 同时确认 PatchCollection / Rectangle 导入有效且辅助函数与渲染一致
     assert mpatches.Rectangle is not None
 
+
+def test_synteny_track_order_similarity_gradient_all_modes(tmp_path: Path) -> None:
+    """验证 nucleotide_ribbon（含 suggested_order 与历史缺失回退）、lovis4u/clinker 均支持按相似度梯度重排轨道。"""
+    import re
+
+    from src.analysis.synteny.types import (
+        ContigSegment,
+        SyntenyBlock,
+        SyntenyGenomeTrack,
+        SyntenyPairMetrics,
+        SyntenyResult,
+    )
+    from src.figure_studio.models import GenomeFeatureItem, ParsedGenomeInput
+
+    def _mk_track(gid: str, label: str, total_len: int = 20000) -> SyntenyGenomeTrack:
+        return SyntenyGenomeTrack(
+            genome_id=gid,
+            label=label,
+            source_kind="assembly",
+            source_id=gid,
+            total_length=total_len,
+            contig_count=1,
+            n50=total_len,
+            gc_percent=50.0,
+            contigs=[
+                ContigSegment(
+                    contig_id="c1",
+                    original_index=0,
+                    display_order=0,
+                    length=total_len,
+                    gc_percent=50.0,
+                    offset_start=0,
+                    offset_end=total_len,
+                )
+            ],
+        )
+
+    def _extract_label_y_order(svg_text: str, labels: list[str]) -> list[str]:
+        # matplotlib SVG <text> y 坐标越小越靠上；按 y 升序得到图面从上到下的轨道顺序
+        # 当 svg.fonttype=none 时文字为明文 <text>；若为 path 则依赖辅助函数校验
+        positions: list[tuple[float, str]] = []
+        for lbl in labels:
+            m = re.search(rf'transform="translate\([^,]+,\s*([0-9.]+)\)[^"]*"[^>]*>\s*{re.escape(lbl)}\s*</text>', svg_text)
+            if not m:
+                m = re.search(rf'y="([0-9.]+)"[^>]*>\s*{re.escape(lbl)}\s*</text>', svg_text)
+            if m:
+                positions.append((float(m.group(1)), lbl))
+        positions.sort(key=lambda it: it[0])
+        return [lbl for _, lbl in positions]
+
+    # 1. nucleotide_ribbon：原始顺序 [1_asm+, 2_asm, 3_asm, 4_asm]，suggested_order [1_asm+, 4_asm, 3_asm, 2_asm]
+    tracks = [
+        _mk_track("g1", "TRACK_ALPHA"),
+        _mk_track("g2", "TRACK_BETA"),
+        _mk_track("g3", "TRACK_GAMMA"),
+        _mk_track("g4", "TRACK_DELTA"),
+    ]
+    blocks = [
+        SyntenyBlock(
+            block_id="B_1_4",
+            target_genome_id="g1",
+            query_genome_id="g4",
+            target_contig="c1",
+            query_contig="c1",
+            t_start=100,
+            t_end=15000,
+            q_start=100,
+            q_end=15000,
+            strand="+",
+            identity=98.0,
+            length_bp=14900,
+            event_type="collinear",
+        ),
+        SyntenyBlock(
+            block_id="B_4_3",
+            target_genome_id="g4",
+            query_genome_id="g3",
+            target_contig="c1",
+            query_contig="c1",
+            t_start=100,
+            t_end=10000,
+            q_start=100,
+            q_end=10000,
+            strand="+",
+            identity=90.0,
+            length_bp=9900,
+            event_type="collinear",
+        ),
+        SyntenyBlock(
+            block_id="B_3_2",
+            target_genome_id="g3",
+            query_genome_id="g2",
+            target_contig="c1",
+            query_contig="c1",
+            t_start=100,
+            t_end=4000,
+            q_start=100,
+            q_end=4000,
+            strand="+",
+            identity=75.0,
+            length_bp=3900,
+            event_type="collinear",
+        ),
+    ]
+    syn_res = SyntenyResult(
+        task_id="T_ORDER",
+        task_name="Order Check",
+        created_at="2026-12-31 11:20:00",
+        reference_genome_id="g1",
+        align_mode="hybrid",
+        comparison_scope="all_vs_all",
+        genomes=tracks,
+        blocks=blocks,
+        suggested_order=["g1", "g4", "g3", "g2"],
+        pair_metrics=[
+            SyntenyPairMetrics(genome_a="g1", genome_b="g4", is_adjacent=False, block_count=1, ani=98.0, coverage_a_pct=75.0, coverage_b_pct=75.0),
+            SyntenyPairMetrics(genome_a="g1", genome_b="g3", is_adjacent=False, block_count=0, ani=89.0, coverage_a_pct=50.0, coverage_b_pct=50.0),
+            SyntenyPairMetrics(genome_a="g1", genome_b="g2", is_adjacent=True, block_count=0, ani=72.0, coverage_a_pct=20.0, coverage_b_pct=20.0),
+        ],
+    )
+
+    ordered_orig, meta_orig = SyntenyRibbonRenderer.resolve_synteny_result_track_order(syn_res, "original")
+    assert [t.genome_id for t in ordered_orig] == ["g1", "g2", "g3", "g4"]
+    assert meta_orig["track_order_used"] == "original"
+
+    ordered_sim, meta_sim = SyntenyRibbonRenderer.resolve_synteny_result_track_order(syn_res, "similarity")
+    assert [t.genome_id for t in ordered_sim] == ["g1", "g4", "g3", "g2"]
+    assert meta_sim["track_order_used"] == "similarity"
+    assert not meta_sim.get("track_order_warning")
+
+    # 历史结果缺少 suggested_order 时应能基于 ani_matrix/pair_metrics 自动推导
+    syn_no_sug = syn_res.model_copy(update={"suggested_order": []})
+    ordered_fb, _ = SyntenyRibbonRenderer.resolve_synteny_result_track_order(syn_no_sug, "similarity")
+    assert [t.genome_id for t in ordered_fb] == ["g1", "g4", "g3", "g2"]
+
+    # 当旧相邻任务缺乏跨轨区块且重排后新相邻对出现断带时，应给出 warning
+    syn_adj_only = syn_res.model_copy(
+        update={
+            "comparison_scope": "adjacent",
+            "blocks": [
+                SyntenyBlock(
+                    block_id="B_1_2",
+                    target_genome_id="g1",
+                    query_genome_id="g2",
+                    target_contig="c1",
+                    query_contig="c1",
+                    t_start=100,
+                    t_end=5000,
+                    q_start=100,
+                    q_end=5000,
+                    strand="+",
+                    identity=80.0,
+                    length_bp=4900,
+                    event_type="collinear",
+                )
+            ],
+        }
+    )
+    _, meta_warn = SyntenyRibbonRenderer.resolve_synteny_result_track_order(syn_adj_only, "similarity")
+    assert meta_warn.get("track_order_warning")
+
+    # 实际渲染 SVG 验证原顺序 vs 相似度梯度确实绘制了对应相邻丝带
+    svg_orig = SyntenyRibbonRenderer.render_from_synteny_result(
+        syn_res,
+        tmp_path / "ord_orig",
+        SyntenyRenderRequest(mode="nucleotide_ribbon", track_order="original", formats=["svg"], dpi=120),
+    )[0].read_text(encoding="utf-8")
+    svg_sim = SyntenyRibbonRenderer.render_from_synteny_result(
+        syn_res,
+        tmp_path / "ord_sim",
+        SyntenyRenderRequest(mode="nucleotide_ribbon", track_order="similarity", formats=["svg"], dpi=120),
+    )[0].read_text(encoding="utf-8")
+    # 原顺序中仅 (g2, g3) 相邻有 1 条丝带；相似度梯度下 (g1,g4), (g4,g3), (g3,g2) 全部相邻有 3 条蓝色丝带
+    assert len(re.findall(r'fill:\s*#2563eb', svg_sim)) > len(re.findall(r'fill:\s*#2563eb', svg_orig))
+    lbl_order_sim = _extract_label_y_order(svg_sim, ["TRACK_ALPHA", "TRACK_BETA", "TRACK_GAMMA", "TRACK_DELTA"])
+    if len(lbl_order_sim) == 4:
+        assert lbl_order_sim == ["TRACK_ALPHA", "TRACK_DELTA", "TRACK_GAMMA", "TRACK_BETA"]
+
+    # 2. lovis4u / clinker 蛋白同源模式同样支持按与首条参考的相似度梯度重排
+    prot_ref = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGEGLYTHMKALRPDEDRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAGIKATEAAVSEEFGLAPFLPDQIHFVHSQELLSRYPDLDAKGRERAIAKDLGAVFLVGIGGKLSDGHRHDVRAPDYDDWSTPSELGHAGLNGDILVWNPVLEDAFELSSMGIRVDADTLKHQLALTGDEDRLELEWHQALLRGEMPQTIGGGIGQSRLTMLLLQLPHIGQVQAGVWPAAVRESVPSLL"
+    prot_close = prot_ref[:300] + "AAAAA" + prot_ref[305:]
+    prot_far = "M" + "GAVLIFWPSTCYNQDEKRH" * 16 + "M"
+    g_ref = ParsedGenomeInput(
+        name="REF_P",
+        length=1500,
+        features=[GenomeFeatureItem(locus_tag="R1", start=100, end=1100, strand="+", product="terminase large subunit", translation=prot_ref)],
+    )
+    g_far = ParsedGenomeInput(
+        name="FAR_P",
+        length=1500,
+        features=[GenomeFeatureItem(locus_tag="F1", start=100, end=1100, strand="+", product="terminase large subunit", translation=prot_far)],
+    )
+    g_close = ParsedGenomeInput(
+        name="CLOSE_P",
+        length=1500,
+        features=[GenomeFeatureItem(locus_tag="C1", start=100, end=1100, strand="+", product="terminase large subunit", translation=prot_close)],
+    )
+    ordered_prot = SyntenyRibbonRenderer._order_annotated_genomes_by_similarity([g_ref, g_far, g_close], min_identity=30.0)
+    assert [g.name for g in ordered_prot] == ["REF_P", "CLOSE_P", "FAR_P"]
+
+    out_lov = SyntenyRibbonRenderer.render(
+        genomes=[g_ref, g_far, g_close],
+        out_dir=tmp_path / "lov_sim",
+        req=SyntenyRenderRequest(mode="lovis4u", track_order="similarity", min_identity=30.0, formats=["svg"], dpi=120),
+    )
+    _assert_valid_outputs(out_lov, expected_exts=(".svg",))
+
